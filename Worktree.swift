@@ -135,6 +135,8 @@ enum Worktree {
     /// 같은 디스크 파일이면 같은 값: 심볼릭 링크를 풀고 유니코드 정규화와 대소문자 무시(APFS 기본값)를 적용한다.
         URL(fileURLWithPath:path.hasPrefix("/") ? path : root.path + "/" + path).resolvingSymlinksInPath().path.precomposedStringWithCanonicalMapping.lowercased()
     }
+        guard !listing.hasSuffix("일부 변경 내용만 표시합니다.") else { throw Problem("변경된 파일이 너무 많아 확인할 수 없습니다.") }
+        let fields = listing.split(separator:"\u{0}").map(String.init)
     }
         for path in Set(touched) {
             guard let relative = inside(path,root) else { throw Problem("작업 공간 밖의 경로입니다: \(path.prefix(150))") }
