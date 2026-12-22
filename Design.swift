@@ -315,6 +315,7 @@ struct ArchitectureMap: View {
         return VStack(alignment:.leading,spacing:14) {
             HStack(spacing:gap) {
                 ForEach(lanes.indices,id:\.self) { i in
+                    HStack(spacing:6) { Text(lanes[i].title).font(.system(size:13,weight:.bold)); Text("\(lanes[i].items.count)").font(.system(size:13)).foregroundStyle(.secondary) }.frame(maxWidth:.infinity)
                 }
             }
             HStack(spacing:gap) {
