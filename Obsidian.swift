@@ -10,8 +10,12 @@ struct VaultLink: Codable, Equatable {
     // 플러그인 설정에서 서버 이름을 바꾸면 vault 이름을 알 수 없습니다.
     var vault:String? { name.hasPrefix("Obsidian - ") ? String(name.dropFirst(11)) : nil }
     static let key = "orch.obsidian.v1", origin = "obsidian", standard = "http://127.0.0.1:27200/mcp"
+    static let changed = Notification.Name("orch.obsidian.changed")   // 연결을 확인하거나 해제하면 보냅니다. 같은 주소로 토큰만 바꾼 경우도 포함합니다.
     static var saved:Self? {
         get { UserDefaults.standard.data(forKey:key).flatMap { try? JSONDecoder().decode(Self.self,from:$0) } }
+        set {
+            NotificationCenter.default.post(name:changed,object:nil)
+        }
     }
     static func open(vault:String?,path:String) -> URL? {
         return URL(string:"obsidian://open?" + query.joined(separator:"&"))
@@ -76,6 +80,7 @@ actor VaultClient {
     // 키체인 확인 창이 반복해서 뜨지 않도록 앱이 실행되는 동안 메모리에 둡니다.
     @MainActor static var login:Login?
     @MainActor private static var loading:Task<Login?,Error>?
+    @MainActor static var ready:Bool { login != nil && login?.username == VaultLink.saved?.server }   // 키체인을 조회하지 않고 요청할 수 있는지
         guard let link = VaultLink.saved else { throw VaultError(.other,"앱 설정의 Obsidian에서 먼저 연결해 주세요.") }
         if login?.username != link.server {
             loading = task; defer { loading = nil }
@@ -225,11 +230,14 @@ actor VaultClient {
         let rows = found.paths.filter { $0.lowercased().hasSuffix(".md") }.compactMap { path in VaultPath.relative(path,to:folder).map { VaultDocument(path:path,name:$0) } }
         return (rows.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending },found.truncated)
     }
+    // 플러그인은 없는 폴더와 빈 폴더에 똑같이 빈 목록을 돌려줍니다. empty는 두 경우를 모두 뜻합니다.
+    func folders(_ location:String) async throws -> (names:[String],empty:Bool,truncated:Bool) {
         let found = location.isEmpty ? try await files("") : try await list(location)
         let names = Set(found.paths.compactMap { path -> String? in
             guard let parts = VaultPath.parts(location.isEmpty ? path : VaultPath.relative(path,to:location) ?? ""), parts.count > 1 else { return nil }
             return parts[0]
         })
+        return (names.sorted { $0.localizedStandardCompare($1) == .orderedAscending },found.paths.isEmpty,found.truncated)
     }
     func read(_ path:String,in folder:String) async throws -> (text:String,truncated:Bool) {
         guard VaultPath.relative(path,to:folder) != nil else { throw VaultError.outside }
@@ -251,6 +259,17 @@ actor VaultClient {
         let paths = rows.compactMap { $0[smart ? "filePath" : "filename"] as? String }.filter { VaultPath.relative($0,to:folder) != nil }
         return Array(paths.reduce(into:[String]()) { if !$0.contains($1) { $0.append($1) } }.prefix(limit))
     }
+    // 목록 조회, 표식 확인, 쓰기 사이에 다른 저장이 끼어들면 같은 폴더를 쓰는 스토리의 문서를 덮어쓰므로, 앱 전체에서 한 번에 하나씩 저장합니다.
+    @MainActor private static var queue:Task<Date?,Error>?
+    // 완료한 스토리의 설계 문서를 저장하고 그 완료 시각을 돌려줍니다. 차례가 되었을 때 next가 nil이면 쓰지 않습니다.
+        let job = Task { @MainActor [before = queue] in
+            guard let (story,folder) = next() else { return nil as Date? }
+            return story.completedAt
+        }
+        queue = job
+        return try await job.value
+    }
+    // 쓰기 전에 기존 파일의 표식을 모두 확인합니다.
         guard let id = f.workID else { throw VaultError(.other,"스토리의 작업 번호가 없어 저장할 수 없습니다.") }
         let all = try await list(root)
         for target in [name,"\(name) (\(id.uuidString.prefix(8).lowercased()))"] {
@@ -288,15 +307,24 @@ extension Workspace {
         // 저장하는 동안 앱이 종료되면 다음 실행에서 이 문구와 "다시 저장"이 보입니다.
         archiving.insert(id); items[i].vaultError = "저장이 끝나기 전에 중단됐습니다."; save()
         Task { @MainActor in
+            var saved:Date?, failure:String?
+            do {
+                    return (story,folder)
+                }
+            } catch { failure = error.localizedDescription }
             archiving.remove(id)
             guard let i = items.firstIndex(where:{ $0.workID == id }) else { return }
             items[i].vaultError = failure
+            if let saved { items[i].vaultSavedAt = saved; vaultSaves[items[i].project,default:0] += 1 }
             save()
+            if failure == nil { archive(id) }   // 저장하는 동안 되돌렸다가 다시 완료한 경우에만 다시 저장합니다.
         }
     }
     @ViewBuilder var vaultStatus:some View {
         if let id = f.workID, f.needsArchive {
             else if let error = f.vaultError {
+            } else if vaultLink != nil && ProjectConfig.load(f.project).vaultFolder != nil {   // 폴더를 지정하기 전에 완료한 스토리
+                Button("Obsidian에 저장") { archive(id) }.buttonStyle(OrchButton()).fixedSize().disabled(locked)
             }
         }
     }
@@ -312,15 +340,22 @@ func folderLabel(_ folder:StoryFolder,_ count:String) -> some View {
 // 프로젝트를 접으면 뷰가 사라지므로 불러온 목록은 Workspace에 둡니다. 저장하지는 않습니다.
 struct VaultList {
     let source:Source
+    var saves = 0   // 불러올 때까지 이 프로젝트의 스토리를 저장한 횟수
     var rows = [VaultDocument](), vault:String?, truncated = false, error = ""
 }
 struct RelatedDocuments: View {
+    private struct Request: Equatable { let source:VaultList.Source, tick, saves:Int }
+    let project:String, settled:Bool, saves:Int
     @Binding var expanded:Bool
     @Binding var list:VaultList?
     let connect:() -> Void, configure:() -> Void
     @State private var source = VaultList.Source()
     @State private var tick = 0
     @State private var opened:VaultDocument?
+    // 토큰만 다시 입력하면 주소가 그대로이므로, 실패한 목록은 따로 다시 불러옵니다.
+    private func refresh() {
+        if list?.error.isEmpty == false && VaultClient.ready { list = nil; tick += 1 }
+    }
     var body:some View {
         let current = list.flatMap { $0.source == source ? $0 : nil }
         DisclosureGroup(isExpanded:$expanded) {
@@ -335,11 +370,17 @@ struct RelatedDocuments: View {
             }
         } label: { folderLabel(.documents,current.map { $0.error.isEmpty ? "\($0.rows.count)" + ($0.truncated ? "+" : "") : "" } ?? "") }.disclosureGroupStyle(OrchDisclosure(indent:8))
             .onAppear(perform:refresh).onChange(of:settled) { if settled { refresh() } }
+            .onReceive(NotificationCenter.default.publisher(for:VaultLink.changed)) { _ in refresh() }
             .onChange(of:expanded) { tick += 1 }
+            .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) { _ in if expanded && VaultClient.ready { tick += 1 } }
+            .task(id:Request(source:source,tick:tick,saves:saves)) { await load() }
             .sheet(item:$opened) { item in DocumentSheet(item:item,folder:source.folder ?? "",vault:current?.vault) { opened = nil } }
     }
     // 조건이 바뀌면 이전 작업은 취소되고, 늦게 도착한 응답은 버립니다.
     private func load() async {
+        // 프로젝트를 접었다가 다시 펼친 경우에는 그대로 둡니다. 토큰이 메모리에 없으면 키체인 확인 창이 반복될 수 있어, 처음 펼칠 때와 "다시 시도"에서만 조회합니다.
+        if let list, list.source == source, !VaultClient.ready || (tick == 0 && list.saves == saves) { return }
+        var next = VaultList(source:source,saves:saves)
         do {
             let client = try await VaultClient.saved(), found = try await client.documents(folder)
             next.rows = found.rows; next.truncated = found.truncated; next.vault = await client.link.vault
@@ -401,6 +442,7 @@ struct VaultFolderSetting: View {
                 }.padding(14).background(mist,in:RoundedRectangle(cornerRadius:12))
                 Text("이 폴더와 하위 폴더의 문서만 관련 문서로 사용합니다.")
                 Text(verbatim:"스토리가 완료되면 설계 문서를 \(folder)/Orch 아래에 스토리별로 저장합니다.").fixedSize(horizontal:false,vertical:true)
+                Text("스토리를 다시 완료하면 Orch가 저장한 문서만 새 내용으로 덮어씁니다. 이 문서를 Obsidian에서 고친 내용은 사라지며, 직접 만든 문서는 바꾸지 않습니다.").fixedSize(horizontal:false,vertical:true)
             } else {
             }
         }
@@ -411,6 +453,7 @@ struct VaultBrowser: View {
     @State private var location:String     // 입력란의 경로
     @State private var target:String       // 열려 있는 폴더. 비어 있으면 vault의 최상위
     @State private var names:[String]?
+    @State private var empty = false
     @State private var truncated = false
     @State private var error = ""
     @State private var tick = 0
@@ -452,6 +495,7 @@ struct VaultBrowser: View {
         }.buttonStyle(OrchButton()).task(id:tick) {
             do {
                 let found = try await VaultClient.saved().folders(target)
+                if !Task.isCancelled { names = found.names; empty = found.empty; truncated = found.truncated }
             } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
         }
     }
@@ -490,6 +534,9 @@ struct ObsidianSettings: View {
                     info("플러그인 버전",link.version)
                 }.padding(20).panel().frame(maxWidth:640)
             }
+    }
+    private func disconnect() {
+        catch { failure = VaultError(.other,error.localizedDescription) }
     }
     private func info(_ label:String,_ value:String) -> some View {
         HStack(alignment:.top,spacing:12) { Text(label).bold().frame(width:110,alignment:.leading); Text(verbatim:value.isEmpty ? "확인할 수 없음" : value).textSelection(.enabled); Spacer(minLength:0) }
@@ -699,6 +746,8 @@ final class MockVault: @unchecked Sendable {
         let other1 = try await reader.documents(nfc); precondition(other1.rows.map(\.name) == ["가.md"])
         for smart in [true,false] { let found = try await reader.search("검색어",smart:smart,in:"docs"); precondition(found == (smart ? ["docs/b.md","docs/그림.png","docs/하위/a.md"] : ["docs/b.md","docs/하위/a.md"]),"\(found)") }
         let limited = try await reader.search("검색어",smart:false,in:"docs",limit:1); precondition(limited == ["docs/b.md"])
+        let folders = try await reader.folders(""), inner = try await reader.folders("docs"); precondition(Set(folders.names) == ["docs","docs-old","문서"] && inner.names == ["하위"] && !inner.empty,"\(folders) \(inner)")
+        let leaf = try await reader.folders("docs/하위"), absent = try await reader.folders("docs/없음"); precondition(leaf.names.isEmpty && !leaf.empty && absent.names.isEmpty && absent.empty)
         let body = try await reader.read("docs/b.md",in:"docs"); precondition(body.text == "검색어 본문" && !body.truncated)
         mock.clear()
         for path in ["secret.md","docs-old/c.md","docs/../secret.md","/docs/b.md","docs/.obsidian/data.json"] {
@@ -715,6 +764,8 @@ final class MockVault: @unchecked Sendable {
         // 완료한 스토리 저장
         mock.with { $0.files = [:]; $0.log = [] }
         let writer = try client(), first = story("행사: 복사"), base = "docs/Orch/행사- 복사/"
+        @discardableResult func save(_ f:Feature) async throws -> Date? { try await VaultClient.archive(with:{ writer }) { (f,"docs") } }
+        try await save(first)
         let saved = mock.with { $0.files }, count = FeatureDocuments(f:first).files().count
         precondition(saved.count == count && count >= 4 && saved.allSatisfy { $0.key.hasPrefix(base) && docOwner($0.value) == first.workID } && saved.keys.contains { $0.hasPrefix(base + "testcase/") })
         precondition(saved.values.contains { $0.contains(" · 완료\n") } && FeatureDocuments(f:first).files().allSatisfy { saved[base + $0.key] == docMarker(first.workID!) + $0.value })
@@ -724,23 +775,44 @@ final class MockVault: @unchecked Sendable {
         let written = try String(contentsOf:local,encoding:.utf8); precondition(docOwner(written) == first.workID && docOwner("<!-- Orch 1234 -->\n") == nil && docOwner(" " + docMarker(first.workID!)) == nil && docOwner("") == nil)
         // 갱신: 표식이 있는 파일은 바꾸고 사용자의 다른 파일은 그대로 둡니다. 이름의 대소문자만 다른 폴더도 같은 폴더로 봅니다.
         mock.with { m in for key in saved.keys { m.files[key] = docMarker(first.workID!) + "이전" }; m.files[base + "메모.md"] = "사용자" }
+        try await save(first); precondition(mock.with { $0.files } == saved.merging([base + "메모.md":"사용자"]) { $1 })
         // 이름이 같은 다른 스토리는 작업 번호를 붙인 폴더에 저장하고, 다시 저장해도 같은 폴더를 씁니다.
         let second = story("행사: 복사"), suffix = "docs/Orch/행사- 복사 (\(second.workID!.uuidString.prefix(8).lowercased()))/"
+        for _ in 0..<2 { try await save(second); let now = mock.with { $0.files }; precondition(saved.allSatisfy { now[$0.key] == $0.value } && now.filter { $0.key.hasPrefix(suffix) }.count == count && now.count == count * 2 + 1) }
+        try await save(first); precondition(mock.with { $0.files.count } == count * 2 + 1)
         // 사용자가 만든 문서가 있으면 아무것도 쓰지 않습니다.
         let lld = saved.keys.first { $0.hasPrefix(base + "LLD_") }!
         for text in ["# 내 문서\n","---\ntag: x\n---\n" + docMarker(first.workID!)] {
             mock.with { $0.files = [lld:text]; $0.log = [] }
+            let message = await expect(.conflict) { try await save(first) }
             precondition(message.contains(lld) && mock.with { $0.files } == [lld:text] && mock.calls("create").isEmpty)
         }
         // 존재 여부를 확인하지 못하면(목록 실패, 읽기 실패, 폴더 밖 경로로 응답) 쓰지 않습니다.
         for tool in ["list_vault_files","get_vault_file"] {
             mock.with { $0.files = saved; $0.log = []; $0.failing = { name,_ in name == tool ? "읽을 수 없음" : nil } }
+            _ = await expect(.tool) { try await save(first) }; precondition(mock.with { $0.files } == saved && mock.calls("create").isEmpty)
         }
         // 일부만 저장한 뒤 다시 저장하면 자기 표식을 알아보고 끝까지 저장합니다.
         let last = saved.keys.sorted().last!
         mock.with { $0.files = [:]; $0.log = []; $0.failing = { name,path in name == "create_vault_file" && path == last ? "디스크 오류" : nil } }
+        _ = await expect(.tool) { try await save(first) }; precondition((1..<count).contains(mock.with { $0.files.count }))
+        mock.with { $0.failing = { _,_ in nil } }; try await save(first); precondition(mock.with { $0.files } == saved)
         // 문서가 1000개를 넘으면 스토리 폴더만 다시 확인합니다.
         mock.with { m in for i in 0..<1000 { m.files["docs/Orch/가/\(i).md"] = "x" } }
+        let third = story("하위"); try await save(third); precondition(mock.with { $0.files.count } == 1000 + count * 2 && mock.calls("list_vault_files docs/Orch/하위").count == 2)   // 폴더가 없으면 NFD 표기로 한 번 더 찾습니다.
+        // 겹치는 저장: 폴더 이름이 같아지는 스토리들이 동시에 완료되어도 각자의 문서가 모두 남습니다.
+        // 앞선 저장이 실패하거나, 기다리는 동안 삭제하거나 되돌린 스토리는 그 스토리만 건너뜁니다.
+        final class Waiting: @unchecked Sendable { var story:Feature?; init(_ story:Feature) { self.story = story } }
+        for titles in [["보고서","보고서"],["A/B 테스트","A-B 테스트"]] {
+            let pair = titles.map { story($0) }, all = [pair[0],story("중간 실패"),story(titles[0]),story(titles[0]),pair[1]].map(Waiting.init)
+            mock.with { $0.files = [:]; $0.log = []; $0.delay = { tool,_ in tool == "list_vault_files" ? 0.2 : 0 }; $0.failing = { tool,path in tool == "create_vault_file" && path.contains("중간 실패") ? "디스크 오류" : nil } }
+            let jobs = try all.map { item in let http = try client(); return Task { @MainActor in try await VaultClient.archive(with:{ http }) { item.story.flatMap { $0.needsArchive ? ($0,"docs") : nil } } } }
+            try await Task.sleep(for:.milliseconds(50)); await MainActor.run { all[2].story = nil; all[3].story?.reactivate() }
+            var dates = [Date?](); for job in jobs { dates.append(try? await job.value) }
+            let kept = mock.with { m in pair.map { f in m.files.values.filter { docOwner($0) == f.workID }.count } }
+            precondition(kept == pair.map { FeatureDocuments(f:$0).files().count },"겹치는 저장에서 문서가 사라짐: \(titles) → \(kept)")
+            precondition(dates == [pair[0].completedAt,nil,nil,nil,pair[1].completedAt] && mock.with { $0.files.count } == kept.reduce(0,+) && mock.calls("create").count == kept.reduce(0,+) + 1)   // 실패한 쓰기 1건
+        }
         // 같은 완료 시각은 한 번만 저장하고, 다시 완료하면 다시 저장합니다. 실행한 적이 없는 스토리는 저장하지 않습니다.
         var f = first; precondition(f.needsArchive); f.vaultSavedAt = f.completedAt; precondition(!f.needsArchive)
         f = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(f)); precondition(!f.needsArchive)

@@ -247,6 +247,8 @@ struct Workspace: View {
     @State var modal = ""
     @State var page = ""   // 설정 화면을 열 때 처음 보여 줄 항목
     @State var archiving = Set<UUID>()
+    @State var vaultSaves = [String:Int]()   // 프로젝트별로 Obsidian에 저장한 횟수
+    @State var vaultLink = VaultLink.saved
     @State var documents = [String:VaultList]()
     @State var note = ""
     @State var stage = DiagramState()
@@ -320,6 +322,7 @@ struct Workspace: View {
         .onChange(of:folders) { UserDefaults.standard.set(folders,forKey:foldersKey) }
             // 자동으로 완료되거나 되돌아간 스토리는 지금 보고 있을 때만 펼칩니다. 직접 옮기는 스토리는 항상 선택된 스토리입니다.
         }
+        .onReceive(NotificationCenter.default.publisher(for:VaultLink.changed)) { _ in vaultLink = VaultLink.saved }
         .onChange(of:completions(items)) { old,new in for (id,date) in new where old[id] != date { archive(id) } }
         .onAppear {
             if let whale = Self.whale { NSApplication.shared.applicationIconImage = whale }
@@ -378,6 +381,7 @@ struct Workspace: View {
     @ViewBuilder func folderGroup(_ project:String,_ folder:StoryFolder) -> some View {
         let expanded = Binding(get:{ isOpen(folders,project,folder) },set:{ folders[project,default:[:]][folder.rawValue] = $0 })
         if folder == .documents {
+            RelatedDocuments(project:project,settled:modal.isEmpty,saves:vaultSaves[project] ?? 0,expanded:expanded,list:$documents[project],connect:{ show("설정",page:"Obsidian") },configure:{ settingsProject = project; show("프로젝트 설정",page:"관련 문서") })
         } else {
             DisclosureGroup(isExpanded:expanded) {
                 VStack(alignment:.leading,spacing:5) {
