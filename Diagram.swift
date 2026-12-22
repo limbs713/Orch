@@ -1,6 +1,7 @@
 import SwiftUI
 
 let amber = Color(red:0.72,green:0.39,blue:0.02)
+let liveBlue = Color(red:0.04,green:0.42,blue:0.93)
 struct Diagram: View {
     let f: Feature
     let selected: Int
@@ -114,10 +115,12 @@ struct Diagram: View {
             let rect = CGRect(x:p.x - cw/2,y:p.y - ch/2,width:cw,height:ch)
             let card = RoundedRectangle(cornerRadius:10*scale + (10 - 10*scale)*t)
             let fadeOut: Double = min(1,max(0,(0.55 - t)/0.35)), fadeIn: Double = min(1,max(0,(t - 0.35)/0.4))
+            let glow: Color = t == 1 ? ink.opacity(0.06) : (live ? liveBlue : purple).opacity(0.05 + focus*0.11 + (0.01 - focus*0.11)*t)
             let grow: CGFloat = scale/1.22 + (14/(13*1.22) - scale/1.22)*CGFloat(t) // 컴팩트 이름 글자 크기 → 확장 이름 글자 크기
             return ZStack {
                 card.path(in:rect).fill(.white).shadow(color:glow,radius:(3 + 6*focus*(1-t))*shrink,y:2*shrink)
                 card.path(in:rect).fill(d.tone(i).opacity(active ? 0.055 : 0))
+                card.path(in:rect.insetBy(dx:line/2,dy:line/2)).stroke(live ? liveBlue : d.slate.opacity(0.19),lineWidth:line)
                 if t < 1 || !d.expanded { d.node(i,width:140*1.22,focus:focus,scale:1.22*grow,wide:false).opacity(fadeOut).position(p).allowsHitTesting(t < 0.5) }
                 if t > 0 || d.expanded { d.node(i,width:width).scaleEffect(min(cw/width,ch/80)).opacity(fadeIn).position(p).allowsHitTesting(t > 0.5) }
             }

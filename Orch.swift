@@ -139,6 +139,27 @@ struct OrchSpinner: ProgressViewStyle {
         }
     }
 }
+// 작업 중이면 동그라미만 1.2초 주기로 깜빡입니다. 그 밖에는 타이머가 없습니다.
+struct StoryDot: View {
+    let state:StoryState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var color: Color {
+        switch state {
+        case .working: liveBlue
+        case .done: .gray
+        case .attention: .red
+        case .review: purple
+        }
+    }
+    var body: some View {
+        Group {
+                TimelineView(.animation(minimumInterval:1.0/30)) { context in
+                    Circle().fill(color).opacity(0.65 + 0.35 * cos(context.date.timeIntervalSinceReferenceDate / 1.2 * 2 * .pi))
+                }
+            } else { Circle().fill(color) }
+        }.frame(width:7,height:7)
+    }
+}
 struct OrchMenu<Content:View>: View {
     let title:String
     @ViewBuilder let content:() -> Content
@@ -342,6 +363,7 @@ struct Workspace: View {
                 }
     }
     func storyRow(_ i:Int) -> some View {
+        let name = a.title
         return HStack(spacing:0) {
             }
     }

@@ -79,6 +79,11 @@ struct Feature: Codable {
     var unitEvidence: String?
     var qualityConfirmed: Bool?
     var running: Bool { step < 3 && !waiting && !failed }
+    // 사이드바의 동그라미가 나타내는 상태. 위에서부터 먼저 맞는 것을 씁니다.
+        if completedAt != nil { return .done }
+        if failed || analysisError != nil || (managed && (4...6).contains(step) && testError != nil) { return .attention }
+        return step == 7 ? .review : .waiting
+    }
     var status: String {
         if managed && (4...6).contains(step) {
             if failed { return "테스트 실패" }
@@ -759,6 +764,13 @@ extension Feature {
         var restored = story; restored.restoreProgress(); assert(restored.step == 3 && restored.folder == .active)
         story.reactivate(); assert(story.step == 7 && story.folder == .active && story.history.last == "완료 → 진행 중")
         for step in 0..<7 { var x = Feature.samples[3]; x.step = step; let log = x.history; x.complete(); assert(x.completedAt == nil && x.history == log) }
+        // 동그라미 상태의 우선순위
+        var dot = Feature.samples[3]; assert(dot.state(busy:false) == .review && dot.state(busy:true) == .working)
+        dot.complete(); dot.failed = true; assert(dot.state(busy:false) == .done && dot.state(busy:true) == .working)
+        dot = Feature.samples[3]; dot.failed = true; assert(dot.state(busy:false) == .attention)
+        dot.failed = false; dot.analysisError = "중단"; assert(dot.state(busy:false) == .attention)
+        dot = Feature.samples[2]; dot.workID = UUID(); dot.testError = "실패"; assert(dot.state(busy:false) == .waiting)
+        dot.step = 5; assert(dot.state(busy:false) == .attention)
         // 폴더의 펼침 상태: 기본값, 저장, 이름 변경, 삭제
         assert(StoryFolder.allCases.map(\.rawValue) == ["documents","active","done"] && StoryFolder.allCases.map(\.title) == ["관련 문서","진행 중","완료"])
         assert(StoryFolder.allCases.filter { isOpen([:],"A",$0) } == [.active])
