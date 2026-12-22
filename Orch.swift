@@ -24,6 +24,10 @@ func moving(_ state:FolderState,_ project:String,to name:String?) -> FolderState
 func pill(_ str:String,_ color:Color) -> some View {
     Text(str).font(.system(size:11,weight:.semibold)).foregroundStyle(color).padding(.horizontal,9).padding(.vertical,4).background(color.opacity(0.1),in:Capsule())
 }
+/// 폭에 맞춰 줄바꿈하는 배지 묶음. 요구사항 번호처럼 길이가 비슷한 짧은 값에 쓴다.
+func pills(_ labels:[String],_ color:Color) -> some View {
+    LazyVGrid(columns:[GridItem(.adaptive(minimum:78),spacing:6,alignment:.leading)],alignment:.leading,spacing:6) { ForEach(labels,id:\.self) { pill($0,color).fixedSize() } }
+}
 struct OrchButton: ButtonStyle {
     enum Kind { case regular, primary, danger }
     let kind:Kind, small:Bool

@@ -283,6 +283,8 @@ extension Feature {
 #if !FLOW_CHECK
 struct ArchitectureMap: View {
     let graph:ArchitectureData
+    /// API(endpoint)별 요구사항 번호.
+    let requirements:[String:[String]]
     @State private var selected:String?
     @State private var hovered:String?
     // 순서 계산은 설계가 바뀔 때만 한다. 마우스를 올릴 때마다 다시 계산하지 않는다.
@@ -396,6 +398,8 @@ struct ArchitectureMap: View {
                     pill(c.group,tint(c))
                     Text(c.name).font(.system(size:17,weight:.bold)).fixedSize(horizontal:false,vertical:true).padding(.top,2)
                     Text(c.role).font(.system(size:13)).lineSpacing(5).fixedSize(horizontal:false,vertical:true)
+                    let related = Set(graph.links.filter { $0.from == c.name || $0.to == c.name }.flatMap { $0.endpoints ?? [] }.flatMap { requirements[$0] ?? [] }).sorted()
+                    if !related.isEmpty { Text("관련 요구사항").font(.system(size:12,weight:.semibold)).padding(.top,4); pills(related,purple) }
                 }
                 Divider()
                 let layout = beside ? AnyLayout(VStackLayout(alignment:.leading,spacing:28)) : AnyLayout(HStackLayout(alignment:.top,spacing:32))
@@ -422,6 +426,9 @@ struct ArchitectureMap: View {
             HStack(spacing:6) { Text(title).bold(); Text("\(links.count)").foregroundStyle(.secondary) }.font(.system(size:13))
             ForEach(links.indices,id:\.self) { i in
                 let apis = links[i].endpoints ?? [], name = links[i][keyPath:other]
+                let list = VStack(alignment:.leading,spacing:12) {
+                    ForEach(apis,id:\.self) { api in VStack(alignment:.leading,spacing:5) { if let ids = requirements[api] { pills(ids,purple) }; endpointLabel(api,ink) } }
+                }
                 VStack(alignment:.leading,spacing:6) {
                     Button { selected = name } label: { Text(name).font(.system(size:14,weight:.semibold)).fixedSize(horizontal:false,vertical:true).foregroundStyle(purple).multilineTextAlignment(.leading).contentShape(Rectangle()) }
                         .buttonStyle(.plain).textSelection(.disabled).accessibilityHint("이 구성 요소를 선택합니다.")
