@@ -152,6 +152,8 @@ extension Feature {
             }
         }
         if let level = designLevel { designLevel = min(level,stage) }
+        // 빈 목록은 다시 생성해야 한다는 뜻이다. 항목을 지우면 recoverTestFiles가 예전 테스트를 찾아 다시 등록한다.
+        results = nil; observations = nil; failed = false; testFiles = (testFiles ?? [:]).mapValues { _ in [] }; testError = nil
         if affected {
             for i in stage..<gates.count { gates[i] = true }
             history.append("\(stages[stage]) 변경 · \(stages[(stage+1)...6].joined(separator:", ")) 단계를 다시 확인해야 합니다.")
@@ -165,6 +167,15 @@ extension Feature {
         else { completedTasks = nil; implementationNote = nil }
         if edits == nil { edits = [:] }
         edits?[key] = updated.edited(from:old)
+        if updated.endpoint != old.endpoint, let graph = architectureData {
+            // 다른 요구사항이 아직 쓰는 예전 값은 남기고, 같은 값을 두 번 적지 않는다.
+            let shared = plans.contains { $0.endpoint == old.endpoint }
+            architectureData = ArchitectureData(components:graph.components,links:graph.links.map { link in
+                var link = link
+                link.endpoints = link.endpoints.map { list in list.flatMap { $0 != old.endpoint ? [$0] : (shared ? [$0] : []) + (list.contains(updated.endpoint) ? [] : [updated.endpoint]) } }
+                return link
+            })
+        }
         if managed { invalidate(after:step) }
         history.append("\(stages[step]) · \(updated.name) 수정")
     }

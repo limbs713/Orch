@@ -6,6 +6,8 @@ let green = Color(red:0.05,green:0.55,blue:0.41)
 let key = "orch.demo.features.v1"
 let gatesKey = "orch.gates.v1", sourceStartKey = "orch.env.sourceStart"
 func savedGates(_ value:Any?) -> [Bool] { (value as? [Bool]).flatMap { $0.count == 3 ? $0 : nil } ?? [true,true,true] }
+// 이미 지나간 단계와, 설정을 바꾸지 않은 단계의 승인 대기는 그대로 둡니다.
+func applying(_ gates:[Bool], from old:[Bool], to items:[Feature]) -> [Feature] {
 }
 func startFolder(_ saved:String?, home:String) -> String {
     let path = ((saved ?? "") as NSString).expandingTildeInPath; var folder: ObjCBool = false

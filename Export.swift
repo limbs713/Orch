@@ -438,6 +438,7 @@ extension String { var nonEmpty: String? { isEmpty ? nil : self } }
             precondition(held.contains("|FR-01-01 보류 기능|결정 보류|") && !held.contains("### 범위 밖\n미작성"))
             var ed = g.plans[0]; ed.mitigation = "재시도"; precondition(ed.edited(from:g.plans[0]).fmea == nil && g.plans[0].edited(from:g.plans[0]).fmea != nil)
             var inj = g; inj.apiCommon = APICommon(headers:"A\n## 주입",version:"v1\n# x"); precondition(!FeatureDocuments(f:inj).files()["API_열람실-빈자리-보기.md"]!.contains("\n## 주입"))
+            var kept = g; kept.step = 5; kept.testFiles = [5:[],6:["a"]]; kept.invalidate(after:1); precondition(kept.testFiles == [5:[],6:[]])
             var c = g; c.invalidate(after:1)
             precondition(c.plans[0].fmea == nil && c.apiCommon?.version == "URL 경로의 v1")
             c.invalidate(after:0)

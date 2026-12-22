@@ -710,7 +710,11 @@ extension Feature {
         assert(redo.proposal == nil && redo.deferred?.isEmpty == true && redo.blocker == nil)
         redo.advance(); assert(redo.step == 1 && redo.requirements.map(\.name) == ["검색"] && redo.spinOff(number:9) == nil)
         var early = Feature.samples[2], later = Feature.samples[0], done = Feature.samples[3]; early.gates = [true,true,true]; later.gates = [true,false,true]; done.gates = [false,true,false]
+        let approvals = applying([false,true,false],from:[true,false,true],to:[early,later,done])
         precondition(early.step == 0 && later.step == 1 && done.step == 7)
+        precondition(approvals[0].gates == [false,true,false] && approvals[1].gates == [true,true,false] && approvals[2].gates == [false,true,false] && applying([true,true,true],from:[false,false,false],to:[done])[0].gates == [false,true,false])
+        // 1단계가 자동인 설정에서 이전 단계로 돌아와 승인을 기다리는 스토리는 2단계 설정만 바꿔도 계속 기다린다
+        precondition(applying([true,false,false],from:[true,false,true],to:[{ var f = later; f.gates = [true,true,true]; return f }()])[0].gates == [true,true,false])
         precondition(savedGates(nil) == [true,true,true] && savedGates([false,true]) == [true,true,true] && savedGates([false,true,false]) == [false,true,false])
         let folder = FileManager.default.temporaryDirectory.path, missingFolder = folder + "/orch-missing-\(UUID().uuidString)"
         precondition(startFolder(nil,home:"/home") == "/home" && startFolder("",home:"/home") == "/home" && startFolder(missingFolder,home:"/home") == "/home" && startFolder("relative",home:"/home") == "/home")
@@ -752,6 +756,16 @@ extension Feature {
         var changedPlan = contract.plans[0]; changedPlan.auth = "관리자"
         contract.saveEdit(changedPlan,at:0)
         assert(contract.designLevel == 1 && contract.plans[0].auth == "관리자" && contract.plans.allSatisfy { $0.function.isEmpty })
+        // endpoint를 바꾸면 아키텍처 연결도 바뀌고, 다른 요구사항이 쓰는 예전 값은 남는다
+        var linked = hand; linked.step = 1
+        let before = linked.plans.map(\.endpoint)
+        linked.architectureData = ArchitectureData(components:[],links:[.init(from:"화면",to:"API",action:"요청",endpoints:before),.init(from:"API",to:"DB",action:"조회",endpoints:nil)])
+        var movedPlan = linked.plans[0]; movedPlan.endpoint = "GET /found"; linked.saveEdit(movedPlan,at:0)
+        assert(linked.architectureData?.links.map(\.endpoints) == [["GET /found",before[1]],nil])
+        movedPlan = linked.plans[1]; movedPlan.endpoint = "GET /found"; linked.saveEdit(movedPlan,at:1)
+        assert(linked.architectureData?.links[0].endpoints == ["GET /found"])
+        movedPlan.endpoint = "GET /sorted"; linked.saveEdit(movedPlan,at:1)
+        assert(linked.architectureData?.links[0].endpoints == ["GET /found","GET /sorted"])
         changedPlan = hand.plans[0]; changedPlan.function = "search()"
         hand.saveEdit(changedPlan,at:0)
         assert(hand.designLevel == 2 && hand.plans.map(\.function) == ["search()","sort()"])

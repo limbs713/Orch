@@ -23,8 +23,12 @@ extension Feature {
                 }
             }
         }
+        var changed = [Bool:[String]]()
         for stage in 4...min(step,6) where testFiles?[stage]?.isEmpty != true && !Worktree.present(testFiles?[stage] ?? [],root:root) {
             // 이미 등록한 테스트나 리뷰 중인 스토리는, 커밋했다는 이유만으로 결과를 지우고 이전 단계로 돌아가지 않도록 커밋하지 않은 파일만 찾는다.
+            let committed = step < 7 && testFiles?[stage] == nil, files = changed[committed] ?? Worktree.changedFiles(root,base:committed ? baseCommit : "HEAD")
+            changed[committed] = files
+            let paths = existingTests(stage,root:root,changed:files)
             guard !paths.isEmpty else { continue }
             if testFiles?[stage] != nil { resetTestRun(stage,current:stage == step) }
             testFiles?[stage] = paths
@@ -34,8 +38,10 @@ extension Feature {
     private static func isTestPath(_ parts:[String]) -> Bool {
         parts.contains { ["test","tests","__tests__","spec","specs"].contains($0) } || parts.last!.range(of:#"(^test|[._-](test|spec)|tests?\.|postman_collection\.)"#,options:.regularExpression) != nil
     }
+    func existingTests(_ stage:Int, root:URL, changed:[String]? = nil) -> [String] {
         let names = [5:"orch.postman_collection.json",6:"orch.spec.ts"]
         // ponytail: 이 작업 공간에서 새로 생기거나 바뀐 파일만. 후보 2000개, 파일당 300KB까지만 메인 스레드에서 동기로 읽음. 더 큰 저장소는 테스트 생성 버튼이 남음
+        let candidates = (changed ?? Worktree.changedFiles(root,base:baseCommit)).filter { path in
             let parts = path.lowercased().components(separatedBy:"/")
         }.prefix(2000)
         for path in candidates {
@@ -327,12 +333,20 @@ enum Automation {
         }
         // 아직 등록하지 않은 테스트는 커밋했어도 찾는다
         var late = kept; late.step = 5; late.testFiles = [:]; late.recoverTestFiles(); precondition(late.testFiles?[4] == ["test_moved.py"])
+        // 찾는 범위가 다른 단계가 섞여 있어도 등록된 4단계는 커밋하지 않은 파일에서만, 등록하지 않은 5단계는 커밋한 파일까지 찾는다
+        try late.checks(5).map(\.id).joined(separator:"\n").write(to:root.appendingPathComponent("orch.postman_collection.json"),atomically:true,encoding:.utf8)
+        try git([["add","-A"],["commit","-qm","postman"]])
+        late.testFiles = [4:["test_app.py"]]; late.recoverTestFiles(); precondition(late.testFiles == [4:["test_app.py"],5:["orch.postman_collection.json"]])
+        try git([["reset","-q","--hard","HEAD~2"]])
         try body.write(to:root.appendingPathComponent("test_new.py"),atomically:true,encoding:.utf8)
         precondition(f.existingTests(4,root:root) == ["test_new.py"])
         var g = f; g.edits = Dictionary(uniqueKeysWithValues:zip(f.requirementIndices,f.plans).map { ($0,$1) }); g.workID = id; g.designLevel = 2; g.step = 6; g.failed = true; g.testError = "실패"; g.testFiles = [4:["gone_test.py"]]
         g.results = Dictionary(uniqueKeysWithValues:(g.checks(4)+g.checks(6)).map { ($0.id,"통과") }); g.unitEvidence = "TOTAL 90%"; g.qualityConfirmed = true
         g.recoverTestFiles()
         precondition(g.testFiles?[4] == ["test_new.py"] && g.failed && g.testError == "실패" && g.unitEvidence == nil && g.qualityConfirmed == nil && g.result("FR.01.UNIT.001") == "미실행")
+        // 설계를 바꾼 뒤에는 작업 공간에 남은 예전 테스트를 새 설계의 테스트로 등록하지 않는다
+        var redesigned = g; redesigned.invalidate(after:1); redesigned.edits = g.edits; redesigned.designLevel = 2; redesigned.step = 4; redesigned.recoverTestFiles()
+        precondition(redesigned.existingTests(4,root:root) == ["test_new.py"] && redesigned.testFiles?[4] == [] && redesigned.testRoot == nil && redesigned.status == "생성 대기")
         // 에이전트 방식: 작업 전 사용자 변경은 보존하고, 에이전트가 건드린 파일만 검증하고 되돌린다.
         func path(_ name:String) -> URL { root.appendingPathComponent(name) }
         func read(_ name:String) -> String? { try? String(contentsOf:path(name),encoding:.utf8) }
