@@ -127,6 +127,22 @@ struct OrchSegment<T:Hashable>: View {
 }
 struct OrchDisclosure: DisclosureGroupStyle {
     var indent = CGFloat(20)
+    func makeBody(configuration:Configuration) -> some View { Content(configuration:configuration,indent:indent,open:configuration.isExpanded) }
+    // LazyVStack이 스크롤 중에 만든 행에서는 펼침 값이 바뀌어도 makeBody가 다시 실행되지 않아(macOS 15.6) 이 뷰가 펼침 상태를 직접 가진다.
+    private struct Content: View {
+        let configuration:Configuration
+        let indent:CGFloat
+        @State var open:Bool
+        var body:some View {
+            VStack(alignment:.leading,spacing:8) {
+                Button { withAnimation(.easeOut(duration:0.15)) { open.toggle(); configuration.isExpanded = open } } label: {
+                    HStack(spacing:8) {
+                        Image(systemName:open ? "chevron.down" : "chevron.right").font(.system(size:10,weight:.semibold)).frame(width:12)
+                        configuration.label; Spacer(minLength:0)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityValue(open ? "펼침" : "접힘")
+                if open { configuration.content.padding(.leading,indent) }
+            }.onChange(of:configuration.isExpanded) { open = $1 }
         }
     }
 }
