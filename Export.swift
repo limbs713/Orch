@@ -312,6 +312,9 @@ struct FeatureDocuments {
         precondition(next != draft && text == unchanged && detail.contains("FR.01.ITC.001"))
         precondition(api.contains("HTTP 202 · 대기") && api.contains("HTTP 429 · 요청 횟수 초과") && api.contains("RATE_LIMIT"))
         precondition(detail.contains("202") && detail.contains("429"))
+        // 완료로 옮기기 전에는 문서 머리말에 "완료"로 표시하지 않는다
+        var story = Feature.samples[3]
+        func headed(_ title:String) -> Bool { FeatureDocuments(f:story).files().values.allSatisfy { $0.contains("(UTC) · 날씨 · \(title)\n") } }
     }
 }
 #endif

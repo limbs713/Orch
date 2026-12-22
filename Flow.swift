@@ -88,6 +88,7 @@ struct Feature: Codable {
         if failed { return step == 3 ? "빌드 실패" : "테스트 실패" }
         if analysisError != nil { return analysisState ?? "확인 필요" }
         if managed && step > 0 && !ready { return "설계 전" }
+        if step == 7 { return stageTitle }
         if step == 0 && requirements.isEmpty { return "분석 전" }
         return waiting ? "승인 대기" : step >= 4 ? "검증 중" : "진행 중"
     }
@@ -744,6 +745,9 @@ extension Feature {
         var fieldless = try JSONSerialization.jsonObject(with:storyData) as! [String:Any]
         assert(fieldless.removeValue(forKey:"completedAt") != nil)
         let oldStory = try JSONDecoder().decode(Feature.self,from:JSONSerialization.data(withJSONObject:fieldless)); assert(oldStory.completedAt == nil && oldStory.folder == .active && oldStory.step == 7)
+        var reopened = story; reopened.reopen(1,reason:"재검토"); assert(reopened.step == 1 && reopened.completedAt == nil && reopened.folder == .active && reopened.history.last == "완료 → API·아키텍처 · 재검토")
+        var unfinished = Feature.samples[3]; unfinished.reopen(1,reason:"재검토"); assert(unfinished.history.last == "테스트 완료 → API·아키텍처 · 재검토")
+        unfinished = Feature.samples[3]; unfinished.restoreProgress(); assert(unfinished.history.last?.hasPrefix("테스트 완료 → 구현 · ") == true)
         var restored = story; restored.restoreProgress(); assert(restored.step == 3 && restored.folder == .active)
         story.reactivate(); assert(story.step == 7 && story.folder == .active && story.history.last == "완료 → 진행 중")
         for step in 0..<7 { var x = Feature.samples[3]; x.step = step; let log = x.history; x.complete(); assert(x.completedAt == nil && x.history == log) }
