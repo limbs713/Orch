@@ -583,6 +583,9 @@ extension Integration {
     private(set) var notices = [String:ReviewFailure]()
     var drafts = [String:ReviewDraft]()
     var picks = [String:[String:Int]]()
+    /// 고른 변경과 해결된 코멘트를 펼친 스토리. 탭이나 스토리를 바꾸면 뷰가 새로 만들어지므로 여기에 둔다.
+    var chosen = [UUID:String]()
+    var expanded = Set<UUID>()
     private let secret: Repository.Secret, timeout: Double
     init(timeout:Double = 12,secret:@escaping Repository.Secret = { try await RepositorySecrets.read($0) }) { self.timeout = timeout; self.secret = secret }
 
@@ -763,6 +766,7 @@ struct ReviewPanel: View {
             if item.unresolved > 0 { parts.append("코멘트 \(item.unresolved)건") }
             if let short = item.short, short > 0 { parts.append(kind == .gerrit ? "점수 부족" : kind == .gitlab ? "승인 \(short)명 부족" : "승인 부족") }
         }
+        return Button { store.chosen[id] = item.id } label: {
             VStack(alignment:.leading,spacing:5) {
                 HStack(spacing:5) { if item.state == .merged { Image(systemName:"checkmark.circle.fill").foregroundStyle(green) }; Text(verbatim:item.id).foregroundStyle(quiet).monospacedDigit() }.font(.system(size:12))
                 Text(verbatim:item.title).font(.system(size:13,weight:.semibold)).foregroundStyle(picked ? purple : ink).lineLimit(2).multilineTextAlignment(.leading).fixedSize(horizontal:false,vertical:true)
@@ -863,6 +867,7 @@ private struct ReviewDetail: View {
             if open.isEmpty && item.limits.isEmpty { Text(item.threads.isEmpty ? "아직 작성된 코멘트가 없습니다." : "해결되지 않은 코멘트가 없습니다.").foregroundStyle(quiet) }
             ForEach(open + plain) { card($0) }
             if !closed.isEmpty {
+                DisclosureGroup("해결된 코멘트 \(closed.count)건",isExpanded:Binding(get:{ store.expanded.contains(id) },set:{ if $0 { store.expanded.insert(id) } else { store.expanded.remove(id) } })) { VStack(spacing:10) { ForEach(closed) { card($0) } } }.disclosureGroupStyle(OrchDisclosure(indent:0)).padding(.top,4)
             }
         }
     }
@@ -1279,6 +1284,8 @@ extension Workspace {
         fake.mark(); store.drafts[key] = ReviewDraft(text:"답글"); store.picks[ReviewStore.pick(id,item)] = ["Code-Review":1]; expect(fake.lines.isEmpty)
         // 실패하면 작성한 글이 남고, 거절된 경우에는 다시 보낼 수 있다.
         fake.on("POST \(path)/discussions/d1/notes",[:],403); await reply(); expect(store.notices[key]?.kind == .refused && store.drafts[key]?.text == "답글" && store.sending == nil && fake.lines.count == 1)
+        // 같은 MR과 스레드라도 다른 스토리에는 작성 중인 글과 전송 결과가 표시되지 않는다.
+        let elsewhere = ReviewStore.key(UUID(),item,"d1"); expect(store.drafts[elsewhere] == nil && store.notices[elsewhere] == nil && store.picks[ReviewStore.pick(UUID(),item)] == nil)
         // 응답이 없으면 다시 조회하기 전에는 보내지 않는다. 조회해서 등록된 것을 확인하면 작성란을 비운다.
         fake.set("POST \(path)/discussions/d1/notes",nil); fake.mark(); await reply(); await reply(); expect(store.notices[key]?.kind == .unknown && store.drafts[key]?.text == "답글" && fake.writes.count == 1)
         store.dismiss(key); expect(store.notices[key]?.kind == .unknown); store.drafts[key] = ReviewDraft(text:" 답글\n")
