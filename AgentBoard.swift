@@ -30,6 +30,7 @@ extension Workspace {
     }
     @ViewBuilder var analysisControls: some View {
         } else {
+            if (1...3).contains(f.step) { backButton }
             Spacer()
             if f.step == 0 { Button("직접 작성") { show("요구사항 작성") }.buttonStyle(OrchButton()) }
             if f.failed && f.step >= 4 { Button("원인 분류") { cause = 0; show("실패 원인") }.buttonStyle(OrchButton()) }

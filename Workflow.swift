@@ -88,6 +88,19 @@ extension Feature {
         }
         history.append("\(id) · \(passed ? "통과" : "실패") · \(text)")
     }
+    /// Keeps every result; the gate is closed so the returned stage waits for the user instead of auto approving.
+    mutating func goBack() {
+        guard (1...3).contains(step) else { return }
+        // A failed implementation must not pass on approval alone.
+        if step == 3 && (failed || analysisError != nil) { completedTasks = nil; implementationNote = nil }
+        history.append("\(stages[step]) → \(stages[step-1]) · 이전 단계로 돌아가기")
+        step -= 1; gates[step] = true; failed = false; analysisError = nil; repairCount = 0
+    }
+    var hasNextResult: Bool {
+        guard managed && step < 3 else { return false }
+        var next = self; next.step += 1
+        return next.blocker == nil
+    }
     mutating func reopen(_ target:Int, reason:String) {
         guard target >= 0, target <= min(step,6), !reason.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return }
         if target <= 3 { completedTasks = []; implementationNote = nil }

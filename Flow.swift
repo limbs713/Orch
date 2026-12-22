@@ -277,8 +277,10 @@ extension Feature {
         let cancellation = pending.contains(question) ? "보류 해제" : "결정 취소"
         saved[question] = hold ? nil : value
         if hold { pending.insert(question) } else { pending.remove(question) }
+        let changed = saved != (answers ?? [:]) || pending != (deferred ?? [])
         answers = saved; deferred = pending
         history.append("\(question)  ·  \(hold ? "보류" : value ?? cancellation)")
+        // Going back keeps the design, so a changed decision must not be approved together with it.
     }
     /// Held requirements whose holds are all answered after review continue as a separate feature.
     mutating func spinOff(number:Int) -> Feature? {
@@ -679,6 +681,28 @@ extension Feature {
         let folder = FileManager.default.temporaryDirectory.path, missingFolder = folder + "/orch-missing-\(UUID().uuidString)"
         precondition(startFolder(nil,home:"/home") == "/home" && startFolder("",home:"/home") == "/home" && startFolder(missingFolder,home:"/home") == "/home" && startFolder("relative",home:"/home") == "/home")
         precondition(startFolder(folder,home:"/home") == folder && startFolder("~",home:"/home") == NSHomeDirectory() && startFolder(#filePath,home:"/home") == "/home")
+        // Going back keeps results and waits for the user even with open gates
+        var back = draft.feature(project:"테스트",number:14,gates:[false,false,false])!
+        back.workID = UUID()
+        try back.acceptAnalysis(two); back.decide("정렬 기준은?",answer:"이름"); back.decide("정렬 방향은?",answer:"오름차순")
+        let untouched = back.history
+        back.goBack(); assert(back.step == 0 && back.history == untouched)
+        back.advance(); try back.acceptDesign(api2,stage:1); back.advance(); assert(back.step == 2 && !back.hasNextResult)
+        let design = back.designFields
+        back.goBack()
+        assert(back.step == 1 && back.designLevel == 1 && back.designFields == design && back.gates[1] && back.waiting && !back.running && !back.hasNextResult)
+        back.goBack()
+        assert(back.step == 0 && back.gates[0] && !back.running && back.hasNextResult)
+        back.decide("정렬 기준은?",answer:"이름"); assert(back.designLevel == 1 && back.designFields == design && back.hasNextResult)
+        back.decide("정렬 기준은?",answer:"날짜"); assert(back.designLevel == 0 && back.plans.isEmpty && !back.hasNextResult)
+        // Implementation results survive going back only when the implementation did not fail
+        var built = m; built.step = 3; built.designLevel = 2; built.completedTasks = [0,1]; built.implementationNote = "a.swift"
+        var passed = built; passed.goBack(); assert(passed.step == 2 && passed.completedTasks == [0,1] && passed.implementationNote == "a.swift" && passed.hasNextResult)
+        for broken in [true,false] {
+            var x = built; x.failed = broken; x.analysisError = broken ? nil : "중단"; x.repairCount = 2; x.goBack()
+            assert(x.step == 2 && x.completedTasks == nil && x.implementationNote == nil && !x.failed && x.analysisError == nil && x.repairCount == 0 && !x.hasNextResult)
+        }
+        built.step = 4; built.goBack(); assert(built.step == 4 && built.completedTasks == [0,1])
         print("Analysis checks passed")
     }
 }

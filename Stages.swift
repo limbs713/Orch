@@ -98,14 +98,20 @@ extension Workspace {
             }
         }
     }
+    var backButton: some View {
+        Button("← 이전 단계로 돌아가기") { goBack() }.buttonStyle(OrchButton())
+            .help("\(stages[max(f.step-1,0)]) 단계로 돌아갑니다. 현재 결과는 유지됩니다.")
+    }
     var stageFooter: some View {
         HStack {
+            if f.step == 3 { backButton }
             if f.failed {
                 Label("실패한 항목을 확인하고 원인을 분류하세요.",systemImage:"exclamationmark.triangle").foregroundStyle(.red)
                 Spacer(); Button("실패 항목 보기") { tab = 1 }.buttonStyle(OrchButton())
                 Button("원인 분류 및 재검증") { cause = 0; show("실패 원인") }.buttonStyle(OrchButton(.primary))
             } else if f.step == 7 {
             } else {
+                if let blocker = f.blocker { Text(blocker).lineLimit(2).help(blocker) }
                 Spacer()
             }
         }

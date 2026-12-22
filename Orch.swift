@@ -329,6 +329,8 @@ struct Workspace: View {
                     Button { tab = 1 } label: {
                     }.buttonStyle(.plain).foregroundStyle(amber)
                 Spacer()
+                Button("수정 요청") { show("수정 요청") }
+                if f.hasNextResult { Button("\(stages[f.step+1]) 다시 실행") { advance(index,rerun:true) }.disabled(blocker != nil) }
             } else if f.running { ProgressView().progressViewStyle(OrchSpinner()); Text("자동 승인 대기 중"); Spacer() }
             else { stageFooter }
         }.controlSize(.large)

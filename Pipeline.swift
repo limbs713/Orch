@@ -10,6 +10,9 @@ extension Workspace {
         save()
         if items[i].step >= 4 { items[i].recoverTestFiles(); items[i].restoreProgress(); save() }
         syncDocuments(i)
+        if items[i].step <= 3 && (rerun || items[i].blocker != nil) { startAnalysis(i) }
+    }
+    func goBack() {
     }
     /// Adds the feature split off from answered holds (its own work space) and starts its design.
     func splitHeld(_ i:Int) {
