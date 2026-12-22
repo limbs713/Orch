@@ -1,0 +1,753 @@
+import SwiftUI
+import AppKit
+#if CHECK
+import Network
+#endif
+
+// 플러그인 MCP Connector(mcp-tools-istefox)의 주소와 마지막으로 확인한 정보. 토큰은 키체인에만 저장합니다.
+struct VaultLink: Codable, Equatable {
+    let server, name, version:String
+    // 플러그인 설정에서 서버 이름을 바꾸면 vault 이름을 알 수 없습니다.
+    var vault:String? { name.hasPrefix("Obsidian - ") ? String(name.dropFirst(11)) : nil }
+    static let key = "orch.obsidian.v1", origin = "obsidian", standard = "http://127.0.0.1:27200/mcp"
+    static var saved:Self? {
+        get { UserDefaults.standard.data(forKey:key).flatMap { try? JSONDecoder().decode(Self.self,from:$0) } }
+    }
+    static func open(vault:String?,path:String) -> URL? {
+        return URL(string:"obsidian://open?" + query.joined(separator:"&"))
+    }
+}
+struct VaultError: LocalizedError, Equatable {
+    enum Kind { case offline, token, tools, timeout, size, expired, tool, outside, conflict, other }
+    let kind:Kind, message:String
+    init(_ kind:Kind,_ message:String) { self.kind = kind; self.message = message }
+    var errorDescription:String? { message }
+    var title:String {
+        switch kind {
+        case .offline: "Obsidian이 응답하지 않음"
+        case .token: "토큰 오류"
+        case .tools: "필요한 도구 없음"
+        case .timeout: "응답 시간 초과"
+        default: "연결 실패"
+        }
+    }
+    static let outside = Self(.outside,"프로젝트에 지정한 Obsidian 폴더 밖의 경로는 사용할 수 없습니다.")
+    static let unreadable = Self(.other,"Obsidian의 응답을 읽을 수 없습니다. 주소와 플러그인 버전을 확인해 주세요.")
+}
+enum VaultPath {
+    // 상대 경로를 나눕니다. 절대 경로, "..", 숨김 폴더, 빈 이름, 제어 문자가 있으면 nil입니다.
+    // 결합 문자가 붙은 "/"도 서버는 구분자로 읽으므로 글자가 아니라 바이트로 나눕니다.
+    static func parts(_ path:String) -> [String]? {
+        let list = path.utf8.split(separator:47,omittingEmptySubsequences:false).map { String(Substring($0)) }
+        return list.allSatisfy { !$0.isEmpty && $0.unicodeScalars.first != "." && !$0.unicodeScalars.contains { $0 == "\\" || $0.properties.generalCategory == .control } } ? list : nil
+    }
+    // 목록, 검색, 읽기, 저장이 모두 이 함수로 폴더 안의 경로인지 확인합니다. 밖이면 nil입니다. String 비교는 NFC와 NFD를 같게 봅니다.
+    static func relative(_ path:String,to folder:String) -> String? {
+        guard let base = parts(folder), let all = parts(path), all.count > base.count, all.starts(with:base) else { return nil }
+        return all.dropFirst(base.count).joined(separator:"/")
+    }
+    // 스토리 이름을 폴더 이름으로 바꿉니다. 경로와 Obsidian 링크에 쓸 수 없는 문자는 "-"로 바꿉니다.
+    static func name(_ title:String) -> String {
+        let trim = CharacterSet(charactersIn:".").union(.whitespacesAndNewlines)
+        var scalars = String.UnicodeScalarView()
+        for c in title.precomposedStringWithCanonicalMapping.unicodeScalars {
+            scalars.append("/\\:*?\"<>|#^[]".unicodeScalars.contains(c) ? "-" : CharacterSet.newlines.contains(c) || c.properties.generalCategory == .control ? " " : c)
+        }
+        var text = String(scalars).trimmingCharacters(in:trim)
+        while text.count > 80 || text.utf8.count > 200 { text.removeLast() }
+        text = text.trimmingCharacters(in:trim)
+        return text.isEmpty ? "스토리" : text
+    }
+}
+// Orch가 만든 문서의 첫 줄. 이 줄이 있고 스토리가 같을 때만 문서를 갱신합니다.
+func docMarker(_ id:UUID) -> String { "<!-- Orch \(id.uuidString) -->\n" }
+func docOwner(_ text:String) -> UUID? { UUID(uuidString:String(text.dropFirst(10).prefix(36))).flatMap { text.hasPrefix(docMarker($0)) ? $0 : nil } }
+
+    let path, name:String
+    var id:String { path }
+}
+
+// MCP Streamable HTTP 클라이언트. 작업마다 새로 만들어 차례로 요청합니다.
+actor VaultClient {
+    private static let limit = 4_000_000
+    // 플러그인 1.0.1에서 확인한 도구와 매개변수
+    private static let tools:[(name:String,parameters:[String])] = [("get_server_info",[]),("list_vault_files",["directory","limit"]),("get_vault_file",["path","format"]),
+        ("search_vault_smart",["query","filter","limit"]),("search_vault_simple",["query","contextLength","limit"]),("create_vault_file",["path","content"])]
+    // 키체인 확인 창이 반복해서 뜨지 않도록 앱이 실행되는 동안 메모리에 둡니다.
+    @MainActor static var login:Login?
+    @MainActor private static var loading:Task<Login?,Error>?
+        guard let link = VaultLink.saved else { throw VaultError(.other,"앱 설정의 Obsidian에서 먼저 연결해 주세요.") }
+        if login?.username != link.server {
+            loading = task; defer { loading = nil }
+        }
+        guard let login, login.username == link.server else { throw VaultError(.token,"앱 설정의 Obsidian에서 토큰을 다시 입력해 주세요.") }
+    }
+    private let url:URL, token:String, http:URLSession
+    private var session:String?, version:String?, ready = false, count = 0
+    private(set) var link:VaultLink
+
+    init(server:String,token:String,timeout:TimeInterval = 15) throws {
+        try AgentAPI.validate(server:server)
+        guard let url = URL(string:server), url.host != nil else { throw VaultError(.other,"Obsidian의 MCP 주소를 입력해 주세요.") }
+        guard !token.isEmpty, token.utf8.allSatisfy({ (33...126).contains($0) }) else { throw VaultError(.token,"토큰을 확인해 주세요. 빈칸 없이 토큰만 입력해야 합니다.") }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = timeout; config.timeoutIntervalForResource = timeout
+        if url.scheme?.lowercased() == "http" { config.connectionProxyDictionary = [:] }   // 이 Mac으로 보내는 토큰이 프록시를 거치지 않게 합니다.
+        self.url = url; self.token = token
+        http = URLSession(configuration:config,delegate:AgentAPI.NoRedirect(),delegateQueue:nil)
+        link = VaultLink(server:server,name:"",version:"")
+    }
+    deinit { http.invalidateAndCancel() }
+
+    private func send(_ method:String,_ params:[String:Any] = [:],notify:Bool = false) async throws -> [String:Any] {
+        count += 1
+        let id = count
+        var body:[String:Any] = ["jsonrpc":"2.0","method":method]
+        if !params.isEmpty { body["params"] = params }
+        if !notify { body["id"] = id }
+        var request = URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData)
+        let data = try JSONSerialization.data(withJSONObject:body), tooLarge = VaultError(.size,"문서가 너무 커서 Obsidian에 저장할 수 없습니다.")
+        guard data.count <= 1_048_576 else { throw tooLarge }   // 플러그인은 이보다 큰 요청의 연결을 끊습니다.
+        request.httpMethod = "POST"; request.httpBody = data
+        request.setValue("Bearer \(token)",forHTTPHeaderField:"Authorization")
+        request.setValue("application/json",forHTTPHeaderField:"Content-Type")
+        request.setValue("application/json, text/event-stream",forHTTPHeaderField:"Accept")
+        if let session { request.setValue(session,forHTTPHeaderField:"Mcp-Session-Id") }
+        if let version { request.setValue(version,forHTTPHeaderField:"MCP-Protocol-Version") }
+        do {
+            let (bytes,response) = try await http.bytes(for:request)
+            defer { bytes.task.cancel() }
+            guard let response = response as? HTTPURLResponse else { throw VaultError.unreadable }
+            switch response.statusCode {
+            case 200...299: break
+            case 300...399: throw VaultError(.other,"서버가 다른 주소로 연결을 요청했습니다. 최종 서버 주소를 입력해 주세요.")
+            case 401, 403: throw VaultError(.token,"토큰이 올바르지 않습니다. MCP Connector 설정에서 토큰을 복사해 다시 입력해 주세요.")
+            case 404 where session != nil: throw VaultError(.expired,"Obsidian과의 연결이 끊어졌습니다. 다시 시도해 주세요.")
+            case 404, 405: throw VaultError(.other,"이 주소에서 MCP 서버를 찾지 못했습니다. 주소를 확인해 주세요. 예: \(VaultLink.standard)")
+            case 413: throw tooLarge
+            default: throw VaultError(.other,"Obsidian이 요청을 처리하지 못했습니다. (HTTP \(response.statusCode))")
+            }
+            if method == "initialize" { session = response.value(forHTTPHeaderField:"Mcp-Session-Id") }
+            if notify { return [:] }
+            let stream = response.mimeType?.lowercased() == "text/event-stream"
+            var line = Data(), event = Data(), size = 0
+            for try await byte in bytes {
+                size += 1
+                guard size <= Self.limit else { throw VaultError(.size,"Obsidian의 응답이 너무 커서 읽지 못했습니다.") }
+                guard stream, byte == 10 else { line.append(byte); continue }
+                if line.last == 13 { line.removeLast() }
+                if line.isEmpty { if let value = try answer(event,id) { return value }; event = Data() }
+                else if line.starts(with:Data("data:".utf8)) { event += line.dropFirst(5) + [10] }
+                line = Data()
+            }
+            if stream && line.starts(with:Data("data:".utf8)) { event += line.dropFirst(5) }
+            guard let value = try answer(stream ? event : line,id) else { throw VaultError.unreadable }
+            return value
+        } catch let error as URLError {
+            switch error.code {
+            case .cancelled: throw CancellationError()
+            case .cannotConnectToHost, .cannotFindHost, .networkConnectionLost, .notConnectedToInternet, .dnsLookupFailed:
+                throw VaultError(.offline,"Obsidian에 연결할 수 없습니다. Obsidian이 실행 중이고 MCP Connector 플러그인이 켜져 있는지 확인해 주세요.")
+            default: throw VaultError(.other,"Obsidian에 연결하지 못했습니다. 주소를 확인해 주세요. (오류 \(error.code.rawValue))")
+            }
+        }
+    }
+    // 스트림에는 진행 알림이나 서버가 보낸 요청도 섞여 있으므로 이 요청의 답만 받습니다.
+    private func answer(_ data:Data,_ id:Int) throws -> [String:Any]? {
+        guard let value = try? JSONSerialization.jsonObject(with:data) as? [String:Any], value["method"] == nil, value["id"] as? Int == id else { return nil }
+        if let error = value["error"] as? [String:Any] { throw refused(error["message"] as? String ?? "") }
+        return value["result"] as? [String:Any]
+    }
+    private func refused(_ reason:String) -> VaultError {
+        let text = reason.replacingOccurrences(of:token,with:"•••").components(separatedBy:.newlines).joined(separator:" ")
+        return VaultError(.tool,"Obsidian이 요청을 처리하지 못했습니다." + (text.isEmpty ? "" : " (\(text.prefix(200)))"))
+    }
+    private func connect() async throws {
+        session = nil; version = nil; ready = false
+        let result = try await send("initialize",["protocolVersion":"2025-06-18","capabilities":[String:Any](),"clientInfo":["name":"Orch","version":"1.0"]])
+        guard let version = result["protocolVersion"] as? String else { throw VaultError.unreadable }
+        let info = result["serverInfo"] as? [String:Any]
+        self.version = version
+        link = VaultLink(server:link.server,name:info?["name"] as? String ?? "",version:info?["version"] as? String ?? "")
+        _ = try await send("notifications/initialized",notify:true)
+        ready = true
+    }
+    private func request(_ method:String,_ params:[String:Any]) async throws -> [String:Any] {
+        if !ready { try await connect() }
+        do { return try await send(method,params) }
+        catch let error as VaultError where error.kind == .expired { try await connect(); return try await send(method,params) }
+    }
+    @discardableResult private func call(_ tool:String,_ arguments:[String:Any]) async throws -> String {
+        let result = try await request("tools/call",["name":tool,"arguments":arguments])
+        let text = (result["content"] as? [[String:Any]] ?? []).compactMap { $0["text"] as? String }.joined(separator:"\n")
+        guard result["isError"] as? Bool != true else { throw refused((try? object(text))?["error"] as? String ?? text) }
+        return text
+    }
+    private func object(_ text:String) throws -> [String:Any] {
+        guard let value = try? JSONSerialization.jsonObject(with:Data(text.utf8)) as? [String:Any] else { throw VaultError.unreadable }
+        return value
+    }
+
+    func check() async throws -> VaultLink {
+        var found = [String:Set<String>](), cursor:String?
+        for _ in 0..<20 {
+            let page = try await request("tools/list",cursor.map { ["cursor":$0] } ?? [:])
+            for tool in page["tools"] as? [[String:Any]] ?? [] {
+                guard let name = tool["name"] as? String else { continue }
+                found[name] = Set(((tool["inputSchema"] as? [String:Any])?["properties"] as? [String:Any] ?? [:]).keys)
+            }
+            cursor = page["nextCursor"] as? String
+            if cursor == nil { break }
+        }
+            guard let have = found[tool.name] else { return tool.name }
+            let lost = tool.parameters.filter { !have.contains($0) }
+            return lost.isEmpty ? nil : "\(tool.name)의 \(lost.joined(separator:", "))"
+        }
+        guard missing.isEmpty else { throw VaultError(.tools,"Obsidian에 필요한 도구나 매개변수가 없습니다: \(missing.joined(separator:", ")). MCP Connector의 버전과 도구 설정을 확인해 주세요.") }
+    }
+    // directory가 비어 있으면 vault 전체입니다. 폴더를 고르는 화면에서만 사용합니다.
+    private func files(_ directory:String) async throws -> (paths:[String],truncated:Bool) {
+        var arguments:[String:Any] = ["limit":1000]   // 플러그인이 허용하는 최댓값
+        if !directory.isEmpty { arguments["directory"] = directory }
+        let value = try object(try await call("list_vault_files",arguments))
+        guard let paths = value["files"] as? [String] else { throw VaultError.unreadable }
+        return (paths.filter { directory.isEmpty ? VaultPath.parts($0) != nil : VaultPath.relative($0,to:directory) != nil },value["truncated"] as? Bool == true)
+    }
+    func list(_ folder:String) async throws -> (paths:[String],truncated:Bool) {
+        guard VaultPath.parts(folder) != nil else { throw VaultError.outside }
+        var found = try await files(folder)
+        // 플러그인은 폴더 이름을 바이트로 비교하므로, 결과가 없으면 다른 유니코드 표기로도 찾습니다.
+        for form in [folder.precomposedStringWithCanonicalMapping,folder.decomposedStringWithCanonicalMapping] where found.paths.isEmpty && !form.utf8.elementsEqual(folder.utf8) { found = try await files(form) }
+        return found
+    }
+    func documents(_ folder:String) async throws -> (rows:[VaultDocument],truncated:Bool) {
+        let found = try await list(folder)
+        let rows = found.paths.filter { $0.lowercased().hasSuffix(".md") }.compactMap { path in VaultPath.relative(path,to:folder).map { VaultDocument(path:path,name:$0) } }
+        return (rows.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending },found.truncated)
+    }
+        let found = location.isEmpty ? try await files("") : try await list(location)
+        let names = Set(found.paths.compactMap { path -> String? in
+            guard let parts = VaultPath.parts(location.isEmpty ? path : VaultPath.relative(path,to:location) ?? ""), parts.count > 1 else { return nil }
+            return parts[0]
+        })
+    }
+    func read(_ path:String,in folder:String) async throws -> (text:String,truncated:Bool) {
+        guard VaultPath.relative(path,to:folder) != nil else { throw VaultError.outside }
+        let value = try object(try await call("get_vault_file",["path":path,"format":"json"]))
+        guard let text = value["content"] as? String, let actual = value["path"] as? String else { throw VaultError.unreadable }
+        guard actual == path, VaultPath.relative(actual,to:folder) != nil else { throw VaultError.outside }
+        return (text,value["truncated"] as? Bool == true)
+    }
+    func write(_ path:String,_ text:String,in folder:String) async throws {
+        guard VaultPath.relative(path,to:folder) != nil else { throw VaultError.outside }
+        try await call("create_vault_file",["path":path,"content":text])
+    }
+    // 의미 검색(smart)은 한 문서를 여러 번 돌려줄 수 있고, 단어 검색에는 폴더 조건이 없어서 결과를 다시 거릅니다.
+    func search(_ query:String,smart:Bool,in folder:String,limit:Int = 10) async throws -> [String] {
+        guard VaultPath.parts(folder) != nil else { throw VaultError.outside }
+        let text = smart ? try await call("search_vault_smart",["query":query,"filter":["includeFolders":[folder]],"limit":limit * 5])
+            : try await call("search_vault_simple",["query":query,"contextLength":0,"limit":1000])
+        guard let rows = try object(text)["results"] as? [[String:Any]] else { throw VaultError.unreadable }
+        let paths = rows.compactMap { $0[smart ? "filePath" : "filename"] as? String }.filter { VaultPath.relative($0,to:folder) != nil }
+        return Array(paths.reduce(into:[String]()) { if !$0.contains($1) { $0.append($1) } }.prefix(limit))
+    }
+        guard let id = f.workID else { throw VaultError(.other,"스토리의 작업 번호가 없어 저장할 수 없습니다.") }
+        let all = try await list(root)
+        for target in [name,"\(name) (\(id.uuidString.prefix(8).lowercased()))"] {
+            let base = root + "/" + target
+            let found = all.truncated ? try await list(base) : all
+            guard !found.truncated else { throw VaultError(.other,"기존 문서가 너무 많아 덮어써도 되는지 확인하지 못했습니다: \(base)") }
+            var writes = [(path:String,text:String)](), foreign:String?, taken = false
+            for (file,text) in content {
+                if let path {
+                    let owner = docOwner(try await read(path,in:folder).text)
+                    if owner == nil { foreign = foreign ?? path } else if owner != id { taken = true; break }
+                }
+                writes.append((path ?? base + "/" + file,docMarker(id) + text))
+            }
+            if taken { continue }   // 이름이 같은 다른 스토리의 폴더
+            if let foreign { throw VaultError(.conflict,"Orch가 만들지 않은 문서가 있어 덮어쓰지 않았습니다: \(foreign)") }
+            for item in writes { try await write(item.path,item.text,in:folder) }
+            return
+        }
+        throw VaultError(.conflict,"다른 스토리의 문서가 있어 덮어쓰지 않았습니다: \(root)/\(name)")
+    }
+}
+
+// MARK: 완료한 스토리 저장
+extension Feature {
+    var needsArchive:Bool { managed && workID != nil && completedAt != nil && completedAt != vaultSavedAt }
+}
+func completions(_ items:[Feature]) -> [UUID:Date] {
+    items.reduce(into:[:]) { if let id = $1.workID { $0[id] = $1.completedAt } }
+}
+
+extension Workspace {
+    func archive(_ id:UUID) {
+        guard !locked, !archiving.contains(id), let i = items.firstIndex(where:{ $0.workID == id }), items[i].needsArchive else { return }
+        // 저장하는 동안 앱이 종료되면 다음 실행에서 이 문구와 "다시 저장"이 보입니다.
+        archiving.insert(id); items[i].vaultError = "저장이 끝나기 전에 중단됐습니다."; save()
+        Task { @MainActor in
+            archiving.remove(id)
+            guard let i = items.firstIndex(where:{ $0.workID == id }) else { return }
+            items[i].vaultError = failure
+            save()
+        }
+    }
+    @ViewBuilder var vaultStatus:some View {
+        if let id = f.workID, f.needsArchive {
+            else if let error = f.vaultError {
+            }
+        }
+    }
+}
+
+// MARK: 사이드바
+func folderLabel(_ folder:StoryFolder,_ count:String) -> some View {
+    HStack(spacing:6) {
+        Image(systemName:folder.icon).frame(width:16); Text(folder.title); Spacer(minLength:0)
+        Text(count).monospacedDigit().foregroundStyle(.secondary)
+    }.padding(.vertical,4)
+}
+// 프로젝트를 접으면 뷰가 사라지므로 불러온 목록은 Workspace에 둡니다. 저장하지는 않습니다.
+struct VaultList {
+    let source:Source
+    var rows = [VaultDocument](), vault:String?, truncated = false, error = ""
+}
+struct RelatedDocuments: View {
+    @Binding var expanded:Bool
+    @Binding var list:VaultList?
+    let connect:() -> Void, configure:() -> Void
+    @State private var source = VaultList.Source()
+    @State private var tick = 0
+    @State private var opened:VaultDocument?
+    var body:some View {
+        let current = list.flatMap { $0.source == source ? $0 : nil }
+        DisclosureGroup(isExpanded:$expanded) {
+            VStack(alignment:.leading,spacing:5) {
+                if source.link == nil { note("Obsidian을 연결하면 문서가 표시됩니다."); action("Obsidian 연결",connect) }
+                else if source.folder == nil { note("관련 문서로 사용할 폴더를 지정해 주세요."); action("폴더 지정",configure) }
+                else if let current, !current.error.isEmpty { note(current.error,.red); action("다시 시도") { list = nil; tick += 1 } }
+                else if let current {
+                    if current.rows.isEmpty { note("이 폴더에 문서가 없습니다.") }
+                    LazyVStack(alignment:.leading,spacing:0) { ForEach(current.rows) { row($0) } }
+                    if current.truncated { note("문서가 많아 일부만 표시합니다.") }
+            }
+        } label: { folderLabel(.documents,current.map { $0.error.isEmpty ? "\($0.rows.count)" + ($0.truncated ? "+" : "") : "" } ?? "") }.disclosureGroupStyle(OrchDisclosure(indent:8))
+            .onAppear(perform:refresh).onChange(of:settled) { if settled { refresh() } }
+            .onChange(of:expanded) { tick += 1 }
+            .sheet(item:$opened) { item in DocumentSheet(item:item,folder:source.folder ?? "",vault:current?.vault) { opened = nil } }
+    }
+    // 조건이 바뀌면 이전 작업은 취소되고, 늦게 도착한 응답은 버립니다.
+    private func load() async {
+        do {
+            let client = try await VaultClient.saved(), found = try await client.documents(folder)
+            next.rows = found.rows; next.truncated = found.truncated; next.vault = await client.link.vault
+        } catch { next.error = error.localizedDescription }
+        if !Task.isCancelled { list = next }
+    }
+    private func note(_ text:String,_ color:Color = .secondary) -> some View { Text(verbatim:text).font(.callout).foregroundStyle(color).fixedSize(horizontal:false,vertical:true).padding(.leading,12) }
+    private func action(_ title:String,_ run:@escaping () -> Void) -> some View { Button(title,action:run).buttonStyle(OrchButton(small:true)).padding(.leading,12).padding(.bottom,4) }
+    private func row(_ item:VaultDocument) -> some View {
+        let path = item.name as NSString, parent = path.deletingLastPathComponent
+        return Button { opened = item } label: {
+            VStack(alignment:.leading,spacing:1) {
+                Text(verbatim:(path.lastPathComponent as NSString).deletingPathExtension).lineLimit(1)
+                if !parent.isEmpty { Text(verbatim:parent).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle) }
+            }.frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,9).padding(.vertical,6).contentShape(Rectangle())
+        }.buttonStyle(.plain).help(item.name)
+    }
+}
+
+// MARK: 문서 보기
+struct DocumentSheet: View {
+    let item:VaultDocument, folder:String, vault:String?, close:() -> Void
+    @State private var truncated = false
+    @State private var error = ""
+    @State private var tick = 0
+    var body:some View {
+        VStack(alignment:.leading,spacing:14) {
+            HStack(spacing:10) {
+                VStack(alignment:.leading,spacing:3) {
+                    Text(verbatim:((item.name as NSString).lastPathComponent as NSString).deletingPathExtension).font(.title2.bold()).lineLimit(1)
+                    Text(verbatim:item.path).font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }.help(item.path)
+                Spacer()
+                Button("Obsidian에서 열기") { if VaultLink.open(vault:vault,path:item.path).map(NSWorkspace.shared.open) != true { error = "Obsidian을 열지 못했습니다. Obsidian이 설치되어 있는지 확인해 주세요." } }.fixedSize()
+                Button("닫기",action:close).keyboardShortcut(.cancelAction)
+            }
+            Divider()
+            if truncated { Text("문서가 길어 앞부분만 표시합니다. 전체 내용은 Obsidian에서 확인해 주세요.").foregroundStyle(amber) }
+            } else {
+                Group { if error.isEmpty { ProgressView("문서를 불러오는 중").progressViewStyle(OrchSpinner()) } else { Color.clear } }.frame(maxWidth:.infinity,maxHeight:.infinity)
+            }
+        }.padding(24).frame(width:760,height:600).foregroundStyle(ink).buttonStyle(OrchButton()).task(id:tick) {
+            do {
+                let found = try await VaultClient.saved().read(item.path,in:folder)
+            } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+        }
+    }
+}
+
+// MARK: 프로젝트 설정
+struct VaultFolderSetting: View {
+    var body:some View {
+        let linked = VaultLink.saved != nil
+        VStack(alignment:.leading,spacing:14) {
+                HStack(spacing:12) {
+                    Image(systemName:"folder.fill").font(.title2).foregroundStyle(purple)
+                    Text(verbatim:folder).lineLimit(2).truncationMode(.middle).help(folder)
+                    Spacer(); Button("변경",action:browse).disabled(!linked)
+                }.padding(14).background(mist,in:RoundedRectangle(cornerRadius:12))
+                Text("이 폴더와 하위 폴더의 문서만 관련 문서로 사용합니다.")
+                Text(verbatim:"스토리가 완료되면 설계 문서를 \(folder)/Orch 아래에 스토리별로 저장합니다.").fixedSize(horizontal:false,vertical:true)
+            } else {
+            }
+        }
+    }
+}
+struct VaultBrowser: View {
+    let cancel:() -> Void, select:(String) -> Void
+    @State private var location:String     // 입력란의 경로
+    @State private var target:String       // 열려 있는 폴더. 비어 있으면 vault의 최상위
+    @State private var names:[String]?
+    @State private var truncated = false
+    @State private var error = ""
+    @State private var tick = 0
+        _location = State(initialValue:path); _target = State(initialValue:path)
+    }
+    private func go() { open(location.trimmingCharacters(in:CharacterSet(charactersIn:"/").union(.whitespacesAndNewlines))) }
+    private func open(_ path:String) {
+        location = path; names = nil; error = ""; truncated = false
+        guard path.isEmpty || VaultPath.parts(path) != nil else { error = "vault 안의 폴더 경로를 입력해 주세요. 예: work/프로젝트"; return }
+        target = path; tick += 1
+    }
+    var body:some View {
+        VStack(alignment:.leading,spacing:16) {
+            HStack {
+                Button { open("") } label: { Image(systemName:"house") }.accessibilityLabel("vault의 최상위 폴더")
+                Button { open((target as NSString).deletingLastPathComponent) } label: { Image(systemName:"arrow.up") }.accessibilityLabel("상위 폴더").disabled(target.isEmpty)
+                OrchInput(hint:"vault 안의 폴더 경로",text:$location).onSubmit(go)
+                Button("이동",action:go)
+            }
+            ScrollView {
+                LazyVStack(spacing:0) {
+                    ForEach(names ?? [],id:\.self) { name in
+                        Button { open(target.isEmpty ? name : target + "/" + name) } label: {
+                            HStack(spacing:12) {
+                                Image(systemName:"folder.fill").foregroundStyle(purple)
+                                Text(verbatim:name).lineLimit(1); Spacer()
+                                Image(systemName:"chevron.right").font(.caption)
+                            }.padding(.horizontal,14).frame(height:37).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                    if !error.isEmpty { VStack(spacing:12) { Text(verbatim:error).foregroundStyle(.red); Button("다시 시도",action:go) }.padding(24) }
+                    else if names == nil { ProgressView("폴더를 불러오는 중").progressViewStyle(OrchSpinner()).padding(24) }
+                }
+            }.id(target).background(mist,in:RoundedRectangle(cornerRadius:12))
+            if truncated { Text("문서가 많아 일부 폴더만 표시합니다. 보이지 않는 폴더는 경로를 직접 입력해 주세요.").font(.callout).foregroundStyle(amber) }
+            HStack {
+                Spacer(); Button("취소",action:cancel).keyboardShortcut(.cancelAction)
+            }
+        }.buttonStyle(OrchButton()).task(id:tick) {
+            do {
+                let found = try await VaultClient.saved().folders(target)
+            } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+        }
+    }
+}
+
+// MARK: 앱 설정
+struct ObsidianSettings: View {
+    @State private var link = VaultLink.saved
+    @State private var server = VaultLink.saved?.server ?? VaultLink.standard
+    @State private var token = ""
+    @State private var checking = false
+    @State private var failure:VaultError?
+    private var address:String { server.trimmingCharacters(in:.whitespacesAndNewlines) }
+    private var reuse:Bool { link?.server == address }
+    var body:some View {
+        let status = checking ? ("확인 중",purple) : failure.map { ($0.title,Color.red) } ?? (reuse ? ("연결됨",green) : ("연결 전",ink))
+        VStack(alignment:.leading,spacing:14) {
+            HStack(spacing:10) { Text("Obsidian").font(.title3.bold()); pill(status.0,status.1) }
+            Text("MCP Connector 플러그인으로 vault의 문서를 불러오고, 완료한 스토리의 설계 문서를 저장합니다. Obsidian이 실행 중이어야 합니다.").fixedSize(horizontal:false,vertical:true)
+            VStack(alignment:.leading,spacing:10) {
+                Text("주소").bold()
+                OrchInput(hint:VaultLink.standard,text:$server)
+                Text("토큰").bold().padding(.top,4)
+                OrchInput(hint:reuse ? "비워 두면 저장한 토큰을 사용합니다." : "MCP Connector 설정의 토큰을 입력해 주세요.",text:$token,secure:true)
+                Text("연결을 확인하면 주소를 저장하고 토큰은 키체인에 저장합니다.").font(.callout)
+                if let failure { Text(verbatim:failure.message).foregroundStyle(.red).fixedSize(horizontal:false,vertical:true) }
+                HStack(spacing:10) {
+                    Button("연결 확인",action:check).buttonStyle(OrchButton(.primary)).disabled(address.isEmpty || (token.isEmpty && !reuse))
+                    if checking { ProgressView().progressViewStyle(OrchSpinner()) }
+                    Spacer()
+                }.padding(.top,4)
+            }.padding(20).panel().frame(maxWidth:640).disabled(checking)
+            if let link, failure == nil {
+                VStack(alignment:.leading,spacing:12) {
+                    info(link.vault == nil ? "서버 이름" : "연결된 vault",link.vault ?? link.name); Divider()
+                    info("플러그인 버전",link.version)
+                }.padding(20).panel().frame(maxWidth:640)
+            }
+    }
+    private func info(_ label:String,_ value:String) -> some View {
+        HStack(alignment:.top,spacing:12) { Text(label).bold().frame(width:110,alignment:.leading); Text(verbatim:value.isEmpty ? "확인할 수 없음" : value).textSelection(.enabled); Spacer(minLength:0) }
+    }
+    private func check() {
+        let address = address, token = token.trimmingCharacters(in:.whitespacesAndNewlines)
+        Task { @MainActor in
+            do {
+                let client = token.isEmpty ? try await VaultClient.saved() : try VaultClient(server:address,token:token)
+                let found = try await client.check()
+                if !token.isEmpty {
+                    let login = Login(username:address,password:token)
+                    try login.save(origin:VaultLink.origin); VaultClient.login = login
+                }
+            } catch { failure = error as? VaultError ?? VaultError(.other,error.localizedDescription) }
+            checking = false
+        }
+    }
+}
+
+#if CHECK
+// 플러그인 1.0.1의 도구 이름, 매개변수, 응답 형식을 따라 만든 로컬 모의 서버. 자체 검사와 화면 확인에서만 사용합니다.
+final class MockVault: @unchecked Sendable {
+    struct Reply { var status = 200, headers = [String:String](), body = Data(), hold = false }
+    private let queue = DispatchQueue(label:"mock.vault"), listener:NWListener
+    var stream = false, stateful = false, hidden = Set<String>(), dropped = Set<String>(), name = "Obsidian - 검사 vault"
+    var delay:(String,String) -> Double = { _,_ in 0 }          // (도구, 경로) → 초
+    var failing:(String,String) -> String? = { _,_ in nil }     // (도구, 경로) → 오류 문구
+    var override:((String) -> Reply?)?                          // 메서드별 응답 교체
+    var log = [String](), sessions = Set<String>()
+    let token = "mock-token-" + UUID().uuidString
+    var url:String { "http://127.0.0.1:\(listener.port!.rawValue)/mcp" }
+    init() throws {
+        let options = NWParameters.tcp; options.requiredLocalEndpoint = .hostPort(host:"127.0.0.1",port:.any)
+        listener = try NWListener(using:options)
+        let started = DispatchSemaphore(value:0)
+        listener.stateUpdateHandler = { if case .ready = $0 { started.signal() } }
+        listener.newConnectionHandler = { [weak self] c in guard let self else { return }; c.start(queue:self.queue); self.receive(c,Data()) }
+        listener.start(queue:queue); started.wait()
+    }
+    func stop() { listener.cancel() }
+    @discardableResult func with<T>(_ body:(MockVault) -> T) -> T { queue.sync { body(self) } }
+    func calls(_ prefix:String) -> [String] { with { $0.log.filter { $0.hasPrefix(prefix) } } }
+    func clear() { with { $0.log = [] } }
+    func expire() { with { $0.sessions = [] } }
+    private func receive(_ c:NWConnection,_ data:Data) {
+        c.receive(minimumIncompleteLength:1,maximumLength:1 << 20) { [self] chunk,_,done,error in
+            let data = data + (chunk ?? Data())
+            guard let end = data.range(of:Data("\r\n\r\n".utf8)) else { if error == nil && !done { receive(c,data) }; return }
+            var headers = [String:String]()
+            for line in String(decoding:data[..<end.lowerBound],as:UTF8.self).components(separatedBy:"\r\n").dropFirst() {
+                let parts = line.split(separator:":",maxSplits:1).map(String.init); if parts.count == 2 { headers[parts[0].lowercased()] = parts[1].trimmingCharacters(in:.whitespaces) }
+            }
+            guard data.count - end.upperBound >= Int(headers["content-length"] ?? "0")! else { receive(c,data); return }
+            answer(headers,Data(data[end.upperBound...])) { reply in
+                let head = "HTTP/1.1 \(reply.status) X\r\n" + reply.headers.map { "\($0): \($1)\r\n" }.joined() + (reply.hold ? "" : "Content-Length: \(reply.body.count)\r\n") + "Connection: close\r\n\r\n"
+                c.send(content:Data(head.utf8) + reply.body,completion:.contentProcessed { _ in if !reply.hold { c.cancel() } })
+            }
+        }
+    }
+    private func answer(_ headers:[String:String],_ body:Data,_ done:@escaping (Reply) -> Void) {
+        let message = (try? JSONSerialization.jsonObject(with:body) as? [String:Any]) ?? [:], method = message["method"] as? String ?? "", params = message["params"] as? [String:Any] ?? [:]
+        log.append(method == "tools/call" ? "\(tool) \(path)" : method)
+        if let reply = override?(method) { done(reply); return }
+        guard headers["authorization"] == "Bearer \(token)" else { done(Reply(status:401)); return }
+        if stateful && method != "initialize" && !sessions.contains(headers["mcp-session-id"] ?? "") { done(Reply(status:404)); return }
+        guard let id = message["id"] else { done(Reply(status:202)); return }
+        var extra = [String:String](), result = [String:Any]()
+        switch method {
+        case "initialize":
+            if stateful { let session = UUID().uuidString; sessions.insert(session); extra["Mcp-Session-Id"] = session }
+            result = ["protocolVersion":params["protocolVersion"] ?? "","capabilities":["tools":[String:Any]()],"serverInfo":["name":name,"version":"1.0.1"]]
+        case "tools/list":
+            let all = [("get_server_info",[]),("list_vault_files",["directory","limit"]),("get_vault_file",["path","format"]),("search_vault_smart",["query","filter","limit"]),
+            let half = params["cursor"] == nil ? all.prefix(3) : all.dropFirst(3)
+            result = ["tools":half.map { tool,names in ["name":tool,"inputSchema":["type":"object","properties":Dictionary(uniqueKeysWithValues:names.filter { !dropped.contains($0) }.map { ($0,["type":"string"]) })]] as [String:Any] }]
+            if params["cursor"] == nil { result["nextCursor"] = "2" }
+        default: result = failing(tool,path).map { ["content":[["type":"text","text":$0]],"isError":true] } ?? run(tool,path,input)
+        }
+        let data = try! JSONSerialization.data(withJSONObject:["jsonrpc":"2.0","id":id,"result":result])
+        let reply:Reply
+        if stream {
+            // 진행 알림과 서버 요청을 먼저 보내고, 답을 보낸 뒤에도 연결을 끊지 않습니다. 답은 data 줄 두 개로 나눕니다.
+            let text = String(decoding:data,as:UTF8.self), cut = text.index(after:text.startIndex)
+            let noise = ": 연결 유지\r\n\r\nevent: message\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":\(id),\"method\":\"ping\"}\r\n\r\n"
+            reply = Reply(headers:extra.merging(["Content-Type":"text/event-stream"]) { $1 },body:Data((noise + "id: 1\r\ndata: \(text[..<cut])\r\ndata:\(text[cut...])\r\n\r\n").utf8),hold:true)
+        } else { reply = Reply(headers:extra.merging(["Content-Type":"application/json"]) { $1 },body:data) }
+        let wait = delay(tool,path)
+        if wait > 0 { queue.asyncAfter(deadline:.now() + wait) { done(reply) } } else { done(reply) }
+    }
+    private func run(_ tool:String,_ path:String,_ input:[String:Any]) -> [String:Any] {
+        func text(_ value:Any) -> [String:Any] { ["content":[["type":"text","text":value as? String ?? String(decoding:try! JSONSerialization.data(withJSONObject:value),as:UTF8.self)]]] }
+        func same(_ a:String,_ b:String) -> Bool { a.utf8.elementsEqual(b.utf8) }
+        let paths = files.keys.sorted()
+        case "get_server_info": return text(["status":"ok","version":"1.0.1","transport":"streamable-http"])
+        case "list_vault_files":
+            let found = paths.filter { path.isEmpty || $0.utf8.starts(with:(path + "/").utf8) } + stray, limit = input["limit"] as? Int ?? 200
+            return text(["files":Array(found.prefix(limit))].merging(found.count > limit ? ["truncated":true,"total":found.count] as [String:Any] : [:]) { $1 })
+        case "get_vault_file":
+            guard let key = paths.first(where:{ same($0,path) }) else { return text("File not found: \(path)").merging(["isError":true]) { $1 } }
+            let long = files[key]!.utf8.count > 100_000
+            return text(["path":key,"content":long ? String(files[key]!.prefix(30_000)) : files[key]!,"frontmatter":[String:Any](),"tags":[String](),"truncated":long] as [String:Any])
+        case "create_vault_file": files[path] = input["content"] as? String ?? ""; return text("OK")
+        case "search_vault_simple": return text(["results":(paths.filter { files[$0]!.localizedCaseInsensitiveContains(input["query"] as! String) } + stray).map { ["filename":$0,"matches":[]] as [String:Any] }])
+        case "search_vault_smart":
+            let folders = (input["filter"] as? [String:Any])?["includeFolders"] as? [String] ?? []
+        default: return text("Unknown tool").merging(["isError":true]) { $1 }
+        }
+    }
+}
+#endif
+
+#if OBSIDIAN_CHECK
+@main private enum ObsidianCheck {
+    static func expect(_ kind:VaultError.Kind,_ secret:String = "",line:UInt = #line,_ run:() async throws -> Void) async -> String {
+        do { try await run() } catch let error as VaultError {
+            precondition(error.kind == kind,"\(error)",line:line); precondition(secret.isEmpty || !"\(error) \(error.message)".contains(secret),"토큰 노출",line:line); return error.message
+        } catch { preconditionFailure("\(error)",line:line) }
+        preconditionFailure("실패해야 하는 요청이 성공함",line:line)
+    }
+    // 완료까지 진행한 managed 스토리
+    static func story(_ title:String,_ id:UUID = UUID()) -> Feature {
+        var f = Feature.samples[3]; f.title = title; f.workID = id; f.designLevel = 2; f.complete(); precondition(f.completedAt != nil && f.managed); return f
+    }
+    static func main() async throws {
+        let mock = try MockVault(); defer { mock.stop() }
+        func client(_ timeout:TimeInterval = 15,token:String? = nil) throws -> VaultClient { try VaultClient(server:mock.url,token:token ?? mock.token,timeout:timeout) }
+
+        // 경로: 폴더 밖, "..", 절대 경로, 비슷한 이름, 숨김 폴더, 유니코드 표기
+        let nfc = "문서/설계".precomposedStringWithCanonicalMapping, nfd = nfc.decomposedStringWithCanonicalMapping
+        precondition(!nfc.utf8.elementsEqual(nfd.utf8))
+        precondition(VaultPath.relative("docs/a.md",to:"docs") == "a.md" && VaultPath.relative("docs/하위/b.md",to:"docs") == "하위/b.md" && VaultPath.relative(nfd + "/a.md",to:nfc) == "a.md" && VaultPath.relative(nfc + "/a.md",to:nfd) == "a.md")
+        let outside = ["docs-old/a.md","docs","docs/","/docs/a.md","docs/../secret.md","docs/./a.md","docs//a.md","../docs/a.md","other/docs/a.md","docs/.obsidian/data.json","docs\\..\\a.md","docs/\u{0}a.md","docs/a\n.md","docs/x/\u{301}/../../../a.md","docs/\u{301}/../a.md","Docs/a.md",""]
+        for path in outside { precondition(VaultPath.relative(path,to:"docs") == nil,path) }
+        for folder in ["","/","..","/docs","docs/","docs/..","."] { precondition(VaultPath.relative("docs/a.md",to:folder) == nil,folder) }
+
+        // 스토리 이름 → 폴더 이름
+        for (title,name) in [("열람실 빈자리 보기","열람실 빈자리 보기"),("A/B: 테스트 #1 [초안] ^x|y\\z","A-B- 테스트 -1 -초안- -x-y-z"),(" ..숨김. ","숨김"),("..","스토리"),("a\nb\tc","a b c"),("📦 배포","📦 배포")] { precondition(VaultPath.name(title) == name,VaultPath.name(title)) }
+        for title in [String(repeating:"가",count:300),String(repeating:"👨‍👩‍👧‍👦",count:50),String(repeating:"a",count:79) + ". 뒤"] {
+            let name = VaultPath.name(title); precondition(name.count <= 80 && name.utf8.count <= 200 && !name.hasSuffix(".") && !name.hasSuffix(" ") && VaultPath.relative("docs/Orch/\(name)/a.md",to:"docs") != nil)
+        }
+        precondition(VaultPath.name(nfd).utf8.elementsEqual(VaultPath.name(nfc).utf8))
+        // obsidian:// 주소
+        let link = VaultLink.open(vault:"내 노트 & 자료",path:"docs/설계 #1 + 100%.md")!
+        precondition(link.absoluteString == "obsidian://open?vault=%EB%82%B4%20%EB%85%B8%ED%8A%B8%20%26%20%EC%9E%90%EB%A3%8C&file=docs%2F%EC%84%A4%EA%B3%84%20%231%20%2B%20100%25.md")
+        let decoded = URLComponents(url:link,resolvingAgainstBaseURL:false)!.queryItems!
+        precondition(decoded.count == 2 && decoded[0].value == "내 노트 & 자료" && decoded[1].value == "docs/설계 #1 + 100%.md" && VaultLink.open(vault:nil,path:"a.md")?.absoluteString == "obsidian://open?file=a.md")
+        // 이전 데이터 읽기
+        var legacy = try JSONSerialization.jsonObject(with:JSONEncoder().encode(story("이전"))) as! [String:Any]; precondition(legacy["vaultSavedAt"] == nil && legacy["vaultError"] == nil)
+        legacy["vaultSavedAt"] = nil; let old = try JSONDecoder().decode(Feature.self,from:JSONSerialization.data(withJSONObject:legacy))
+        precondition(old.vaultSavedAt == nil && old.vaultError == nil && old.completedAt != nil && old.needsArchive)
+        let config = try JSONDecoder().decode(ProjectConfig.self,from:Data(#"{"path":"/w","build":"make","unit":"","integration":"","system":"","baseURL":""}"#.utf8))
+        precondition(config.vaultFolder == nil && config.build == "make")
+        print("경로 제한, 폴더 이름, 주소 인코딩, 이전 데이터 읽기 확인 완료")
+
+        // 주소와 토큰
+        for server in ["http://example.com/mcp","http://192.168.0.2:27200/mcp","http://127.0.0.1.example.com/mcp","","ftp://127.0.0.1"] { precondition((try? VaultClient(server:server,token:"t")) == nil,server) }
+        precondition((try? VaultClient(server:"https://example.com/mcp",token:"t")) != nil)
+        for token in [""," ","a b","a\nb","한글"] { precondition((try? VaultClient(server:mock.url,token:token)) == nil) }
+        // 연결 확인: JSON과 SSE, 세션이 있는 서버와 없는 서버
+        for (stream,stateful) in [(false,false),(true,false),(false,true),(true,true)] {
+            mock.with { $0.stream = stream; $0.stateful = stateful }; mock.clear()
+            let link = try await client().check()
+            precondition(link == VaultLink(server:mock.url,name:"Obsidian - 검사 vault",version:"1.0.1") && link.vault == "검사 vault")
+            precondition(mock.with { $0.log } == ["initialize","notifications/initialized","tools/list","tools/list","get_server_info "])
+        }
+        precondition(VaultLink(server:"",name:"다른 서버",version:"").vault == nil)
+        // 만료된 세션: 다시 연결해서 같은 요청을 한 번 더 보냅니다. 계속 만료되면 멈춥니다.
+        mock.with { $0.files = ["docs/a.md":"가"] }
+        let session = try client(); _ = try await session.list("docs"); mock.expire(); mock.clear()
+        let again = try await session.list("docs"); precondition(again.paths == ["docs/a.md"] && mock.with { $0.log } == ["list_vault_files docs","initialize","notifications/initialized","list_vault_files docs"])
+        mock.with { $0.override = { $0 == "tools/call" ? MockVault.Reply(status:404) : nil } }; mock.clear()
+        _ = await expect(.expired) { _ = try await session.list("docs") }; precondition(mock.calls("list_vault_files").count == 2)
+        mock.with { $0.override = nil; $0.stream = false; $0.stateful = false }
+        // 원인별 실패. 토큰은 오류 문구에 나타나지 않습니다.
+        var messages = [String]()
+        let wrong = "wrong-token-1234"
+        messages.append(await expect(.token,wrong) { _ = try await client(token:wrong).check() })
+        mock.with { $0.hidden = ["search_vault_smart"]; $0.dropped = ["content"] }
+        let tools = await expect(.tools,mock.token) { _ = try await client().check() }; precondition(tools.contains("search_vault_smart") && tools.contains("create_vault_file의 content") && !tools.contains("list_vault_files")); messages.append(tools)
+        mock.with { $0.hidden = []; $0.dropped = []; $0.delay = { tool,_ in tool == "list_vault_files" ? 5 : 0 } }
+        let before = Date(); messages.append(await expect(.timeout,mock.token) { _ = try await client(0.6).list("docs") }); precondition(Date().timeIntervalSince(before) < 3)
+        mock.with { $0.delay = { _,_ in 0 }; $0.failing = { [token = $0.token] _,_ in "{\"error\":\"거부됨 \(token)\\n다음 줄\"}" } }
+        let refused = await expect(.tool,mock.token) { _ = try await client().list("docs") }; precondition(refused.contains("거부됨") && !refused.contains("\n")); messages.append(refused)
+        mock.with { $0.failing = { _,_ in nil }; $0.override = { [token = $0.token] in $0 == "tools/call" ? MockVault.Reply(headers:["Content-Type":"application/json"],body:Data("{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32602,\"message\":\"Bearer \(token)\"}}".utf8)) : nil } }
+        messages.append(await expect(.tool,mock.token) { _ = try await client().list("docs") })
+        mock.with { $0.override = { $0 == "tools/call" ? MockVault.Reply(headers:["Content-Type":"application/json"],body:Data(repeating:32,count:4_000_001)) : nil } }
+        messages.append(await expect(.size) { _ = try await client().list("docs") })
+        mock.with { $0.override = { _ in MockVault.Reply(headers:["Content-Type":"text/html"],body:Data("<html>".utf8)) } }; messages.append(await expect(.other) { _ = try await client().check() })
+        mock.with { $0.override = nil; $0.log = [] }; _ = await expect(.size) { try await client().write("docs/a.md",String(repeating:"a",count:1_048_576),in:"docs") }; precondition(mock.calls("create").isEmpty)
+        // 다른 주소로 이동하라는 응답을 따라가지 않으므로 토큰이 전달되지 않습니다.
+        let other = try MockVault(); mock.with { $0.override = { [url = other.url] _ in MockVault.Reply(status:307,headers:["Location":url]) } }
+        messages.append(await expect(.other,mock.token) { _ = try await client().check() }); precondition(other.with { $0.log }.isEmpty)
+        mock.with { $0.override = nil }
+        let dead = other.url; other.stop(); try await Task.sleep(for:.milliseconds(200))
+        messages.append(await expect(.offline,mock.token) { _ = try await VaultClient(server:dead,token:mock.token).check() })
+        precondition(Set(messages).count == messages.count)
+        print("JSON·SSE 응답, 세션 재연결, 원인별 실패 \(messages.count)가지와 토큰 보호 확인 완료")
+
+        // 목록, 폴더, 읽기, 검색: 서버가 폴더 밖의 결과를 돌려줘도 사용하지 않습니다.
+        mock.with {
+            $0.files = ["docs/b.md":"검색어 본문","docs/하위/a.md":"검색어","docs/그림.png":"","docs-old/c.md":"검색어","secret.md":"검색어",nfd + "/가.md":"본문"]
+            $0.stray = ["secret.md","docs-old/x.md","docs/../secret.md","/etc/hosts.md","docs/.hidden/y.md"]
+        }
+        let reader = try client(), rows = try await reader.documents("docs")
+        precondition(rows.rows.map(\.name).sorted() == ["b.md","하위/a.md"] && !rows.truncated)
+        let other1 = try await reader.documents(nfc); precondition(other1.rows.map(\.name) == ["가.md"])
+        for smart in [true,false] { let found = try await reader.search("검색어",smart:smart,in:"docs"); precondition(found == (smart ? ["docs/b.md","docs/그림.png","docs/하위/a.md"] : ["docs/b.md","docs/하위/a.md"]),"\(found)") }
+        let limited = try await reader.search("검색어",smart:false,in:"docs",limit:1); precondition(limited == ["docs/b.md"])
+        let body = try await reader.read("docs/b.md",in:"docs"); precondition(body.text == "검색어 본문" && !body.truncated)
+        mock.clear()
+        for path in ["secret.md","docs-old/c.md","docs/../secret.md","/docs/b.md","docs/.obsidian/data.json"] {
+            _ = await expect(.outside) { _ = try await reader.read(path,in:"docs") }; _ = await expect(.outside) { try await reader.write(path,"x",in:"docs") }
+        }
+        for folder in ["","..","/docs","docs/../"] {
+            _ = await expect(.outside) { _ = try await reader.documents(folder) }; _ = await expect(.outside) { _ = try await reader.search("x",smart:true,in:folder) }; _ = await expect(.outside) { try await reader.write("docs/a.md","x",in:folder) }
+        }
+        precondition(mock.with { $0.log }.isEmpty)   // 막은 경로는 서버로 보내지도 않습니다.
+        mock.with { $0.stray = []; $0.files = Dictionary(uniqueKeysWithValues:(0..<1001).map { ("docs/\($0).md","") }) }
+        let many = try await reader.documents("docs"); precondition(many.rows.count == 1000 && many.truncated && many.rows[2].name == "2.md")
+        print("목록, 검색, 읽기, 저장의 폴더 제한 확인 완료")
+
+        // 완료한 스토리 저장
+        mock.with { $0.files = [:]; $0.log = [] }
+        let writer = try client(), first = story("행사: 복사"), base = "docs/Orch/행사- 복사/"
+        let saved = mock.with { $0.files }, count = FeatureDocuments(f:first).files().count
+        precondition(saved.count == count && count >= 4 && saved.allSatisfy { $0.key.hasPrefix(base) && docOwner($0.value) == first.workID } && saved.keys.contains { $0.hasPrefix(base + "testcase/") })
+        precondition(saved.values.contains { $0.contains(" · 완료\n") } && FeatureDocuments(f:first).files().allSatisfy { saved[base + $0.key] == docMarker(first.workID!) + $0.value })
+        // syncDocs가 만든 문서와 같은 표식
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString); defer { try? FileManager.default.removeItem(at:temp) }
+        let synced = temp.appendingPathComponent("docs/orch-\(first.workID!.uuidString.lowercased())"); let local = try FileManager.default.contentsOfDirectory(at:synced,includingPropertiesForKeys:nil).first { $0.pathExtension == "md" }!
+        let written = try String(contentsOf:local,encoding:.utf8); precondition(docOwner(written) == first.workID && docOwner("<!-- Orch 1234 -->\n") == nil && docOwner(" " + docMarker(first.workID!)) == nil && docOwner("") == nil)
+        // 갱신: 표식이 있는 파일은 바꾸고 사용자의 다른 파일은 그대로 둡니다. 이름의 대소문자만 다른 폴더도 같은 폴더로 봅니다.
+        mock.with { m in for key in saved.keys { m.files[key] = docMarker(first.workID!) + "이전" }; m.files[base + "메모.md"] = "사용자" }
+        // 이름이 같은 다른 스토리는 작업 번호를 붙인 폴더에 저장하고, 다시 저장해도 같은 폴더를 씁니다.
+        let second = story("행사: 복사"), suffix = "docs/Orch/행사- 복사 (\(second.workID!.uuidString.prefix(8).lowercased()))/"
+        // 사용자가 만든 문서가 있으면 아무것도 쓰지 않습니다.
+        let lld = saved.keys.first { $0.hasPrefix(base + "LLD_") }!
+        for text in ["# 내 문서\n","---\ntag: x\n---\n" + docMarker(first.workID!)] {
+            mock.with { $0.files = [lld:text]; $0.log = [] }
+            precondition(message.contains(lld) && mock.with { $0.files } == [lld:text] && mock.calls("create").isEmpty)
+        }
+        // 존재 여부를 확인하지 못하면(목록 실패, 읽기 실패, 폴더 밖 경로로 응답) 쓰지 않습니다.
+        for tool in ["list_vault_files","get_vault_file"] {
+            mock.with { $0.files = saved; $0.log = []; $0.failing = { name,_ in name == tool ? "읽을 수 없음" : nil } }
+        }
+        // 일부만 저장한 뒤 다시 저장하면 자기 표식을 알아보고 끝까지 저장합니다.
+        let last = saved.keys.sorted().last!
+        mock.with { $0.files = [:]; $0.log = []; $0.failing = { name,path in name == "create_vault_file" && path == last ? "디스크 오류" : nil } }
+        // 문서가 1000개를 넘으면 스토리 폴더만 다시 확인합니다.
+        mock.with { m in for i in 0..<1000 { m.files["docs/Orch/가/\(i).md"] = "x" } }
+        // 같은 완료 시각은 한 번만 저장하고, 다시 완료하면 다시 저장합니다. 실행한 적이 없는 스토리는 저장하지 않습니다.
+        var f = first; precondition(f.needsArchive); f.vaultSavedAt = f.completedAt; precondition(!f.needsArchive)
+        f = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(f)); precondition(!f.needsArchive)
+        let done = completions([Feature.samples[0],f]); precondition(done == [f.workID!:f.completedAt!]); f.reactivate(); precondition(!f.needsArchive && completions([f]).isEmpty)
+        f.complete(); precondition(f.needsArchive && completions([f]) != done)
+        var unused = Feature.samples[3]; unused.complete(); precondition(unused.completedAt != nil && !unused.managed && !unused.needsArchive && completions([unused]).isEmpty)
+        print("완료 문서 저장, 갱신, 덮어쓰기 방지, 재시도, 중복 방지 확인 완료")
+    }
+}
+#endif

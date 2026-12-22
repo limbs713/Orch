@@ -335,6 +335,7 @@ extension Feature {
         let docs = try folder(root,"docs")
         let target = try folder(docs,"orch-" + workID.uuidString.lowercased())
         let tc = try folder(target,"testcase")
+        let marker = docMarker(workID)
         for dir in [target,tc] {
             for url in try fm.contentsOfDirectory(at:dir,includingPropertiesForKeys:nil) where url.pathExtension == "md" {
                 let key = (dir == tc ? "testcase/" : "") + url.lastPathComponent

@@ -77,6 +77,7 @@ private struct Settings: Codable, Equatable {
 struct AgentSettings: View {
     let close: () -> Void
     let featuresLocked: Bool
+    @State var category = "단계별 설정"
     let applyGates: ([Bool]) -> Void
     @State private var gates = savedGates(UserDefaults.standard.array(forKey:gatesKey))
     @State private var sourceStart = UserDefaults.standard.string(forKey:sourceStartKey) ?? ""

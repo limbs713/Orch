@@ -63,6 +63,8 @@ struct Feature: Codable {
     var repairReason: String?
     var docsError: String?
     var completedAt: Date?
+    var vaultSavedAt: Date?   // Obsidian에 저장한 완료 시각
+    var vaultError: String?
     var managed: Bool { workID != nil || endpoint.hasPrefix("POST /demo/features/") || hasAnalysis }
     var ready: Bool { !requirements.isEmpty && (!managed || step == 0 || (designLevel ?? 0) >= min(step,2)) }
     var nonfunctional: [QualityRequirement]?

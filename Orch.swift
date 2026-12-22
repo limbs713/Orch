@@ -245,6 +245,9 @@ struct Workspace: View {
     @State var selected = 1
     @State var tab = 0
     @State var modal = ""
+    @State var page = ""   // 설정 화면을 열 때 처음 보여 줄 항목
+    @State var archiving = Set<UUID>()
+    @State var documents = [String:VaultList]()
     @State var note = ""
     @State var stage = DiagramState()
     @State var pair = 0
@@ -315,6 +318,7 @@ struct Workspace: View {
         }
         .onChange(of:folders) { UserDefaults.standard.set(folders,forKey:foldersKey) }
         }
+        .onChange(of:completions(items)) { old,new in for (id,date) in new where old[id] != date { archive(id) } }
         .onAppear {
             if let whale = Self.whale { NSApplication.shared.applicationIconImage = whale }
             for i in items.indices {
@@ -368,7 +372,19 @@ struct Workspace: View {
             }.buttonStyle(.plain)
         }.padding(16)
     }
+    @ViewBuilder func folderGroup(_ project:String,_ folder:StoryFolder) -> some View {
+        let expanded = Binding(get:{ isOpen(folders,project,folder) },set:{ folders[project,default:[:]][folder.rawValue] = $0 })
+        if folder == .documents {
+        } else {
+            DisclosureGroup(isExpanded:expanded) {
+                VStack(alignment:.leading,spacing:5) {
+                    if rows.isEmpty {
+                        Text(folder == .active ? "진행 중인 스토리가 없습니다." : "완료한 스토리가 없습니다.")
+                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true).padding(.leading,12)
+                    }
                 }
+            } label: { folderLabel(folder,"\(rows.count)") }.disclosureGroupStyle(OrchDisclosure(indent:8))
+        }
     }
     func storyRow(_ i:Int) -> some View {
         let name = a.title

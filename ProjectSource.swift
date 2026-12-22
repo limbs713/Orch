@@ -236,14 +236,17 @@ extension ProjectDefaults {
 private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } }
 
     let original:String, names:[String], count:Int, canDelete:Bool, busy:Bool
+    @State var page = 0
     @State private var name = ""
     @State private var config = ProjectConfig()
     @State private var confirm = false
     @State private var browse = false
+    @State private var browseVault = false
     }
     var body:some View {
         Group {
             if browse {
+            } else if browseVault {
             } else if confirm {
                 VStack(alignment:.leading,spacing:20) {
                     Text("‘\(original)’ 프로젝트를 삭제할까요?").font(.title2.bold())
