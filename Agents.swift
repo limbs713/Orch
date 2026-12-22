@@ -507,6 +507,7 @@ private struct Catalog: View {
                         if !hidden && !names.isEmpty {
                             LazyVGrid(columns:[GridItem(.adaptive(minimum:162),spacing:8)],spacing:7) {
                                 ForEach(names,id:\.self) { name in
+                                    Text(item.api ? name : modelLabel(name)).font(.system(size:12,weight:.medium)).foregroundStyle(ink)
                                         .lineLimit(1).truncationMode(.middle).help(name).textSelection(.enabled)
                                         .padding(.horizontal,9).frame(maxWidth:.infinity,minHeight:26,alignment:.leading)
                                         .background(mist,in:RoundedRectangle(cornerRadius:6))
