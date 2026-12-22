@@ -317,6 +317,7 @@ struct FeatureDocuments {
         var story = Feature.samples[3]
         func headed(_ title:String) -> Bool { FeatureDocuments(f:story).files().values.allSatisfy { $0.contains("(UTC) · 날씨 · \(title)\n") } }
         story.workID = UUID(); story.designLevel = 2; let log = story.history.count
+        var list = [story]; list[0].history += ["요구사항 · 수정 요청: 관련 문서 2개 참조: 사용자 의견","구현 · 관련 문서/설계.md, src/A.swift"]
         list.refer(story.workID,VaultReferences(documents:["개인 노트 · 1.md","메모/개인 노트 2.md"].map { VaultDocument(path:"docs/" + $0,name:$0) },error:"읽지 못함: 개인 노트 3.md"),stage:1)
         list.refer(story.workID,VaultReferences(error:"읽지 못함: 개인 노트 4.md"),stage:2); list.refer(story.workID,VaultReferences(),stage:3); story = list[0]
         let shared = FeatureDocuments(f:story).files().values; precondition(!shared.contains { $0.contains("개인 노트") } && shared.filter { $0.contains("관련 문서 2개 참조|") }.count == 2)

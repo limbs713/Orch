@@ -224,7 +224,9 @@ enum Worktree {
         try validate(root)
         }
     }
+    private static let secret = try! NSRegularExpression(pattern:#"(?i)password|passwd|secret|api[_.-]?key|token|authorization|bearer |sk-[a-z0-9]|://[^/\s]+@|AKIA[A-Z0-9]{16}|credential|private[_.-]?key"#)
     static func redacted(_ text:String) -> String {
+        text.split(separator:"\n",omittingEmptySubsequences:false).filter { secret.first(String($0)) == nil }.joined(separator:"\n")
     }
     static func environmentContext(_ root:URL) throws -> (text:String, unit:String) {
         guard try git(root,["rev-parse","--show-prefix"]) == "\n" else { throw Problem("Git 저장소의 최상위 폴더를 선택해 주세요.") }

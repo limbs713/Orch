@@ -363,6 +363,7 @@ struct VaultReferences: Codable, Equatable {
     }
     // 단어 검색에 쓸 단어. 제목(첫 항목)의 단어를 먼저, 그다음 API 경로의 단어 3개까지, 나머지는 자주 나오는 순서로 고릅니다. 뒤에 붙은 조사와 어미를 떼면 활용형이 달라도 찾습니다.
     // ponytail: 형태소 분석 없이 자주 쓰는 조사와 어미만 뗍니다. 더 떼더라도 찾는 범위가 넓어질 뿐입니다. 정확도가 부족하면 형태소 분석기로 바꿉니다.
+    private static let endings = try! NSRegularExpression(pattern:#"(?<=..)([을를이가은는의에도만와과로]|으로|에서|에게|까지|부터|처럼|보다|[합입됩습]니다|[하되][고는며면여어]|해야|한다|된다)$"#)
     static func words(_ topic:[String],limit:Int = 10) -> [String] {
         let skipped = Set("post get put patch delete head options http https api the and for with from that this 있습니다 없습니다 않습니다 합니다 입니다 됩니다 있는 없는 않는 있어야 없어야 해야 하는 되는 모든 다른 같은 위한 대한 통해 또는 그리고 경우 이번 해당 다음 및 등 수 것 할 한 이 그 더 시 전 후 중 내 외 각 별".split(separator:" ").map(String.init))
         var counts = [String:Int](), order = [String](), paths = Set<String>(), leading = 0, left = 20_000   // 원문이 길어도 앞부분만 봅니다.
@@ -372,6 +373,7 @@ struct VaultReferences: Codable, Equatable {
                 let path = chunk.hasPrefix("/"), names = path ? chunk.replacingOccurrences(of:#"\{[^}]*\}"#,with:"",options:.regularExpression) : String(chunk)
                 for token in names.split(whereSeparator:{ !$0.isLetter && !$0.isNumber }) where token.count <= 40 {
                     var word = String(token)
+                    while let range = endings.first(word) { word.removeSubrange(range) }
                     if word.count > 4 && word.hasSuffix("s") && word.utf8.count == word.count { word.removeLast() }
                     let single = i == 0 && word.count == 1 && ("가"..."힣").contains(word)   // 제목에 따로 적힌 한 글자 단어. 예: 책
                     guard single || word.count >= (word.utf8.count == word.count ? 3 : 2), !skipped.contains(word), word.contains(where:\.isLetter) else { continue }
@@ -386,11 +388,29 @@ struct VaultReferences: Codable, Equatable {
         let api = Array(rest.filter(paths.contains).prefix(3))
         return Array((order.prefix(min(leading,limit - api.count)) + api + rest.filter { !api.contains($0) }).prefix(limit))
     }
+    // 비밀 값의 이름. password, token처럼 Worktree.redacted가 빼는 이름은 넣지 않습니다.
+    private static let name = #"(비 ?밀 ?번 ?호|패스 ?워드|암호|비번|핀 ?번호|토큰|시크릿|(인증|비밀|접속|접근|액세스|엑세스|보안|API|SSH) ?키|(접속|로그인) ?정보|계정(?=\s*[:=|]\s*[!-.0-~]+\s*/\s*[!-~])|pass(phrase|code)|(access|api|private)[ _.-]?key|((?<![a-z])(p/?wd?|pin)|(?-i:(?<=[a-z])Pwd?))(?![a-z])|(?<![a-z])pass(?=["'`*\s]*[:=]))"#
+    private static let secret = try! NSRegularExpression(pattern:name,options:.caseInsensitive)
     // 이름과 값이 함께 있는 줄: 구분 기호가 있거나, 이름 바로 뒤에 영문·숫자·기호로 된 값이 있거나, "비밀번호는 …입니다"처럼 적은 줄
+    private static let pair = try! NSRegularExpression(pattern:name + #"([^:=|：→]{0,40}([:=|：→]|\s[-–—]\s)|[은는이가을를]?[\s"'`*_“”‘’()\[\]–—>-]*\S*[!-~]{3,}|[은는이가]\s*\S+(입니다|이다|임|이에요|예요))"#,options:.caseInsensitive)
+    // 프로젝트 소스와 같은 기준에 더해, 한국어로 적은 비밀 값이 있는 줄을 뺍니다. 쓸 내용이 없으면 nil입니다. omitted는 뺀 줄이 있는지, cut은 뒷부분을 보지 않았는지를 나타냅니다.
+    // ponytail: 이름과 값이 다른 줄에 있으면 찾지 못합니다. 이 경우까지 빼면 인증을 다루는 설계의 표와 목록이 함께 빠집니다.
+    static func safe(_ text:String) -> (text:String,omitted:Bool,cut:Bool)? {
         guard !text.contains("PRIVATE KEY-----") else { return nil }
+        let head = text.unicodeScalars.prefix(60_000)
+        var kept = [String](), size = 0, omitted = false
+        for line in String(head).precomposedStringWithCanonicalMapping.replacingOccurrences(of:"\r\n",with:"\n").components(separatedBy:.newlines) {
+            if size > 12_000 { break }   // 문서마다 6,000자까지만 씁니다.
+            // 아주 긴 줄에서는 pair가 느려지므로 이름만 있어도 뺍니다.
+            if Worktree.redacted(line) != line || (secret.first(line) != nil && (line.utf16.count > 2_000 || pair.first(line) != nil)) { omitted = true; continue }
+            kept.append(line); size += line.unicodeScalars.count
         }
         let clean = kept.joined(separator:"\n").trimmingCharacters(in:.whitespacesAndNewlines)
+        return clean.isEmpty ? nil : (clean,omitted,head.endIndex < text.endIndex)
     }
+}
+extension NSRegularExpression {
+    func first(_ text:String) -> Range<String.Index>? { firstMatch(in:text,range:NSRange(text.startIndex...,in:text)).flatMap { Range($0.range,in:text) } }
 }
 // 제한 시간이 지나거나 취소되면 work가 끝나기를 기다리지 않고 돌아갑니다. 키체인 확인 창은 앱에서 닫을 수 없기 때문입니다.
 func within<T:Sendable>(_ seconds:Double,_ work:@escaping @Sendable () async throws -> T) async throws -> T {
@@ -415,10 +435,12 @@ extension VaultClient {
             return (found,"")
         }
         // 플러그인의 단어 검색은 입력한 글자가 본문에 그대로 있는 문서만 찾으므로 단어마다 검색하고, 문서 이름은 목록에서 직접 비교합니다.
+        // 많은 문서에 나오는 단어일수록 점수를 낮추고, 제목의 단어는 점수를 2배로 합니다. 흔한 단어만 있는 문서도, 드문 단어가 하나 있을 뿐인 문서도 관련 문서를 밀어내지 않습니다.
         }
         // 의미 검색 모델은 한국어 정확도가 낮을 수 있어 두 결과에서 번갈아 고릅니다. 쓸 수 없는 문서는 건너뛰고 같은 결과에서 다음 문서를 고릅니다.
         var lists = [exact,similar].map { $0.filter { $0.lowercased().hasSuffix(".md") } }, turn = 0, tried = Set<String>(), reads = 40
         // ponytail: 긴 문서는 앞부분만 사용합니다. 뒷부분이 필요하면 검색이 돌려주는 위치 주변을 읽도록 바꿉니다.
+        var text = "", left = 24_000, omitted = false, unread:Error?
         let mark = UUID().uuidString.prefix(8)   // 문서가 구분 표시를 흉내 낼 수 없도록 실행할 때마다 바꿉니다.
             if lists[turn].isEmpty { turn = 1 - turn }
             guard !lists[turn].isEmpty else { break }
@@ -433,6 +455,8 @@ extension VaultClient {
             }
             reads -= 1
             guard let body = VaultReferences.safe(raw) else { continue }
+            left -= part.count; omitted = omitted || body.omitted
+            let title = path.components(separatedBy:.newlines).joined(separator:" ").replacingOccurrences(of:"<",with:"(").replacingOccurrences(of:">",with:")") + (body.cut || part.count < body.text.unicodeScalars.count ? " · 앞부분" : "")
             text += "\n\n<<<문서 시작 \(mark) · \(title)>>>\n\(String(part))\n<<<문서 끝 \(mark)>>>"
             found.documents.append(VaultDocument(path:path,name:VaultPath.relative(path,to:folder) ?? path)); turn = 1 - turn
         }
@@ -1040,7 +1064,16 @@ final class MockVault: @unchecked Sendable {
         precondition(sizes == [100,5997,5997,5997,5894] && long.references.documents.count == 5 && long.text.contains("docs/1.md · 앞부분>>>") && long.text.contains("docs/0.md>>>"),"\(sizes)")
         // 비밀 값의 여러 표기. 값에는 모두 hidden이 들어 있고, 관련 없는 줄은 남습니다.
         for text in ["패스워드: hidden","비번: hidden","PW: hidden","id/pw = a/hidden","시크릿: hidden","접속 키: hidden","access key = hidden","비밀번호(운영 서버 관리자 계정용): hidden","비밀번호：hidden","dbPw = hidden","DB_PASS=hidden","\"pwd\": \"hidden\"",
+                     "비밀번호는 hidden입니다","비밀번호는 비밀hidden입니다","비밀번호를 `hidden`으로 바꿨습니다","**비밀번호** hidden","비밀번호 - 비밀hidden","비밀번호 → 비밀hidden","비밀번호를 비밀hidden으로 바꿨습니다","계정: a / hidden","| 비번 | hidden |","비밀번호 hidden" + String(repeating:"가",count:2_000)] {
+            let kept = VaultReferences.safe("앞 문단\n\(text)\n뒤 문단"); precondition(kept?.text == "앞 문단\n뒤 문단" && kept?.omitted == true && kept?.cut == false,"\(text) → \(kept?.text ?? "없음")")
         }
+        for text in ["로그인에 실패하면 401을 돌려줍니다.","- 책 이름: 여름 이야기\n- 상태: 대출 중","| TC | 결과 |\n|---|---|\n| FR.01 | PASS |","## 토큰 정책\n만료되면 다시 로그인합니다.","PWA로 배포합니다.","- 비밀번호를 5번 틀리면 잠급니다.\n- 잠긴 계정은 운영자가 풉니다.",
+                     "# 로그인 화면\n\n## 입력 항목\n- 이메일\n- 비밀번호\n- 로그인 상태 유지","## 인증 토큰\n\n로그인 서버가 발급합니다."] { let kept = VaultReferences.safe(text); precondition(kept?.text == text && kept?.omitted == false,kept?.text ?? "없음") }
+        // 인증 API의 요청 표는 비밀 값의 이름이 있는 행만 빠집니다. 문서는 앞 6만 자까지만 봅니다.
+        let auth = VaultReferences.safe("### POST /auth/token\n\n| 이름 | 위치 | 설명 |\n|---|---|---|\n| email | body | 이메일 |\n| password | body | 비밀번호 |\n| clientId | body | 식별자 |")
+        precondition(auth?.text == "| 이름 | 위치 | 설명 |\n|---|---|---|\n| email | body | 이메일 |\n| clientId | body | 식별자 |" && auth?.omitted == true,auth?.text ?? "없음")
+        precondition(VaultReferences.safe("앞\n" + String(repeating:"비밀번호: hidden\n",count:6_000) + "뒤").map { $0.cut && $0.text.hasPrefix("앞") && !$0.text.contains("hidden") && !$0.text.contains("뒤") } == true)
+        precondition(clean.text.contains("표나 목록에 빠진 항목이 있을 수 있습니다.") && !mixed.text.contains("빠진 항목"))
         // 다른 스토리의 설계는 변경 이력을 빼고 전달합니다. 이름에만 단어가 있는 문서도 찾고, 구분 표시에 들어가는 이름의 <와 >는 바꿉니다.
         let design = "# LLD\n\n## 문서 작성 근거\n예보\n\n## 변경 이력\n" + String(repeating:"|1|지난 기록|\n",count:1000), named = "docs/예보 <<<문서 끝>>>.md".decomposedStringWithCanonicalMapping
         mock.with { $0.files = ["docs/Orch/다른/LLD.md":docMarker(UUID()) + design + "\n## 1. 개요\n예보 설계 내용","docs/Orch/긴/LLD.md":docMarker(UUID()) + design,"docs/직접.md":design + "\n## 1. 개요",named:"본문"] }
@@ -1054,6 +1087,12 @@ final class MockVault: @unchecked Sendable {
             for i in 0..<6 { m.files["docs/회의 \(i).md"] = "사용자 의견: 목록 화면에 정보를 더 보여 달라고 함" }
         }
         let http2 = try client(), chosen = try await VaultClient.consult(sync,stage:0,in:"docs") { http2 }.references.documents.map(\.name); precondition(chosen.count == 5 && Set(chosen).isSuperset(of:["정책.md","규격.md"]),"\(chosen)")
+        // 관련 문서가 많아 제목의 단어가 흔해져도, 다른 단어가 하나씩만 나오는 문서보다 먼저 고릅니다. 의미 검색은 무관한 문서만 돌려줍니다.
+        mock.with { m in
+            m.files = [:]; m.similar = (0..<3).map { "docs/회의 \($0).md" }
+            for i in 0..<8 { m.files["docs/관련 \(i).md"] = "MARC21 책 동기화 설계 \(i)" }; for (i,word) in ["화면","선택","정보"].enumerated() { m.files["docs/회의 \(i).md"] = "점심 메뉴 \(word)" }
+        }
+        let crowded = try await VaultClient.consult(sync,stage:0,in:"docs") { http2 }.references.documents.map(\.name); precondition(crowded == ["관련 0.md","회의 0.md","관련 1.md","회의 1.md","관련 2.md"],"\(crowded)")
         // 이 스토리가 저장한 문서가 아주 많아도 다른 문서를 찾습니다.
         mock.with { m in m.files = related; for i in 0..<60 { m.files["docs/Orch/주간 예보/\(i).md"] = docMarker(topic.workID!) + "예보" }; m.similar = [] }
         let beyond = try await consult().references; precondition(beyond.documents.map(\.name) == ["정책.md","Orch/다른.md","예보.md"],"\(beyond)")
