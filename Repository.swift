@@ -125,6 +125,9 @@ struct Integration: Codable, Identifiable, Equatable, Sendable {
         for commit in commits {
             try Task.checkCancellation()
             if kind == .gerrit {
+                guard let change = commit.change, let rows = try await read("/changes/",query:[URLQueryItem(name:"q",value:"change:" + change),URLQueryItem(name:"o",value:"ALL_REVISIONS")],token:token) as? [[String:Any]] else { continue }
+                // 올리지 않은 amend도 Change-Id가 같으므로, 이 커밋이 그 변경의 패치 세트로 올라간 적이 있어야 한다.
+                if rows.contains(where:{ $0["status"] as? String == "MERGED" && $0["project"] as? String == project && $0["branch"] as? String == target && commit.precedes(Self.date($0["submitted"])) && ($0["revisions"] as? [String:Any])?[commit.sha] != nil }) { found.insert(commit.sha) }
                 continue
             }
             let path = kind == .gitlab ? "/projects/\(Self.encoded(project))/repository/commits/\(commit.sha)/merge_requests"
@@ -172,6 +175,8 @@ struct MergeCheck: Codable, Equatable, Sendable {
     var tip: String?
     /// 비교한 대상 브랜치의 커밋. 서버의 MR·PR 상태로 판정한 결과에는 없다.
     var seen: String?
+    /// 커밋의 내용까지 비교한 결과인지. 내용이 다른데 Change-Id만 보고 인정한 커밋이 있으면 false이고, 이 값이 없던 버전의 결과는 nil이다.
+    var exact: Bool?
     var summary: String {
         switch state {
         case .merged: return "\(target)에 merge됨"
@@ -401,8 +406,27 @@ enum Repository {
         let details = Dictionary(try commits(["--no-walk=unsorted"] + pending + ["--"]).map { ($0.sha,$0) }) { $1 }
         // 대상 브랜치에서 되돌린 변경을 다시 커밋했을 수 있으므로, 스토리 커밋보다 먼저 있던 대상 커밋은 그 커밋이 merge된 것으로 보지 않는다.
         func landed(_ sha:String,_ found:[String]?) throws -> Bool { try (found ?? []).contains { try !lines(root,["rev-list","--max-count=1",$0,"--not",sha,"--"]).isEmpty } }
+        var unsure = Set<String>(), exact = true
         if details.values.contains(where:{ $0.change != nil }) {
+            var rows = [String:[Commit]](), same = [String:[String]]()
             for row in try commits(["--max-count=5000"] + range + ["--"]) { if let change = row.change { rows[change,default:[]].append(row) } }
+            for sha in pending {
+                guard let row = details[sha], let change = row.change else { continue }
+                let found = try (rows[change] ?? []).filter { try row.precedes($0.date) && landed(sha,[$0.sha]) }
+                if !found.isEmpty { same[sha] = found.map(\.sha) }
+            }
+            if !same.isEmpty {
+                // amend하기 전의 커밋이 그대로 들어갔으면 지금 커밋의 수정은 올라가지 않은 것이다.
+                let changes = Set(same.keys.compactMap { details[$0]?.change })
+                let older = asks || own.isEmpty ? [] : try commits(["--no-walk=unsorted","--ignore-missing"] + own + ["--"]).filter { $0.change.map(changes.contains) == true }
+                let ids = try patches(root,log + ["--format=commit %H"] + patch + ["--no-walk=unsorted"] + Set(same.keys).union(same.values.joined()).union(older.map(\.sha)) + ["--"])
+                for (sha,found) in same {
+                    let contents = Set(found.compactMap { ids[$0] })
+                    func matches(_ sha:String) -> Bool { ids[sha].map(contents.contains) == true }
+                    if matches(sha) { continue }
+                    if asks || older.contains(where:{ $0.sha != sha && $0.change == details[sha]?.change && matches($0.sha) }) { unsure.insert(sha) } else { exact = false }
+                }
+                pending.removeAll { same[$0] != nil && !unsure.contains($0) }
             }
         }
         if !pending.isEmpty {
@@ -435,6 +459,8 @@ enum Repository {
                     // 앞의 커밋이 먼저 merge되고 남은 커밋만 squash한 경우
                     try search([name])
                     if let id = try whole(parent,last), try landed(last,theirs[id]) { pending = [] }
+                } else if unsure.isEmpty && mine.isSubset(of:pending) {
+                    // 서로 되돌려서 남은 변경이 없는 커밋에는 merge할 내용이 없다. 일부나 그 이전 버전이 이미 merge됐으면 그 변경을 되돌린 커밋일 수 있으므로 제외하지 않는다.
                     mine = []; pending = []
                 }
             }
@@ -469,6 +495,7 @@ enum Repository {
         let source = URL(fileURLWithPath:config.path), root = local.root, branch = "orch/\(id)"
         let own = local.history().own, base = try local.base ?? targets.first.flatMap { try lines(root,["merge-base",local.tip,$0]).first }
         let done = story.mergeCheck?.state == .merged && story.mergeCheck?.tip == local.tip
+        let pending = done || targets.isEmpty ? [] : try judge(root,tip:local.tip,base:local.base,settled:story.completedAt != nil ? story.mergedTip : nil,own:own,targets:targets,asks:integration.map { !$0.ssh } == true).pending.map(\.sha)
         // 스토리에서 만들지 않은 커밋은 다른 사람이 merge한 커밋이므로 제외한다.
         let all = try base.map { try lines(root,["rev-list","--no-merges","--topo-order",local.tip,"--not",$0,"--"]) } ?? []
         let mine = all.filter { own.contains($0) || pending.contains($0) }, shas = Array(mine.prefix(100).reversed()), format = "--format=%H%x00%ct%x00%s%x00%(trailers:key=Change-Id,valueonly,unfold,separator=%x2C)"
@@ -504,6 +531,10 @@ enum Repository {
                     }
                 }
                 guard let first = targets.first, commit(local.root,first) != nil else { throw PaneError("대상 브랜치 ‘\(info.target)’을 찾지 못했습니다. 프로젝트 설정의 저장소 탭을 확인해 주세요.") }
+                // 브랜치와 대상 브랜치가 그대로면 결과도 같다. 아직 merge되지 않았거나 Change-Id만 보고 인정한 커밋을 서버에 물어볼 수 있으면 생략하지 않는다.
+                let seen = targets.compactMap { commit(local.root,$0) }.joined(separator:","), asks = !done && linked
+                if let last = story.mergeCheck, last.tip == local.tip, last.seen == seen, let exact = last.exact, (exact && [.merged,.empty].contains(last.state)) || (!asks && [.merged,.empty,.partial,.unmerged].contains(last.state)) {
+                    finish(last.state,info.target,merged:last.merged,total:last.total,note:last.note,seen:seen,exact:exact); continue
                 }
                 let history = local.history()
                 if unrecorded {
@@ -522,6 +553,7 @@ enum Repository {
                     let found = try await integration.merged(Array(pending.suffix(50)),project:config.repository?.project ?? project(info,integration),target:info.target,token:token,root:local.root)
                     pending.removeAll { found.contains($0.sha) }
                 }
+                finish(count == 0 ? .empty : pending.isEmpty ? .merged : pending.count < count ? .partial : .unmerged,info.target,merged:count-pending.count,total:count,seen:asked ? nil : seen,exact:exact)
             } catch {
                 var check = story.mergeCheck ?? MergeCheck(state:.failed)
                 check.state = .failed; check.date = Date(); check.note = error.localizedDescription; results[id] = Outcome(check:check,base:base)
@@ -569,6 +601,7 @@ extension Workspace {
             }
             guard !locked, !results.isEmpty else { return }
             for story in stories {
+                // 확인하는 동안 삭제되거나, 순서가 바뀌거나, 작업이 시작되고 끝나거나, 프로젝트의 저장소 설정이 바뀌었을 수 있다.
                       items[i].project == story.project, items[i].step == story.step, items[i].history.count == story.history.count else { continue }
                 items[i].accept(outcome)
             }
@@ -1338,8 +1371,69 @@ struct Lab {
             // Git으로 merge를 확인한 결과는 서버에 다시 물어보지 않는다
             lab.push(); Lab.git(lab.remote,["merge","-q","--no-ff","--no-edit","story"]); await lab.apply(); lab.story.mergeCheck!.total = 99; let count = server.requests.count
             lab.story.accept(await lab.run([item],20,{ _ in "tok" })!); expect(lab.story.mergeCheck,.merged,2,99); precondition(server.requests.count == count)
+            // 내용까지 비교했다는 표시가 없는 이전 버전의 결과는 한 번 다시 판정한다
+            lab.story.mergeCheck!.exact = nil; await lab.apply(); expect(lab.story.mergeCheck,.merged,2,2)
+        }),
+        ("11a 올리지 않은 amend(연동 없음)",{
+            let (lab,now) = (try Lab(),Int(Date().timeIntervalSince1970)); amended(lab,now); expect(await lab.check(),.unmerged,0,1)
+            // 뒤에 올린 커밋이 더 있으면 일부만 merge된 것이다
+            lab.commit(lab.folder,"b.txt","b\n"); lab.push(); Lab.git(lab.remote,["cherry-pick","story"]); expect(await lab.check(),.partial,1,2)
+            // amend한 변경을 되돌려 남은 변경이 없어도, 예전 버전은 대상 브랜치에 있으므로 커밋이 없는 스토리로 보지 않는다
+            let undone = try Lab(); amended(undone,now); Lab.git(undone.folder,["revert","--no-edit","HEAD"]); expect(await undone.check(),.unmerged,0,2)
+        }),
+        ("11b amend해서 올린 뒤 서버에서 내용을 고침(연동 없음)",{
+            let (lab,now) = (try Lab(),Int(Date().timeIntervalSince1970)); lab.commit(lab.folder,"a.txt","a\n",story,date:now-3600); amend(lab,"a, 다시 올린 내용\n",now-1800)
+            lab.commit(lab.remote,"a.txt","a, 리뷰에서 수정\n",story,date:now-600); let check = await lab.check(); expect(check,.merged,1,1); precondition(check?.exact == false)
+        }),
+        ("11c 올리지 않은 amend(Gerrit)",{
+            var lab = try Lab(); let now = Int(Date().timeIntervalSince1970), gerrit = try Gerrit(); lab.config.repository = gerrit.link
+            let (old,new) = amended(lab,now)
+            for revisions in [[old],nil] { gerrit.revisions = revisions; expect(await lab.check([gerrit.item],secret:gerrit.secret),.unmerged,0,1) }
+            precondition(gerrit.server.requests.count == 2 && gerrit.server.requests.allSatisfy { $0.contains("&o=ALL_REVISIONS ") })
+            gerrit.revisions = [old,new]; expect(await lab.check([gerrit.item],secret:gerrit.secret),.merged,1,1)
+            // 내용이 같은 커밋은 서버에 물어보지 않고 판정한다
+            lab.commit(lab.folder,"b.txt","b\n"); lab.push(); Lab.git(lab.remote,["cherry-pick","story"]); gerrit.revisions = [old]; expect(await lab.check([gerrit.item],secret:gerrit.secret),.partial,1,2)
+        }),
+        ("11d 서버에서 내용을 고침(Gerrit)",{
+            var lab = try Lab(); let now = Int(Date().timeIntervalSince1970), gerrit = try Gerrit(); lab.config.repository = gerrit.link
+            let sha = lab.commit(lab.folder,"a.txt","a\n",story,date:now-3600), edited = lab.commit(lab.remote,"a.txt","a, 리뷰에서 수정\n",story,date:now-600)
+            gerrit.revisions = [sha,edited]; expect(await lab.check([gerrit.item],secret:gerrit.secret),.merged,1,1)
+            // 그 변경을 되돌린 커밋은 아직 merge되지 않았다
+            Lab.git(lab.folder,["revert","--no-edit","HEAD"]); expect(await lab.check([gerrit.item],secret:gerrit.secret),.partial,1,2)
+        }),
+        ("11e Change-Id만 보고 인정한 뒤 연동을 추가",{
+            var lab = try Lab(); let now = Int(Date().timeIntervalSince1970), gerrit = try Gerrit(); lab.config.repository = gerrit.link; lab.story.step = 6
+            let sha = lab.commit(lab.folder,"a.txt","a\n",story,date:now-3600), edited = lab.commit(lab.remote,"a.txt","a, 리뷰에서 수정\n",story,date:now-600)
+            await lab.apply(); expect(lab.story.mergeCheck,.merged,1,1)
+            // 연동이 없는 동안에는 다시 판정하지 않는다
+            lab.story.mergeCheck!.total = 99; await lab.apply(); expect(lab.story.mergeCheck,.merged,1,99)
+            for (revisions,state) in [([edited],MergeCheck.State.unmerged),([sha,edited],.merged)] { gerrit.revisions = revisions; expect(await lab.check([gerrit.item],secret:gerrit.secret),state,nil,1) }
+        }),
+        ("12a 완료한 뒤 대상 브랜치를 바꿈",{
+            var lab = try Lab(); lab.commit(lab.folder,"a.txt","a\n"); lab.push(); Lab.git(lab.remote,["checkout","-q","-b","dev"]); Lab.git(lab.remote,["merge","-q","--ff-only","story"]); Lab.git(lab.remote,["checkout","-q","main"])
+            lab.story = done; Lab.git(lab.source,["worktree","remove","--force",lab.folder.path]); await lab.apply(); precondition(lab.story.folder == .done && lab.story.mergeCheck == done.mergeCheck)
         }),
     ]
+    static let story = "story\n\nChange-Id: I" + String(repeating:"a1b2",count:10)
+    static func amend(_ lab:Lab,_ text:String,_ date:Int) { lab.write(lab.folder,"a.txt",text); Lab.git(lab.folder,["commit","-qa","--amend","--no-edit"],date:date) }
+    /// 올린 뒤에 amend만 하고 다시 올리지 않은 상태에서, 올린 버전이 merge된 경우. 올린 커밋과 지금 커밋을 반환한다.
+    @discardableResult static func amended(_ lab:Lab,_ now:Int) -> (old:String,new:String) {
+        let old = lab.commit(lab.folder,"a.txt","a\n",story,date:now-3600); lab.push(); amend(lab,"a, 올리지 않은 수정\n",now-1800)
+        lab.commit(lab.remote,"o.txt","o\n"); Lab.git(lab.remote,["cherry-pick","story"],date:now-600); return (old,Lab.git(lab.folder,["rev-parse","HEAD"]))
+    }
+    /// merge된 변경 하나를 돌려주는 모의 Gerrit. `revisions`는 그 변경의 패치 세트이고, nil이면 응답에 넣지 않는다.
+    final class Gerrit: @unchecked Sendable {
+        var revisions: [String]?; private(set) var server: MockServer!, item: Integration!
+        let secret: Repository.Secret = { _ in "tok" }
+        var link: RepositoryLink { RepositoryLink(integration:item.id,project:"lib/app") }
+        init() throws {
+            server = try MockServer { [unowned self] _,_ in
+                var row: [String:Any] = ["status":"MERGED","project":"lib/app","branch":"main","submitted":"2099-01-01 00:00:00.000000000"]; row["revisions"] = revisions.map { Dictionary(uniqueKeysWithValues:$0.map { ($0,["_number":1]) }) }
+                return MockServer.json([row],prefix:")]}'\n")
+            }
+            item = Integration(name:"Gerrit",kind:.gerrit,address:"http://127.0.0.1:\(server.port)",username:"me")
+        }
+    }
     /// merge를 확인한 뒤, 스토리의 변경이 없는 대상 브랜치에 맞춘 경우
     static func gone(renamed:Bool,dirty:Bool = false,line:UInt = #line) async throws {
         var lab = try Lab(); lab.commit(lab.folder,"a.txt","a\n"); lab.push(); if renamed { Lab.git(lab.remote,["checkout","-q","-b","dev"]); lab.config.repository = RepositoryLink(target:"dev") }
@@ -1394,7 +1488,10 @@ struct Lab {
 
         // Gerrit: 대상 브랜치에서 찾지 못한 Change-Id를 서버에서 확인한다
         let change = "I" + String(repeating:"c3d4",count:10), magic = ")]}'\n", gerrit = Integration(name:"Gerrit",kind:.gerrit,address:address,username:"me")
+        lab = try Lab(); let sha = lab.commit(lab.folder,"a.txt","a\n","story\n\nChange-Id: \(change)",date:1_700_000_000); lab.config.repository = RepositoryLink(integration:gerrit.id,project:"lib/app")
+        func row(_ values:[String:Any]) -> [String:Any] { let row: [String:Any] = ["status":"MERGED","project":"lib/app","branch":"main","submitted":"2023-11-20 00:00:00.000000000","revisions":[sha:["_number":1]]]; return row.merging(values) { $1 } }
         rows([row([:])],magic); expect(await lab.check([gerrit],secret:secret),.merged,1,1)
+        precondition(server.requests.last!.hasPrefix("GET /a/changes/?q=change:\(change)&o=ALL_REVISIONS ") && server.requests.last!.contains("Basic " + Data("me:\(token)".utf8).base64EncodedString()))
         for values in [["status":"NEW"],["branch":"dev"],["project":"other"],["submitted":"2023-11-01 00:00:00.000000000"]] { rows([row(values)],magic); expect(await lab.check([gerrit],secret:secret),.unmerged) }
         state.reply = MockServer.json(["_account_id":7],prefix:magic); name = try await gerrit.verify(token); precondition(name == "7")
         precondition(server.requests.allSatisfy { $0.hasPrefix("GET ") })

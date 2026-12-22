@@ -163,6 +163,7 @@ extension ReviewItem {
             guard let own = gerrit ? source.commits.last(where:{ $0.commit.change == item.change }) : source.commits.last else { continue }
             let sha = gerrit ? own.commit.sha : source.tip
             if item.state == .merged {
+                let late = !own.commit.precedes(item.when.map { Int($0.timeIntervalSince1970) })
             } else if item.state == .open, sha != item.head {
                 if item.shas.contains(sha) { list[i].drift = gerrit ? "서버에 더 새로운 패치 세트가 있음" : "서버에 더 새로운 커밋이 있음" }
                 else if gerrit || !uploaded.contains(sha) { list[i].drift = "올리지 않은 수정이 있음" }
@@ -1175,6 +1176,11 @@ import Network
         // 서버의 패치 세트가 더 새로운 경우, merge된 뒤에 고친 경우, 투표 권한이 없는 경우
         fake.on("GET /a/changes/?q=",[row(101,0,"feed",["status":"MERGED","submitted":"2027-02-01 00:00:00.000000000"]),row(102,1,"beef",["revisions":["beef":["_number":4],same:["_number":3]]]),row(103,2,before,["status":"MERGED","submitted":"2020-01-01 00:00:00.000000000"])])
         board = await load(lab,server); expect(item("102").drift == "서버에 더 새로운 패치 세트가 있음" && item("103").drift == "merge된 뒤에 수정한 커밋이 있음"); change = item("102"); expect(change.rows.isEmpty)
+        // 올리지 않은 amend가 있는 동안 예전 패치 세트가 merge된 경우와, 지금 커밋이 패치 세트로 올라간 적이 있는 경우
+        for (revisions,drift) in [([before],"merge되지 않은 수정이 있음"),([before,amended],nil)] as [([String],String?)] {
+            fake.on("GET /a/changes/?q=",[row(103,2,before,["status":"MERGED","submitted":"2027-02-01 00:00:00.000000000","revisions":Dictionary(uniqueKeysWithValues:revisions.map { ($0,["_number":1]) })])])
+            board = await load(lab,server); expect(item("103").state == .merged && item("103").drift == drift,"\(item("103").drift ?? "안내 없음")")
+        }
 
         // SUBMIT_REQUIREMENTS를 모르는 이전 버전
         fake.set("GET /a/changes/?q=",MockServer.Reply(status:400)); board = await load(lab,server); expect(board.error != nil && board.date == nil && board.items.count == 5 && board.unresolved == nil)
