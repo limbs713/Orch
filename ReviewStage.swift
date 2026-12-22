@@ -723,6 +723,8 @@ struct ReviewPanel: View {
     private func unlinked(_ board:ReviewBoard) -> some View {
         let service = board.source?.integration, remote = board.source?.remote == true, name = service?.name ?? ""
         let title = service != nil ? "SSH 연결만으로는 리뷰를 볼 수 없습니다." : remote ? "저장소 연동을 설정하면 여기에서 리뷰를 볼 수 있습니다." : "원격 저장소가 없어 리뷰를 확인할 수 없습니다."
+        let detail = service == nil && !remote ? "원격 저장소를 추가하고 푸시하면 리뷰를 확인할 수 있습니다. 지금은 이 Mac의 Git으로 merge 여부만 확인합니다."
+            : service == nil ? "Gerrit, GitLab, GitHub의 리뷰어와 점수, 코멘트를 확인하고 답글을 보낼 수 있습니다. 지금은 이 Mac의 Git으로 merge 여부만 확인합니다."
             : service?.kind == .gerrit ? "Gerrit의 SSH 명령은 코멘트의 해결 여부와 답글 관계를 알려 주지 않습니다. 연동 설정에서 ‘\(name)’의 인증을 HTTP 비밀번호로 바꾸고, Gerrit 웹의 사용자 설정에서 만든 HTTP 비밀번호를 입력해 주세요. 지금은 merge 여부만 확인합니다."
             : "연동 설정에서 ‘\(name)’의 인증을 액세스 토큰으로 바꾸면 리뷰와 코멘트를 확인할 수 있습니다. 지금은 merge 여부만 확인합니다."
         return VStack(alignment:.leading,spacing:18) {
