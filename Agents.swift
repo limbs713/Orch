@@ -26,6 +26,12 @@ private struct Account: Identifiable, Codable, Equatable {
                     catch { result.error += "\(cli): \(error.localizedDescription)\n" }
                 }
                 result.error = result.error.trimmingCharacters(in:.newlines)
+            } else {
+                let aliases = try await ClaudeSession.models()
+                result.models[tools[0]] = aliases
+                let versions = await ClaudeSession.resolve(aliases)
+                if !versions.isEmpty { UserDefaults.standard.set(versions, forKey: versionStorage) }
+            }
         } catch { result.error = error.localizedDescription }
         return result
     }
@@ -285,6 +291,7 @@ struct AgentSettings: View {
             StageSelect(title:"CLI",value:r.cli,options:account?.available ?? []) { cli in
                 config.rows[i] = Assignment(account:r.account,cli:cli)
             }.frame(width:142)
+            StageSelect(title:"모델",value:r.model,options:account?.models[r.cli] ?? [],label:{ modelLabel($0) },grouped:true) {
                 config.rows[i] = Assignment(account:r.account,cli:r.cli,model:$0)
             }
             StageSelect(title:"추론 강도",value:r.effort,options:r.model.isEmpty ? [] : efforts) {
@@ -294,6 +301,17 @@ struct AgentSettings: View {
     }
 }
 
+private let versionStorage = "orch.claude.versions"
+private func versionedName(_ id:String) -> String? {
+    var parts = (id.split(separator:"[").first.map(String.init) ?? id).split(separator:"-").map(String.init)
+    if parts.last?.count == 8, parts.last?.allSatisfy(\.isNumber) == true { parts.removeLast() }
+    guard parts.count >= 3, parts[0] == "claude", parts[1].count > 0, parts[1].allSatisfy(\.isLetter) else { return nil }
+    let numbers = parts[2...]
+    guard numbers.allSatisfy({ $0.count <= 2 && $0.allSatisfy(\.isNumber) }) else { return nil }
+    return parts[1].capitalized + " " + numbers.joined(separator:".")
+}
+private func modelLabel(_ id:String, versions:[String:String] = UserDefaults.standard.dictionary(forKey:versionStorage) as? [String:String] ?? [:]) -> String {
+    if let full = versions[id], let name = versionedName(full) { return name }
     let name = id.split(separator:"/").last.map(String.init) ?? id
     let parts = name.split(separator:"-").map(String.init)
     return parts.map { word in
@@ -610,6 +628,11 @@ private struct AccountEditor: View {
         let models = ["gw/opus-5.9","gw/opus-5.10","gw/opus-5","gw/sonnet-6","gw/gpt-1.1-sample-model-small","gw/gpt-1.3-sample-model-large"]
         precondition(sortedModels(models) == [models[1],models[0],models[2],models[3],models[5],models[4]])
         precondition(modelLabel(models[0]) == "Opus 5.9")
+        precondition(versionedName("claude-fable-5-2") == "Fable 5.2" && versionedName("claude-opus-5-6") == "Opus 5.6")
+        precondition(versionedName("claude-haiku-4-5-20251001") == "Haiku 4.5" && versionedName("claude-sonnet-5-6[1m]") == "Sonnet 5.6")
+        precondition(versionedName("gpt-5") == nil && versionedName("claude-fable") == nil && versionedName("claude-x-5-abc") == nil)
+        precondition(modelLabel("fable", versions:[:]) == "Fable" && modelLabel("fable", versions:["opus":"claude-opus-5-6"]) == "Fable")
+        precondition(modelLabel("fable", versions:["fable":"claude-fable-5-2"]) == "Fable 5.2" && modelLabel("fable", versions:["fable":"bad"]) == "Fable")
         var s = Settings(), a = Account(), b = Account()
         a.models = [tools[0]:["test"]]; b.models = a.models
         s.update(a); s.update(b)

@@ -1,6 +1,7 @@
 import Foundation
 
 enum ClaudeSession {
+    static let catalogNote = "Claude Code의 모델 별칭입니다. 표시된 버전은 마지막으로 연결을 확인한 시점의 값이며, 실제 사용 권한은 Claude Code에서 /model로 확인해 주세요."
     private static let home = FileManager.default.homeDirectoryForCurrentUser
     private static let excluded = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CONFIG_DIR"]
 
@@ -39,6 +40,43 @@ enum ClaudeSession {
             throw failure("Claude Code에서 구독 계정으로 로그인한 뒤 다시 확인해 주세요.")
         }
         return ["fable", "opus", "sonnet", "haiku"]
+    }
+
+    static func resolve(_ aliases: [String]) async -> [String: String] {
+        guard let cli = try? executable() else { return [:] }
+        let env = ProcessInfo.processInfo.environment.filter { !excluded.contains($0.key) }.merging(["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"]) { $1 }
+        return await withTaskGroup(of: (String, String?).self) { group in
+            for alias in aliases {
+                group.addTask { (alias, await withCheckedContinuation { c in DispatchQueue.global().async { c.resume(returning: firstModel(cli, alias, env)) } }) }
+            }
+            var result: [String: String] = [:]
+            for await (alias, model) in group { if let model { result[alias] = model } }
+            return result
+        }
+    }
+
+    private static func firstModel(_ cli: String, _ alias: String, _ env: [String: String]) -> String? {
+        let task = Process(), input = Pipe(), output = Pipe()
+        task.executableURL = URL(fileURLWithPath: cli)
+        task.currentDirectoryURL = home
+        task.arguments = ["-p", "--safe-mode", "--setting-sources", "", "--tools", "", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--model", alias, "--output-format", "stream-json", "--verbose"]
+        task.environment = env
+        task.standardInput = input
+        task.standardError = FileHandle.nullDevice
+        task.standardOutput = output
+        guard (try? task.run()) != nil else { return nil }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
+            if task.isRunning { task.terminate() }
+        }
+        try? input.fileHandleForWriting.write(contentsOf: Data("ok".utf8))
+        try? input.fileHandleForWriting.close()
+        var data = Data()
+        while !data.contains(10), case let chunk = output.fileHandleForReading.availableData, !chunk.isEmpty { data.append(chunk) }
+        if task.isRunning { task.terminate() }
+        task.waitUntilExit()
+        guard let line = data.split(separator: 10, maxSplits: 1).first, let json = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+              json["type"] as? String == "system", json["subtype"] as? String == "init", let model = json["model"] as? String, !model.isEmpty else { return nil }
+        return model
     }
 
     static func login() async throws {
