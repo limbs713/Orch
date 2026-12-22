@@ -74,6 +74,7 @@ struct AgentSettings: View {
     let applyGates: ([Bool]) -> Void
     @State private var gates = savedGates(UserDefaults.standard.array(forKey:gatesKey))
     @State private var sourceStart = UserDefaults.standard.string(forKey:sourceStartKey) ?? ""
+    @State private var agentMinutes = UserDefaults.standard.integer(forKey:AnalysisJob.minutesKey)
     @State private var config = restore(Settings.self,key:Settings.storage).value ?? Settings()
     @State private var locked = restore(Settings.self,key:Settings.storage).failed
     @State private var editing: Account?
@@ -109,6 +110,7 @@ struct AgentSettings: View {
         }
         .onChange(of:gates) { _, value in applyGates(value) }
         .onChange(of:sourceStart) { _, value in UserDefaults.standard.set(value,forKey:sourceStartKey) }
+        .onChange(of:agentMinutes) { _, value in UserDefaults.standard.set(value,forKey:AnalysisJob.minutesKey) }
         .sheet(item:$editing) { item in
             AccountEditor(original:item, config:$config) { editing = nil }
         }
@@ -126,6 +128,10 @@ struct AgentSettings: View {
                     HStack {
                         Button("기본값") { sourceStart = "" }.disabled(sourceStart.isEmpty)
                     if !sourceStart.isEmpty && startFolder(sourceStart,home:"").isEmpty { Text("존재하는 폴더가 아닙니다. 폴더 선택 창은 홈 폴더에서 시작합니다.").foregroundStyle(.red) }
+                }
+                    HStack {
+                        Spacer()
+                    }
                 }
         }
     }
@@ -584,6 +590,7 @@ private struct AccountEditor: View {
         precondition(s.applyPreset("개발") == [stages[0]])
         precondition(s.rows[0] == Assignment() && s.rows[1] == restored.rows[1] && s.accounts == [b])
         b.models = [:]; s.update(b); precondition(s.rows[1] == Assignment())
+        precondition(AnalysisJob.minutes(0,tools:true) == 30 && AnalysisJob.minutes(0,tools:false) == 10 && AnalysisJob.minutes(45,tools:false) == 45 && AnalysisJob.minutes(3,tools:true) == 30 && AnalysisJob.minutes(999,tools:false) == 10)
         let ev = AnalysisJob.events(cli:"Claude Code",raw:cc)
         precondition(AnalysisJob.final(cc)?["result"] as? String == "안녕" && AnalysisJob.final(#"{"response":"ok"}"#)?["response"] as? String == "ok" && AnalysisJob.final("{\n\"response\":\"ok\"\n}")?["response"] as? String == "ok")
         precondition(AnalysisJob.events(cli:"Codex",raw:cx).map(\.kind) == ["생각","응답"] && AnalysisJob.events(cli:"Gemini",raw:cc).isEmpty)

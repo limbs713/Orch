@@ -16,6 +16,7 @@ struct AnalysisJob: Codable, Identifiable {
     var root:String?, writes:Bool?, snapshot:String?
     func file(_ name:String) -> URL { directory.appendingPathComponent(name) }
     func cancel() { try? Data().write(to:file("cancel")) }
+    static let minutesKey = "orch.env.agentMinutes"
     static func object(_ text:String) -> [String:Any]? { (try? JSONSerialization.jsonObject(with:Data(text.utf8))) as? [String:Any] }
     static func final(_ raw:String) -> [String:Any]? {
         if let whole = object(raw), whole["type"] as? String ?? "result" == "result" { return whole }
