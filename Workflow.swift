@@ -21,6 +21,7 @@ extension Feature {
             prior.step = stage
             prior.failed = false
             if let reason = prior.blocker {
+                history.append("\(historyTitle) → \(stages[stage]) · \(reason)")
                 step = stage
                 failed = false
                 return
@@ -119,6 +120,7 @@ extension Feature {
     }
     mutating func reopen(_ target:Int, reason:String) {
         guard target >= 0, target <= min(step,6), !reason.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return }
+        history.append("\(historyTitle) → \(stages[target]) · \(reason)")
         if target <= 3 { completedTasks = []; implementationNote = nil }
         if target <= 4 { unitEvidence = nil; qualityConfirmed = nil }
         if target < 3 { gates[target] = true }

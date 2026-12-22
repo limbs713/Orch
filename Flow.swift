@@ -1,5 +1,6 @@
 import Foundation
 
+let stages = ["요구사항", "API·아키텍처", "상세 설계", "구현", "단위 테스트", "통합 테스트", "시스템 테스트", "리뷰"]
 let roles = ["Analyst", "Architect", "Architect", "Developer", "Test Engineer", "Test Engineer", "QA", "Verifier"]
 struct AgentUsage: Codable, Identifiable {
     var id = UUID()
@@ -89,6 +90,9 @@ struct Feature: Codable {
     var unitEvidence: String?
     var qualityConfirmed: Bool?
     var running: Bool { step < 3 && !waiting && !failed }
+    // 7단계는 리뷰이고, 완료는 completedAt으로 구분합니다.
+    var stageTitle: String { step < 7 ? stages[step] : completedAt == nil ? "리뷰 중" : "완료" }
+    var historyTitle: String { step == 7 && completedAt == nil ? "테스트 완료" : stageTitle }
     // 사이드바의 동그라미가 나타내는 상태. 위에서부터 먼저 맞는 것을 씁니다.
         if completedAt != nil { return .done }
         if failed || analysisError != nil || (managed && (4...6).contains(step) && testError != nil) { return .attention }
@@ -759,6 +763,7 @@ extension Feature {
         assert(drafting.proposal == nil && drafting.amendments == requests && drafting.requirements.count == 1 && drafting.designLevel == 0 && drafting.edits == nil)
         // 기존 JSON에는 completedAt이 없고, 완료 상태는 7단계에서만 유지된다
         var story = Feature.samples[3]
+        assert(story.step == 7 && story.folder == .active && story.status == "리뷰 중")
         let storyLog = story.history
         story.reactivate(); assert(story.history == storyLog)
         story.complete(); assert(story.folder == .done && story.status == "완료" && story.history == storyLog + ["테스트 완료 → 완료"])

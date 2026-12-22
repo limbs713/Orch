@@ -125,6 +125,33 @@ import Foundation
         assert(back.plans[0].endpoint == plan.endpoint && back.retries?[id] == 1)
         assert(back.plans[0].responses.map(\.status) == [200,204])
         assert(back.plans[0].detail.storage == "읽기 전용")
+        // 완료 시각이 없는 기존 JSON의 7단계는 리뷰로 읽고, 저장된 이력의 문구는 바꾸지 않는다
+        let json = #"{"project":"P","title":"T","spec":"S","endpoint":"POST /t","expected":"E","step":7,"gates":[true,true,true],"history":["QA · 시스템 테스트 완료","테스트 완료 → 완료","완료 → 진행 중"],"revisions":{},"failed":false}"#
+        var story = try JSONDecoder().decode(Feature.self,from:Data(json.utf8))
+        assert(story.step == 7 && stages[story.step] == "리뷰" && story.folder == .active && story.history.count == 3)
+        assert(story.stageTitle == "리뷰 중" && story.status == "리뷰 중" && story.state(busy:false) == .review && story.state(busy:false).rawValue == story.status)
+        story.complete()
+        assert(story.stageTitle == "완료" && story.status == "완료" && story.state(busy:false) == .done && story.folder == .done && story.history.last == "테스트 완료 → 완료")
+        story.reactivate(); assert(story.stageTitle == "리뷰 중" && story.history.last == "완료 → 진행 중")
+        story.reopen(7,reason:"리뷰"); assert(story.step == 7 && story.history.count == 5) // 되돌릴 수 있는 단계는 테스트까지이다
+        // 창 너비 1000, 1180, 1600의 다이어그램. 기존 카드 7개의 값은 리뷰 단계를 추가하기 전에 계산한 것이다
+        let spread: [(CGFloat,CGFloat,[CGFloat])] = [(723,190.37,[110.185,145.75,181.315,361.5,541.685,577.25,612.815]),(903,224.57,[127.285,190.75,254.215,451.5,648.785,712.25,775.715]),(1323,266,[148,295.75,443.5,661.5,879.5,1027.25,1175])]
+        for (w,width,xs) in spread {
+            let layout = DiagramLayout(w:w)
+            let cards = (0..<8).map { CGRect(x:layout.card($0).x-layout.width/2,y:layout.card($0).y-40,width:layout.width,height:80) }
+            assert(abs(layout.width-width) < 0.001)
+            for i in 0..<7 { assert(abs(cards[i].midX-xs[i]) < 0.001 && cards[i].midY == [54,150,246,342,246,150,54][i] && !cards[7].intersects(cards[i])) }
+            assert(cards[7].midX == cards[6].midX && cards[7].midY == cards[3].midY && cards[7].maxX < w)
+            let line = CGRect(x:cards[6].midX+layout.drop-1,y:54,width:2,height:288)
+            assert((0..<6).allSatisfy { !line.intersects(cards[$0]) } && line.maxX < cards[6].maxX)
+        }
+        for phase in 0..<8 {
+            let angles = (0..<9).map { DiagramLayout.angle($0,phase:Double(phase),t:0) }
+            assert(angles[phase] == 0 && (0..<8).allSatisfy { abs(angles[$0+1]-angles[$0]-Double.pi/4) < 1e-9 })
+            assert(abs(cos(DiagramLayout.angle(3,phase:Double(phase),t:1))-1) < 1e-9)
+        }
+        assert(DiagramLayout.veil(0) == 1 && DiagramLayout.veil(1) == 1 && [0.25,0.5,0.625,0.75,0.9].allSatisfy { DiagramLayout.veil($0) == 0 })
+        print("Review stage, legacy JSON and diagram layout passed")
         print("Implementation gate, linked checks, edits, failure rollback and persistence passed")
         print("Unanswered approval gate, hold release and verbatim source checks passed")
         assert(Feature.samples[1].scenarioCount == 2)

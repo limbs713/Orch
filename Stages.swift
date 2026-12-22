@@ -6,11 +6,13 @@ extension Workspace {
         case 1: return ["아키텍처","API 명세","이력"]
         case 2: return ["호출 흐름","함수 설계","위험과 대응","이력"]
         case 3: return ["구현 목록","이력"]
+        case 7: return ["리뷰 현황","이력"]
         default: return ["검증 항목","실패 항목","이력"]
         }
     }
     @ViewBuilder var stageContent: some View {
         if tab == pages.count-1 { historyList }
+        else if selected == 7 { reviewStatus }
         else if f.requirements.isEmpty {
             Text("요구사항을 정리하면 연결된 설계와 테스트 항목을 확인할 수 있습니다.").foregroundStyle(.secondary)
             Button("요구사항 보기") { selected = 0; tab = 0 }.buttonStyle(OrchButton())
@@ -112,6 +114,7 @@ extension Workspace {
             } else if f.step == 7 {
                 VStack(alignment:.leading,spacing:8) {
                     HStack {
+                        Label(f.completedAt.map { "완료 · " + $0.formatted(date:.numeric,time:.omitted) } ?? f.stageTitle,systemImage:f.completedAt == nil ? "text.bubble.fill" : "checkmark.circle.fill").foregroundStyle(f.completedAt == nil ? purple : green)
                         mergeActions
                     }
                     vaultStatus

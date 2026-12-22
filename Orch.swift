@@ -303,6 +303,7 @@ struct Workspace: View {
                             Text(stages[selected]).font(.title2.bold()); Spacer()
                             if selected == 0 {
                                 OrchSegment(selection:$tab,options:[(0,"분석 결과"),(1,"기능 요구사항"),(5,"비기능 요구사항"),(2,"사용자 시나리오"),(6,"결정할 사항"),(3,"원문"),(4,"검토 이력")]).frame(maxWidth:720)
+                            } else { OrchSegment(selection:$tab,options:pages.indices.map { ($0,pages[$0]) }).frame(maxWidth:selected == 1 ? 600 : selected == 7 ? 300 : 475) }
                         }
                         VStack(alignment:.leading,spacing:14) {
                             if let error = f.docsError { Text("문서 갱신 실패 · " + error).foregroundStyle(.red) }
