@@ -244,6 +244,7 @@ extension Feature {
             guard let output = try? JSONDecoder().decode(DetailOutput.self,from:data), output.details.count == reqs.count, contracts.count == reqs.count else { throw InvalidDesign() }
             for (i,d) in output.details.enumerated() {
                 var p = contracts[i]; p.function = d.function; p.risk = d.risk; p.mitigation = d.mitigation
+                let fm = FMEA(symptom:clean(d.symptom?.value),cause:clean(d.cause?.value),severity:["critical":"Critical","major":"Major","minor":"Minor"][clean(d.severity?.value)?.lowercased() ?? ""])
                 p.fmea = fm.symptom == nil && fm.cause == nil && fm.severity == nil ? nil : fm
             }
         }

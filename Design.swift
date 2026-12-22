@@ -636,6 +636,7 @@ extension Workspace {
                 if !detail.fields.isEmpty { VStack(alignment:.leading,spacing:16) { Text("응답 필드").font(.callout.bold()).foregroundStyle(purple); fieldList(detail.fields) } }
                 if let object = detail.object {
                     DisclosureGroup {
+                        VStack(alignment:.leading,spacing:16) { if let description = object.description { specText(description) }; fieldList(object.fields) }.padding(.top,4)
                     } label: { Text(object.name + " 객체 상세").bold() }.disclosureGroupStyle(OrchDisclosure())
                 }
             }.padding(.bottom,10)
@@ -649,6 +650,7 @@ extension Workspace {
     }
 }
 
+/// 짝이 맞는 백틱 안의 글자를 옅은 회색 배경의 파란색 코드 값으로 바꿉니다. 짝이 없는 백틱은 글자 그대로 둡니다.
 /// 배경의 좌우 여백은 줄바꿈 없는 공백(U+00A0)입니다. U+202F는 더블 클릭에 함께 선택될 수 있고 U+2009는 그 자리에서 줄이 바뀔 수 있습니다.
 /// 주의: 글꼴을 직접 지정한 Text에서는 한국어 환경의 줄바꿈이 달라져 왼쪽 여백만 줄 끝에 남을 수 있습니다.
 func codeText(_ text:String) -> AttributedString {

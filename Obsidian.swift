@@ -18,6 +18,7 @@ struct VaultLink: Codable, Equatable {
         }
     }
     static func open(vault:String?,path:String) -> URL? {
+        let query = [("vault",vault),("file",path)].compactMap { name,value in value.map { "\(name)=\(Integration.encoded($0))" } }
         return URL(string:"obsidian://open?" + query.joined(separator:"&"))
     }
 }
