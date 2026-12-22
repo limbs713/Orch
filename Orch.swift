@@ -11,6 +11,16 @@ func startFolder(_ saved:String?, home:String) -> String {
     let path = ((saved ?? "") as NSString).expandingTildeInPath; var folder: ObjCBool = false
     return path.hasPrefix("/") && FileManager.default.fileExists(atPath:path,isDirectory:&folder) && folder.boolValue ? path : home
 }
+// 프로젝트별 폴더의 펼침 상태. 저장한 값이 없으면 진행 중만 펼칩니다.
+typealias FolderState = [String:[String:Bool]]
+let foldersKey = "orch.folders.v1"
+func savedFolders(_ value:Any?) -> FolderState { value as? FolderState ?? [:] }
+func isOpen(_ state:FolderState,_ project:String,_ folder:StoryFolder) -> Bool { state[project]?[folder.rawValue] ?? (folder == .active) }
+func moving(_ state:FolderState,_ project:String,to name:String?) -> FolderState {
+    var state = state; let value = state.removeValue(forKey:project)
+    if let name { state[name] = value }
+    return state
+}
 func pill(_ str:String,_ color:Color) -> some View {
     Text(str).font(.system(size:11,weight:.semibold)).foregroundStyle(color).padding(.horizontal,9).padding(.vertical,4).background(color.opacity(0.1),in:Capsule())
 }
@@ -109,6 +119,7 @@ struct OrchSegment<T:Hashable>: View {
     }
 }
 struct OrchDisclosure: DisclosureGroupStyle {
+    var indent = CGFloat(20)
         }
     }
 }
@@ -209,11 +220,19 @@ struct Workspace: View {
     @State var note = ""
     @State var stage = DiagramState()
     @State var pair = 0
+    @State var folders = savedFolders(UserDefaults.standard.object(forKey:foldersKey))
     var body: some View {
         HStack(spacing:0) {
             sidebar.frame(width:224).background(mist)
             Divider()
                 VStack(spacing:16) {
+                    if projects.isEmpty {
+                        Text("첫 프로젝트를 추가해 주세요.").font(.title2.bold())
+                        Button("프로젝트 추가") { settingsProject = ""; show("프로젝트 설정") }.buttonStyle(OrchButton(.primary)).disabled(locked)
+                    } else {
+                        Text("첫 스토리를 등록해 주세요.").font(.title2.bold())
+                        Button("새 스토리") { settingsProject = projects.first ?? ""; show("새 스토리") }.buttonStyle(OrchButton(.primary)).disabled(locked)
+                    }
                 }.frame(maxWidth:.infinity,maxHeight:.infinity)
             } else {
             VStack(spacing:0) {
@@ -255,6 +274,7 @@ struct Workspace: View {
             } else if modal == "변경 내역" { changesView
             } else if modal == "버전 비교" { versionView
             } else if modal == "실행 기록" { activityView
+            } else if modal == "새 스토리" {
                 }
             } else if modal == "설계 편집" {
                 PlanEditor(plan:f.plans[editIndex],stage:f.step) { updated in
@@ -264,6 +284,8 @@ struct Workspace: View {
             } else if modal == "요구사항 작성" {
             } else { sheet }
             }.buttonStyle(OrchButton())
+        }
+        .onChange(of:folders) { UserDefaults.standard.set(folders,forKey:foldersKey) }
         }
         .onAppear {
             if let whale = Self.whale { NSApplication.shared.applicationIconImage = whale }
@@ -301,6 +323,7 @@ struct Workspace: View {
                 VStack(alignment:.leading,spacing:5) {
                     ForEach(projects,id:\.self) { p in
                         HStack {
+                            Button { settingsProject = p; show("새 스토리") } label: { Image(systemName:"plus") }
                             Button { settingsProject = p; show("프로젝트 설정") } label: { Image(systemName:"gearshape") }
                                 .buttonStyle(.plain).help("\(p) 프로젝트 설정 · 소스 폴더")
                     }
@@ -311,6 +334,12 @@ struct Workspace: View {
                     .padding(9).background(showAgents ? purple.opacity(0.11) : .clear,in:RoundedRectangle(cornerRadius:7)).contentShape(Rectangle())
             }.buttonStyle(.plain)
         }.padding(16)
+    }
+                }
+    }
+    func storyRow(_ i:Int) -> some View {
+        return HStack(spacing:0) {
+            }
     }
     var footer: some View {
         HStack {
@@ -362,6 +391,7 @@ struct Workspace: View {
                 Text("추가 요청만 분석해 변경 내용을 보여 줍니다. 확인 전에는 기존 요구사항과 진행 상태가 바뀌지 않습니다.")
                 if Analyst.current(0) == nil { Text("요구사항 담당 에이전트를 먼저 설정해 주세요.").foregroundStyle(amber) }
                 OrchInput(hint:"추가하거나 바꿀 요구사항을 적어 주세요.",text:$note,axis:.vertical,lineLimit:4...10)
+            } else if modal == "저장 복원 실패" { Text("저장된 스토리 목록을 읽지 못했습니다. 원본은 따로 백업해 두었습니다. 지금은 빈 목록이 보이며 저장되지 않습니다.")
             HStack { Spacer(); Button("닫기") { modal = "" }.keyboardShortcut(.cancelAction)
                 if !["설계와 테스트 비교","검증 요약"].contains(modal) {
                 }

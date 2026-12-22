@@ -24,6 +24,7 @@ struct Feature: Codable {
     var endpoint: String
     var expected: String
     var source: URL? = nil
+    // 이전 단계로 돌아가는 모든 경로에서 완료 상태가 함께 풀립니다.
     var gates = [true,true,true]
     var history = ["Orch · 요구사항 접수"]
     var revisions = [Int:String]()
@@ -61,6 +62,7 @@ struct Feature: Codable {
     var repairCount: Int?
     var repairReason: String?
     var docsError: String?
+    var completedAt: Date?
     var managed: Bool { workID != nil || endpoint.hasPrefix("POST /demo/features/") || hasAnalysis }
     var ready: Bool { !requirements.isEmpty && (!managed || step == 0 || (designLevel ?? 0) >= min(step,2)) }
     var nonfunctional: [QualityRequirement]?
@@ -546,6 +548,7 @@ extension Feature {
         assert(spun.excerpts(for:spun.requirements[0].references).first?.text == "2초 안에 표시합니다.")
         var again = spun; again.reopen(0,reason:"재분석")
         try again.acceptAnalysis(#"{"summary":"정렬","requirements":[{"name":"정렬","detail":"결과를 정렬합니다.","references":["2초 안에 표시합니다."],"cases":[{"setup":"결과","action":"정렬","check":"순서"}]}],"nonfunctional":[],"decisions":[]}"#)
+        assert(h.spunOff == ["FR-02-01"] && h.history.last == "보류 결정 · FR-02-01을 별도 스토리로 분리")
         h.decide("정렬 방향은?",answer:"오름차순")
         assert(h.spinOff(number:4) == nil && h.answers?["정렬 방향은?"] == "내림차순")
         h = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(h))
@@ -618,6 +621,7 @@ extension Feature {
         let applied = p.applyAmendment(number:11)
         assert(applied.added == nil && !applied.reopened && p.proposal == nil && p.step == pStep && p.designFields == pFields)
         assert(p.allRequirements[1].name == "정렬" && p.allRequirements[1].detail == "결과를 정렬합니다.")
+        assert(p.history.suffix(2) == ["FR-02-01는 별도 스토리로 분리되어 수정을 반영하지 않았습니다.","요구사항 추가 · 추가 0건, 수정 0건 반영"])
         // Held questions: a request that decides one is accepted and applied; bad answers and quotes are rejected
         var q = draft.feature(project:"테스트",number:12,gates:[false,false,false])!
         q.workID = UUID()
@@ -729,6 +733,29 @@ extension Feature {
         let requests = drafting.amendments
         assert(drafting.proposal != nil); drafting.saveDraft([drafting.allRequirements[0]])
         assert(drafting.proposal == nil && drafting.amendments == requests && drafting.requirements.count == 1 && drafting.designLevel == 0 && drafting.edits == nil)
+        // 기존 JSON에는 completedAt이 없고, 완료 상태는 7단계에서만 유지된다
+        var story = Feature.samples[3]
+        let storyLog = story.history
+        story.reactivate(); assert(story.history == storyLog)
+        story.complete(); assert(story.folder == .done && story.status == "완료" && story.history == storyLog + ["테스트 완료 → 완료"])
+        let finished = story.completedAt; story.complete(); assert(story.completedAt == finished && story.history.count == storyLog.count + 1)
+        let storyData = try JSONEncoder().encode(story)
+        let storyBack = try JSONDecoder().decode(Feature.self,from:storyData); assert(storyBack.completedAt == finished && storyBack.folder == .done && storyBack.step == 7)
+        var fieldless = try JSONSerialization.jsonObject(with:storyData) as! [String:Any]
+        assert(fieldless.removeValue(forKey:"completedAt") != nil)
+        let oldStory = try JSONDecoder().decode(Feature.self,from:JSONSerialization.data(withJSONObject:fieldless)); assert(oldStory.completedAt == nil && oldStory.folder == .active && oldStory.step == 7)
+        var restored = story; restored.restoreProgress(); assert(restored.step == 3 && restored.folder == .active)
+        story.reactivate(); assert(story.step == 7 && story.folder == .active && story.history.last == "완료 → 진행 중")
+        for step in 0..<7 { var x = Feature.samples[3]; x.step = step; let log = x.history; x.complete(); assert(x.completedAt == nil && x.history == log) }
+        // 폴더의 펼침 상태: 기본값, 저장, 이름 변경, 삭제
+        assert(StoryFolder.allCases.map(\.rawValue) == ["documents","active","done"] && StoryFolder.allCases.map(\.title) == ["관련 문서","진행 중","완료"])
+        assert(StoryFolder.allCases.filter { isOpen([:],"A",$0) } == [.active])
+        let folderState: FolderState = ["A":["active":false,"done":true],"B":["documents":true]]
+        assert(StoryFolder.allCases.filter { isOpen(folderState,"A",$0) } == [.done] && StoryFolder.allCases.filter { isOpen(folderState,"B",$0) } == [.documents,.active])
+        assert(moving(folderState,"A",to:"C") == ["C":["active":false,"done":true],"B":["documents":true]] && moving(folderState,"A",to:nil) == ["B":["documents":true]] && moving(folderState,"없음",to:"B") == ["A":["active":false,"done":true]])
+        assert(savedFolders(folderDefaults.object(forKey:foldersKey)) == [:] && savedFolders("손상된 값") == [:])
+        folderDefaults.set(folderState,forKey:foldersKey); assert(savedFolders(folderDefaults.object(forKey:foldersKey)) == folderState)
+        // 새로 생기거나 폴더가 바뀐 스토리만 펼칠 대상이고, 삭제로 번호가 밀린 스토리는 대상이 아니다
         print("Analysis checks passed")
     }
 }

@@ -57,6 +57,7 @@ struct ProjectSource: View {
                 }.frame(maxWidth:.infinity).frame(height:214).background(mist,in:RoundedRectangle(cornerRadius:14))
                 HStack(spacing:8) {
                     Image(systemName:"arrow.triangle.branch").foregroundStyle(purple)
+                    Text("Orch는 마지막 커밋에서 스토리별 브랜치를 만들어 작업합니다.")
                 }.padding(.leading,4)
             } else {
             }
@@ -259,6 +260,7 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
         return VStack(alignment:.leading,spacing:18) {
             HStack(spacing:10) {
                 Text(original.isEmpty ? "새 프로젝트" : "프로젝트 설정").font(.system(size:22,weight:.bold))
+                if !original.isEmpty { Text("스토리 \(count)개").font(.callout.bold()).foregroundStyle(purple).padding(.horizontal,10).padding(.vertical,5).background(mist,in:Capsule()) }
                 Spacer()
                 Button(action:close) { Image(systemName:"xmark").font(.system(size:14,weight:.semibold)).frame(width:30,height:30).background(mist,in:Circle()) }.buttonStyle(.plain).accessibilityLabel("닫기")
             }

@@ -20,6 +20,7 @@ struct NewFeature: View {
         let draft = fromTicket ? $imported : $manual
         let result = draft.wrappedValue.feature(project:project, number:number, gates:gates)
         VStack(alignment:.leading,spacing:14) {
+            Text("새 스토리").font(.title2.bold())
             OrchInput(hint:"프로젝트 이름",text:$project)
             OrchSegment(selection:$fromTicket,options:[(false,"직접 입력"),(true,"티켓 URL")]).accessibilityLabel("요구사항 입력 방식")
             if fromTicket {
@@ -55,6 +56,7 @@ struct NewFeature: View {
                 else { Text("티켓에서 가져온 제목과 내용을 확인하세요. 여기서 수정해도 원본은 바뀌지 않습니다.").foregroundStyle(.secondary) }
             }
             if !fromTicket || imported.source != nil {
+                OrchInput(hint:"스토리 이름",text:draft.title)
                 OrchSegment(selection:Binding(get:{ draft.wrappedValue.isModification ?? false },set:{ draft.wrappedValue.isModification = $0 }),options:[(false,"신규 기능"),(true,"기존 기능 수정")]).accessibilityLabel("요구사항 유형")
                 Text("요구사항").font(.headline)
                 OrchInput(hint:"요구사항을 입력하거나 붙여넣으세요.",text:draft.text,axis:.vertical,lineLimit:8...8)

@@ -6,6 +6,13 @@ struct WorkCheck {
     let priority: String
 }
 
+// 프로젝트마다 고정으로 두는 폴더. 펼침 상태를 case 이름으로 저장하므로 case 이름을 바꾸지 않습니다.
+enum StoryFolder: String, CaseIterable {
+    case documents, active, done
+    var title: String { switch self { case .documents: "관련 문서"; case .active: "진행 중"; case .done: "완료" } }
+    var icon: String { switch self { case .documents: "doc.text"; case .active: "clock"; case .done: "checkmark.circle" } }
+}
+
 extension Feature {
     mutating func restoreProgress() {
         let saved = step
@@ -100,6 +107,11 @@ extension Feature {
         guard managed && step < 3 else { return false }
         var next = self; next.step += 1
         return next.blocker == nil
+    }
+    var folder: StoryFolder { completedAt == nil ? .active : .done }
+        guard step == 7, completedAt == nil else { return }
+    }
+        guard completedAt != nil else { return }
     }
     mutating func reopen(_ target:Int, reason:String) {
         guard target >= 0, target <= min(step,6), !reason.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return }

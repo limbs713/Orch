@@ -22,6 +22,7 @@ struct ExportButton: View {
                 } else {
                     VStack(alignment:.leading,spacing:10) {
                         Text("문서를 내보낼 폴더 선택").font(.title3.bold())
+                        Text("선택한 폴더의 docs 아래에 스토리별로 문서를 저장합니다. 같은 이름의 폴더가 있으면 새 폴더에 저장합니다.").foregroundStyle(.secondary)
                         FolderBrowser(path:"",git:false,cancel:{ sheet = false }) { export($0) }
                     }.padding(24).frame(width:640,height:560)
                 }

@@ -67,6 +67,7 @@ extension Workspace {
             ScrollView {
                 LazyVStack(alignment:.leading,spacing:14) {
                     if !paneError.isEmpty { Text(paneError).foregroundStyle(.red) }
+                    Text("스토리별 최근 작업").font(.title3.bold()).padding(.top,12)
                     if recent.isEmpty { Text("아직 작업 기록이 없습니다.") }
                     ForEach(recent,id:\.self) { i in recentCard(i) }
                 }.padding(26)
