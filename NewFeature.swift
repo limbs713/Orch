@@ -20,8 +20,12 @@ struct NewFeature: View {
         let draft = fromTicket ? $imported : $manual
         let result = draft.wrappedValue.feature(project:project, number:number, gates:gates)
         VStack(alignment:.leading,spacing:14) {
+            OrchInput(hint:"프로젝트 이름",text:$project)
+            OrchSegment(selection:$fromTicket,options:[(false,"직접 입력"),(true,"티켓 URL")]).accessibilityLabel("요구사항 입력 방식")
             if fromTicket {
                 HStack {
+                    OrchInput(hint:"https://…",text:$address).disabled(request != nil || imported.source != nil || challenge != nil)
+                    if request != nil { ProgressView().progressViewStyle(OrchSpinner()); Text("읽는 중…") }
                     else if imported.source != nil || challenge != nil {
                         Button("다른 티켓 선택") {
                             imported = RequirementDraft(); address = ""; challenge = nil
@@ -38,6 +42,8 @@ struct NewFeature: View {
                 if let challenge {
                     Text("\(challenge.origin) 로그인").font(.headline)
                     HStack {
+                        OrchInput(hint:"아이디 또는 이메일", text:$username)
+                        OrchInput(hint:"비밀번호", text:$password, secure:true)
                         Button("로그인하고 가져오기") {
                             message = ""; request = RequirementDraft.ticketURL(address)
                         }.disabled(username.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || password.isEmpty)
@@ -49,14 +55,18 @@ struct NewFeature: View {
                 else { Text("티켓에서 가져온 제목과 내용을 확인하세요. 여기서 수정해도 원본은 바뀌지 않습니다.").foregroundStyle(.secondary) }
             }
             if !fromTicket || imported.source != nil {
+                OrchSegment(selection:Binding(get:{ draft.wrappedValue.isModification ?? false },set:{ draft.wrappedValue.isModification = $0 }),options:[(false,"신규 기능"),(true,"기존 기능 수정")]).accessibilityLabel("요구사항 유형")
                 Text("요구사항").font(.headline)
+                OrchInput(hint:"요구사항을 입력하거나 붙여넣으세요.",text:draft.text,axis:.vertical,lineLimit:8...8)
             }
             Divider()
             Text("직접 승인할 단계").font(.headline)
+            HStack(spacing:20) { ForEach(0..<3,id:\.self) { i in Toggle(stages[i],isOn:$gates[i]).toggleStyle(OrchToggle()).fixedSize() } }
             HStack {
                 Text("선택하지 않은 단계는 자동으로 진행됩니다.").font(.callout).foregroundStyle(.secondary)
                 Spacer(); Button("취소") { dismiss() }.keyboardShortcut(.cancelAction)
             }
+        }.padding(24).frame(width:590).buttonStyle(OrchButton())
         .task(id:request) {
             guard let url = request else { return }
             do {

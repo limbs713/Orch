@@ -3,9 +3,11 @@ import SwiftUI
 extension Workspace {
     var activityView: some View {
         VStack(alignment:.leading,spacing:14) {
+            HStack { Text("실행 기록과 사용량").font(.title2.bold()); Spacer(); Button("닫기") { modal = "" }.buttonStyle(OrchButton()) }
             ScrollView {
                 VStack(alignment:.leading,spacing:12) {
                     ForEach((f.executionLogs ?? [:]).keys.sorted(),id:\.self) { stage in
+                        DisclosureGroup(stages[stage]) { Text(f.executionLogs?[stage] ?? "").font(.body).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading) }.disclosureGroupStyle(OrchDisclosure())
                     }
                     historyList
                 }
@@ -23,11 +25,15 @@ extension Workspace {
                 Divider()
                 ForEach(usage.reversed()) { entry in
                 }
+            }.disclosureGroupStyle(OrchDisclosure())
         }
     }
     @ViewBuilder var analysisControls: some View {
         } else {
             Spacer()
+            if f.step == 0 { Button("직접 작성") { show("요구사항 작성") }.buttonStyle(OrchButton()) }
+            if f.failed && f.step >= 4 { Button("원인 분류") { cause = 0; show("실패 원인") }.buttonStyle(OrchButton()) }
+            if Analyst.current(f.step) == nil { Button("에이전트 설정") { show("설정") }.buttonStyle(OrchButton(.primary)) }
         }
     }
     @ViewBuilder var agentBoard: some View {
@@ -97,6 +103,8 @@ private struct ExtraInstruction: View {
     let send:(String)->Void
     var body: some View {
         HStack {
+            OrchInput(hint:"추가 지시를 입력하면 현재 작업을 중단하고 다시 시작합니다.",text:$text)
+            Button("지시 반영 후 재시작") { send(text); text = "" }.buttonStyle(OrchButton(.primary)).disabled(text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
         }
     }
 }

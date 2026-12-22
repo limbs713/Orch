@@ -159,9 +159,11 @@ private struct DesignComparison: View {
         let before = selection.map { versions[$0].fields } ?? [:]
         let changes = Set(current.keys).union(before.keys).filter { current[$0] != before[$0] }.sorted()
         VStack(alignment:.leading,spacing:14) {
+            HStack { Text("버전 비교").font(.title2.bold()); Spacer(); Button("닫기") { dismiss() }.buttonStyle(OrchButton()).keyboardShortcut(.cancelAction) }
             if versions.isEmpty { Text("설계를 작성하거나 승인하면 이전 버전과 비교할 수 있습니다."); Spacer() }
             else {
                 HStack {
+                    OrchSelect("이전 버전",selection:Binding(get:{ selection ?? 0 },set:{ selected = $0 }),options:versions.indices.reversed().map { i in (i,"v\(i+1) · \(versions[i].label) · " + versions[i].date.formatted(date:.abbreviated,time:.shortened)) })
                     Text("현재 버전과 다른 항목 \(changes.count)개").bold()
                 }
                 Divider()
@@ -178,10 +180,12 @@ private struct DesignComparison: View {
             }
                 Divider()
                 HStack {
+                    Spacer(); Button("재검토 시작") { confirm = true }.buttonStyle(OrchButton(.danger)).disabled(busy)
                 }
                 Text("\(stages[target])부터 다시 승인해야 합니다. 이후 설계와 구현·테스트 기록은 초기화되며, 작업 폴더의 파일은 유지됩니다.").font(.callout)
             }
         }.padding(24).frame(width:820,height:580)
+            .orchConfirm("\(stages[target]) 단계로 돌아갈까요?",isPresented:$confirm,message:"현재 설계를 저장하고 이후 단계의 승인과 검증 결과를 초기화합니다.",confirm:"재검토 시작",role:.danger) { reopen(target) }
     }
 }
 #endif

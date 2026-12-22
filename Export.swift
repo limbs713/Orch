@@ -3,12 +3,37 @@ import AppKit
 
 struct ExportButton: View {
     let f: Feature
+    @State private var sheet = false
+    @State private var result: (title: String, detail: String, url: URL?)?
 
     var body: some View {
+        Button { result = nil; sheet = true } label: { Label("문서 내보내기", systemImage: "square.and.arrow.up") }.buttonStyle(OrchButton())
+            .sheet(isPresented: $sheet) {
+                if let result {
+                    VStack(alignment:.leading,spacing:20) {
+                        Text(result.title).font(.title2.bold())
+                        Text(result.detail).lineSpacing(4).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+                        HStack(spacing:10) {
+                            Spacer()
+                            Button("닫기") { sheet = false }.buttonStyle(OrchButton()).keyboardShortcut(.cancelAction)
+                            if let url = result.url { Button("폴더 열기") { NSWorkspace.shared.open(url); sheet = false }.buttonStyle(OrchButton(.primary)).keyboardShortcut(.defaultAction) }
+                        }
+                    }.padding(28).frame(width:460).foregroundStyle(ink)
+                } else {
+                    VStack(alignment:.leading,spacing:10) {
+                        Text("문서를 내보낼 폴더 선택").font(.title3.bold())
+                        FolderBrowser(path:"",git:false,cancel:{ sheet = false }) { export($0) }
+                    }.padding(24).frame(width:640,height:560)
+                }
+            }
     }
 
+    private func export(_ path: String) {
         do {
+            let url = try FeatureDocuments(f: f).write(to: URL(fileURLWithPath: path))
+            result = ("문서를 저장했습니다.", url.path, url)
         } catch {
+            result = ("문서를 저장하지 못했습니다.", error.localizedDescription, nil)
         }
     }
 }
