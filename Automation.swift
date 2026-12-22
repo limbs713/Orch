@@ -12,6 +12,7 @@ struct RunEvidence {
 
 extension Feature {
     mutating func recoverTestFiles() {
+        guard managed, completedAt == nil, let workPath, step >= 4 else { return }
         let root = URL(fileURLWithPath:workPath)
         if testFiles == nil {
             testFiles = [:]
@@ -23,6 +24,7 @@ extension Feature {
             }
         }
         for stage in 4...min(step,6) where testFiles?[stage]?.isEmpty != true && !Worktree.present(testFiles?[stage] ?? [],root:root) {
+            // 이미 등록한 테스트나 리뷰 중인 스토리는, 커밋했다는 이유만으로 결과를 지우고 이전 단계로 돌아가지 않도록 커밋하지 않은 파일만 찾는다.
             guard !paths.isEmpty else { continue }
             if testFiles?[stage] != nil { resetTestRun(stage,current:stage == step) }
             testFiles?[stage] = paths
@@ -304,11 +306,27 @@ enum Automation {
         let body = "def test_FR_01_UNIT_001(): assert True\ndef test_FR_01_UNIT_002(): assert True"
         try body.write(to:root.appendingPathComponent("test_app.py"),atomically:true,encoding:.utf8)
         precondition(f.existingTests(4,root:root) == ["test_app.py"])
+        func git(_ list:[[String]]) throws {
+            for args in list {
+                let p = Process(); p.executableURL = URL(fileURLWithPath:"/usr/bin/git")
+                p.arguments = ["-C",root.path,"-c","core.hooksPath=/dev/null","-c","user.name=Test","-c","user.email=test@example.com"] + args
+                try p.run(); p.waitUntilExit(); precondition(p.terminationStatus == 0)
+            }
         }
+        try git([["add","-A"],["commit","-qm","merged"]])
         // 스토리에서 만든 테스트는 중간에 커밋해도 감지하고, 스토리를 시작할 때 이미 있던 테스트는 감지하지 않음
         precondition(f.existingTests(4,root:root) == ["test_app.py"])
         f.baseCommit = try Worktree.git(root,["rev-parse","HEAD"]).trimmingCharacters(in:.newlines)
         precondition(f.existingTests(4,root:root).isEmpty)
+        // 등록된 테스트의 이름을 바꿔 커밋해도 완료되었거나 리뷰 중인 스토리의 단계와 결과는 유지한다
+        try git([["mv","test_app.py","test_moved.py"],["commit","-qm","rename"]])
+        var kept = f; kept.edits = Dictionary(uniqueKeysWithValues:zip(f.requirementIndices,f.plans).map { ($0,$1) }); kept.workID = id; kept.designLevel = 2
+        for (step,done) in [(7,true),(7,false),(5,false)] {
+            var h = kept; h.step = step; h.testFiles = [4:["test_app.py"]]; h.completedAt = done ? Date() : nil; h.unitEvidence = "TOTAL 90%"; let log = h.history
+            h.recoverTestFiles(); precondition(h.testFiles?[4] == ["test_app.py"] && h.unitEvidence == "TOTAL 90%" && h.history == log && (h.completedAt != nil) == done,"\(step)단계, 완료 \(done): \(h.history.last!)")
+        }
+        // 아직 등록하지 않은 테스트는 커밋했어도 찾는다
+        var late = kept; late.step = 5; late.testFiles = [:]; late.recoverTestFiles(); precondition(late.testFiles?[4] == ["test_moved.py"])
         try body.write(to:root.appendingPathComponent("test_new.py"),atomically:true,encoding:.utf8)
         precondition(f.existingTests(4,root:root) == ["test_new.py"])
         var g = f; g.edits = Dictionary(uniqueKeysWithValues:zip(f.requirementIndices,f.plans).map { ($0,$1) }); g.workID = id; g.designLevel = 2; g.step = 6; g.failed = true; g.testError = "실패"; g.testFiles = [4:["gone_test.py"]]

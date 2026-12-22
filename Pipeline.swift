@@ -9,6 +9,7 @@ extension Workspace {
         splitHeld(i)
         save()
         // 테스트가 끝나기 전에 merge된 스토리는 7단계에 도달하면 바로 완료로 옮긴다.
+        if items[i].step == 7, let id = items[i].workID { checkMerges(only:[id]) }
         if items[i].step >= 4 { items[i].recoverTestFiles(); items[i].restoreProgress(); save() }
         syncDocuments(i)
         if items[i].step <= 3 && (rerun || items[i].blocker != nil) { startAnalysis(i) }
@@ -72,6 +73,9 @@ extension Workspace {
         }
         var root:URL?, base = original.baseCommit
         if !resuming && stage == 3 && config.build.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty { throw PaneError("프로젝트 설정에서 빌드 명령을 입력해 주세요.") }
+            let (path,start,branch) = try await Task.detached { () throws -> (URL,String?,String?) in
+                let id = try jobFeatureID(original), fresh = !FileManager.default.fileExists(atPath:Worktree.home.appendingPathComponent(id.uuidString).path)
+                return (path,original.baseCommit ?? Worktree.created(path,branch:"orch/" + path.lastPathComponent),branch)
             }.value
             if stage == 3 && !resuming && original.baselineCoverage == nil && original.implementationNote == nil {
                 await report("변경 전 커버리지를 측정하고 있습니다.")

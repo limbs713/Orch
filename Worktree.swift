@@ -42,6 +42,24 @@ enum Worktree {
         var errorDescription: String?
         init(_ text:String) { errorDescription = text }
     }
+    private static let lock = NSLock()
+    private static var ignoreFiles = [String:String]()
+    /// 사용자의 전역 ignore 파일. 다른 전역 설정은 적용하지 않으므로 경로만 찾는다. 저장소의 설정이 우선할 수 있어 저장소마다 한 번씩 찾는다.
+    private static func excludes(_ root:URL) -> String {
+        lock.lock(); defer { lock.unlock() }
+        if let path = ignoreFiles[root.path] { return path }
+        let user = ProcessInfo.processInfo.environment, home = user["HOME"] ?? NSHomeDirectory(), p = Process(), pipe = Pipe()
+        p.executableURL = URL(fileURLWithPath:"/usr/bin/git"); p.arguments = ["-C",root.path,"config","--type=path","--get","core.excludesFile"]
+        p.environment = ["PATH":"/usr/bin:/bin","LC_ALL":"C","HOME":home]; p.environment!["XDG_CONFIG_HOME"] = user["XDG_CONFIG_HOME"]
+        p.standardInput = FileHandle.nullDevice; p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
+        var path = (user["XDG_CONFIG_HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? home + "/.config") + "/git/ignore"
+        if (try? p.run()) != nil {
+            let text = String(decoding:pipe.fileHandleForReading.readDataToEndOfFile(),as:UTF8.self); p.waitUntilExit()
+            if p.terminationStatus == 0 { path = text.trimmingCharacters(in:.newlines) }
+        }
+        ignoreFiles[root.path] = path
+        return path
+    }
         let p = Process(), pipe = Pipe()
         p.executableURL = URL(fileURLWithPath:"/usr/bin/git")
         p.environment = ["PATH":"/usr/bin:/bin","GIT_TERMINAL_PROMPT":"0","LC_ALL":"C"].merging(index.map { ["GIT_INDEX_FILE":$0.path] } ?? [:]) { $1 }
@@ -74,6 +92,7 @@ enum Worktree {
               try git(root,["branch","--show-current"]) == "orch/\(id)\n" else { throw Problem("Orch에서 만든 작업 폴더와 브랜치를 확인해 주세요.") }
     }
     private static func reflog(_ root:URL,_ ref:String) -> [(commit:String,action:String)] {
+        ((try? git(root,["log","-g","--no-show-signature","--format=%H%x00%gs",ref,"--"],limit:20_000_000)) ?? "").split(separator:"\n").compactMap { line in
             let parts = line.split(separator:"\u{0}",maxSplits:1,omittingEmptySubsequences:false).map(String.init)
             return parts.count == 2 ? (parts[0],parts[1]) : nil
         }
@@ -93,10 +112,30 @@ enum Worktree {
             return entry.action.range(of:#"^commit( \([a-z -]+\))?: "#,options:.regularExpression) != nil || (picked && !entry.action.hasSuffix(": fast-forward"))
         }.map(\.commit))
     }
+    /// 스토리를 시작한 커밋. 알 수 없으면 nil이다.
+    private static func fork(_ root:URL,_ base:String?) -> String? {
+        guard let base = base ?? created(root,branch:"orch/" + root.lastPathComponent), base.range(of:"^[0-9a-f]{40,64}$",options:.regularExpression) != nil,
+              let fork = (try? git(root,["merge-base",base,"HEAD"]))?.trimmingCharacters(in:.newlines), !fork.isEmpty else { return nil }
+        return fork
+    }
+    private static func names(_ root:URL,_ args:[String]) throws -> [String] { try git(root,args,limit:50_000_000).split(separator:"\u{0}").map(String.init) }
+    private static func compared(_ root:URL,_ commit:String) throws -> [String] { try names(root,["diff","--name-only","--no-renames","-z",commit,"--"]) }
+    /// 스토리에서 고친 파일. 스토리에서 만든 커밋이 고쳤고 지금도 시작할 때와 다른 파일에 커밋하지 않은 변경을 더한다.
+    /// 커밋 하나와 비교하면 merge된 뒤 가져온 다른 사람의 변경이 섞이거나 스토리의 변경이 빠지므로, 만든 커밋의 기록이 없을 때만 그렇게 한다.
+    private static func touched(_ root:URL,_ base:String?) throws -> [String] {
+        let branch = "orch/" + root.lastPathComponent
+        guard let fork = fork(root,base) else { return try compared(root,"HEAD") }
+        guard created(root,branch:branch) != nil, let own = authored(root,branch:branch) else { return try compared(root,reference(root,base)) }
+        let made = own.isEmpty ? [] : own.intersection(try git(root,["rev-list","--ignore-missing"] + own + ["--not",fork,"--"],limit:50_000_000).split(separator:"\n").map(String.init))
+        let edited = made.isEmpty ? [] : try names(root,["log","--no-show-signature","--no-follow","--no-walk=unsorted","-c","--name-only","--no-renames","-z","--format="] + made + ["--"])
+        return Set(edited).intersection(edited.isEmpty ? [] : try compared(root,fork)).union(try compared(root,"HEAD")).sorted()
+    }
     /// 변경 내역을 비교할 커밋. 중간에 커밋해도 스토리의 변경이 모두 보이고, 대상 브랜치에서 가져온 다른 사람의 변경은 빠지도록
     /// 기준 커밋 이후의 커밋 중 스토리의 커밋을 아직 포함하지 않은 마지막 커밋을 고른다. 기준 커밋을 모르면 HEAD이다.
     private static func reference(_ root:URL,_ base:String?) -> String {
+        guard let fork = fork(root,base) else { return "HEAD" }
         // ponytail: 다른 브랜치를 merge로 가져온 커밋도 가져온 변경으로 본다. 구분하려면 대상 브랜치 설정을 함께 받아야 한다.
+        guard let own = authored(root,branch:"orch/" + root.lastPathComponent),
               let list = try? git(root,["rev-list","--topo-order","--reverse","--parents","HEAD","^" + fork],limit:50_000_000) else { return fork }
         var result = fork, story = Set<String>()
         for line in list.split(separator:"\n") {
@@ -229,6 +268,7 @@ enum Worktree {
         return (result + snippets, unit)
     }
     static func changedFiles(_ root:URL,base:String? = nil) -> [String] {
+        (((try? names(root,["ls-files","-z","--others","--exclude-standard"])) ?? []) + ((try? touched(root,base)) ?? [])).filter(allowed)
     }
     static func context(_ root:URL, hints:String = "", base:String? = nil) throws -> (text:String, originals:[String:String]) {
         let new = try git(root,["ls-files","-z","--others","--exclude-standard"]).split(separator:"\u{0}").map(String.init)
@@ -256,6 +296,7 @@ enum Worktree {
         var missing = Set(signatures.compactMap { signature in
         })
         guard !missing.isEmpty else { throw Problem("상세 설계에서 구현할 함수 이름을 확인해 주세요.") }
+        for path in try names(root,["ls-files","--others","--exclude-standard","-z"]) + touched(root,base) where !missing.isEmpty {
                   let url = try? target(path,root), let size = try? url.resourceValues(forKeys:[.fileSizeKey]).fileSize, size <= 4_000_000,
                   let source = try? String(contentsOf:url,encoding:.utf8) else { continue }
         }
@@ -264,6 +305,11 @@ enum Worktree {
     static func diff(_ root:URL,base:String? = nil) throws -> String {
         try validate(root)
         let args = ["diff","--no-ext-diff","--no-textconv","--no-color"]
+        // 가져온 변경을 뺀 커밋과 비교하고, 이미 merge된 뒤 가져와서 그 비교에 나오지 않는 스토리의 파일은 시작한 커밋과 비교한다.
+        let edited = try touched(root,base), from = reference(root,base), shown = Set(try compared(root,from)), hidden = edited.filter { !shown.contains($0) }
+        let paths = shown.isSubset(of:edited) ? [] : shown.intersection(edited).sorted()
+        var text = shown.isDisjoint(with:edited) ? "" : try git(root,args + [from,"--"] + paths.map { ":(literal)" + $0 },limit:300_000)
+        if !hidden.isEmpty, let fork = fork(root,base), text.utf8.count <= 300_000 { text += try git(root,args + [fork,"--"] + hidden.map { ":(literal)" + $0 },limit:300_000-text.utf8.count) }
         let files = try git(root,["ls-files","--others","--exclude-standard","-z"]).split(separator:"\u{0}")
         for path in files.prefix(100) {
             if text.utf8.count > 300_000 { break }

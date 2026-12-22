@@ -66,6 +66,8 @@ struct Feature: Codable {
     var completedAt: Date?
     /// 스토리의 worktree를 만들 때의 커밋
     var baseCommit: String?
+    /// 스토리의 worktree를 만들 때 소스 폴더의 브랜치. 원격에 기본 브랜치 정보가 없을 때의 대상 브랜치이다.
+    var sourceBranch: String?
     var mergeCheck: MergeCheck?
     /// merge를 확인해서 자동으로 완료했을 때의 브랜치 커밋. 직접 완료로 옮긴 스토리에는 없다.
     var mergedTip: String?
