@@ -519,6 +519,7 @@ extension String { var nonEmpty: String? { isEmpty ? nil : self } }
             let again = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(a))
             precondition(again.designFields == a.designFields && again.plans[0].params?[0].values?.count == 2 && again.apiObjects?[0].fields.count == 3)
                 let styled = codeText(text)
+                precondition(String(styled.characters) == shown && styled.runs[\.backgroundColor].filter { $0.0 != nil }.map { String(styled[$0.1].characters) } == codes,text)
             }
         }
         feature.step = 5; feature.results = ["FR.01.UNIT.001":"통과"]
