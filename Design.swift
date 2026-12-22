@@ -569,6 +569,10 @@ extension Workspace {
                             let response = entries[j]
                             let heading = HStack(spacing:10) { badge(APIResponse.label(response.status),color); Text(response.condition); Spacer() }
                             if response.noBody { VStack(alignment:.leading,spacing:8) { heading; Text("응답 본문 없음").foregroundStyle(.secondary) }.padding(.leading,20) }
+                            else {
+                                DisclosureGroup {
+                                } label: { heading }.disclosureGroupStyle(OrchDisclosure())
+                            }
                     }
                 }
             }
