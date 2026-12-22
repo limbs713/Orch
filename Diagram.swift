@@ -154,6 +154,7 @@ struct Diagram: View {
                     Text(stages[i]).font(.system(size:wide ? 14 : 13*s,weight:.semibold)).foregroundStyle(live ? liveBlue : chosen ? purple : ink)
                     if wide { Spacer() }
                     if live { Image(systemName:"terminal.fill").foregroundStyle(liveBlue) }
+                    else if wide && active && once(\.running,{ f.running }) { ProgressView().progressViewStyle(OrchSpinner()) }
                 }
                 if wide {
                     Text(detail(i)).font(.system(size:12)).foregroundStyle(slate)

@@ -216,9 +216,11 @@ struct Workspace: View {
             } else {
             VStack(spacing:0) {
                 HStack {
+                    OrchMenu("작업 기록") {
                         Button("버전 비교") { show("버전 비교") }
                         Button("변경 파일과 Diff") { show("변경 내역") }.disabled(f.workPath == nil)
                         Button("실행 기록과 사용량") { show("실행 기록") }
+                    }
                     ExportButton(f:f)
                     Button { show("설정") } label: { Label("설정",systemImage:"gearshape") }
                 }.padding(.horizontal,26).frame(height:54)
@@ -229,6 +231,7 @@ struct Workspace: View {
                             Text("0\(selected+1)").font(.headline).foregroundStyle(purple)
                             Text(stages[selected]).font(.title2.bold()); Spacer()
                             if selected == 0 {
+                                OrchSegment(selection:$tab,options:[(0,"분석 결과"),(1,"기능 요구사항"),(5,"비기능 요구사항"),(2,"사용자 시나리오"),(6,"결정할 사항"),(3,"원문"),(4,"검토 이력")]).frame(maxWidth:720)
                         }
                         VStack(alignment:.leading,spacing:14) {
                             if let error = f.docsError { Text("문서 갱신 실패 · " + error).foregroundStyle(.red) }
@@ -237,6 +240,7 @@ struct Workspace: View {
                 }
             }.background(Color.white)
             }
+        }.foregroundStyle(ink).buttonStyle(OrchButton()).frame(minWidth:1000,minHeight:660)
         .disabled(modal == "프로젝트 설정")
         .overlay {
             if modal == "프로젝트 설정" {
@@ -244,6 +248,7 @@ struct Workspace: View {
             }
         }
         .sheet(isPresented:Binding(get:{ !modal.isEmpty && modal != "프로젝트 설정" },set:{ if !$0 && modal != "프로젝트 설정" { modal = "" } })) {
+            Group {
             if modal == "설정" {
             } else if modal == "변경 내역" { changesView
             } else if modal == "버전 비교" { versionView
@@ -256,6 +261,7 @@ struct Workspace: View {
             } else if modal == "요구사항 변경 검토" { amendmentReview
             } else if modal == "요구사항 작성" {
             } else { sheet }
+            }.buttonStyle(OrchButton())
         }
         .onAppear {
             if let whale = Self.whale { NSApplication.shared.applicationIconImage = whale }
@@ -321,6 +327,7 @@ struct Workspace: View {
                     Button { tab = 1 } label: {
                     }.buttonStyle(.plain).foregroundStyle(amber)
                 Spacer()
+            } else if f.running { ProgressView().progressViewStyle(OrchSpinner()); Text("자동 승인 대기 중"); Spacer() }
             else { stageFooter }
         }.controlSize(.large)
     }
@@ -346,13 +353,16 @@ struct Workspace: View {
                 ExportButton(f:f)
             }
             if modal == "수정 요청" {
+                Text("수정할 내용을 담당 에이전트에게 전달합니다."); OrchInput(hint:"어떤 부분을 어떻게 바꾸면 좋을지 적어 주세요.",text:$note,axis:.vertical,lineLimit:3...6)
             } else if modal == "요구사항 추가" {
                 Text("추가 요청만 분석해 변경 내용을 보여 줍니다. 확인 전에는 기존 요구사항과 진행 상태가 바뀌지 않습니다.")
                 if Analyst.current(0) == nil { Text("요구사항 담당 에이전트를 먼저 설정해 주세요.").foregroundStyle(amber) }
+                OrchInput(hint:"추가하거나 바꿀 요구사항을 적어 주세요.",text:$note,axis:.vertical,lineLimit:4...10)
             HStack { Spacer(); Button("닫기") { modal = "" }.keyboardShortcut(.cancelAction)
                 if !["설계와 테스트 비교","검증 요약"].contains(modal) {
                 }
             }
+        }.padding(26).frame(width:modal == "설계와 테스트 비교" ? 920 : 470).controlSize(.large).buttonStyle(OrchButton())
     }
     var invalid: Bool {
     }

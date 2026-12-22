@@ -67,6 +67,7 @@ extension Workspace {
                                 }.padding(.top,6).frame(maxWidth:.infinity,alignment:.leading)
                             } label: {
                                 Text("이전 기록 \(item.changes.count-1)건 · 최신순").font(.callout).foregroundStyle(purple)
+                            }.disclosureGroupStyle(OrchDisclosure())
                         }
                     }.padding(14).frame(maxWidth:.infinity,alignment:.leading).background(mist,in:RoundedRectangle(cornerRadius:9))
                 }
@@ -159,6 +160,7 @@ extension Workspace {
                 }.frame(height:380)
                 HStack { Spacer()
                     Button("적용") {
+                    }.buttonStyle(OrchButton(.primary)).disabled(busy)
                 }
             } else {
                 Text("기존 요구사항에서 변경할 내용이 없습니다.")
@@ -216,6 +218,7 @@ extension Workspace {
                         HStack {
                             if f.spunOff?.contains(f.requirementID(at:i)) == true { badge("별도 진행",green) } else if held { badge("보류",amber) } else { resultBadge(caseID(i,j)) }
                         }
+                    }.disclosureGroupStyle(OrchDisclosure())
                 }
                 Divider()
             }
