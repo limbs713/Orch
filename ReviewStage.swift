@@ -551,6 +551,8 @@ extension Integration {
                 let anchor = thread.anchor
                 var comment: JSON = ["in_reply_to":thread.notes.last?.id ?? thread.id,"message":message]
                 comment["line"] = anchor.line; comment["side"] = anchor.side; comment["parent"] = anchor.parent; comment["range"] = anchor.range; comment["unresolved"] = done.map { !$0 }
+                // 코멘트가 달린 패치 세트에 등록해야 파일과 줄이 맞는다. drafts를 정하지 않으면 Gerrit 2.15 이하는 사용자가 웹에서 쓰던 초안을 지운다.
+                try await write("POST",path + "/revisions/\(anchor.patch.map(String.init) ?? item.head)/review",["drafts":"KEEP","comments":[anchor.path:[comment]]],token,timeout); return
             }
             if kind == .gitlab { try await write("POST",path + "/discussions/" + Self.encoded(thread.id) + "/notes",["body":message],token,timeout) }
             else { try await write("POST",path + "/comments/" + Self.encoded(thread.notes[0].id) + "/replies",["body":message],token,timeout) }
@@ -562,6 +564,7 @@ extension Integration {
         case .score(let values):
             guard kind == .gerrit, !values.isEmpty, values.allSatisfy({ name,value in item.rows.contains { $0.name == name && $0.allowed?.contains(value) == true } }) else { throw ReviewFailure(.refused,"이 계정에 허용되지 않은 점수입니다.") }
             try await confirm(item,path,token)
+            try await write("POST",path + "/revisions/\(item.head)/review",["drafts":"KEEP","labels":values],token,timeout)
         case .approve(let yes):
             if kind == .gitlab {
                 do { try await write("POST",path + (yes ? "/approve" : "/unapprove"),yes ? ["sha":item.head] : [:],token,timeout) }
@@ -1167,9 +1170,14 @@ import Network
         fake.on("POST /a/changes/lib%2Fapp~102/revisions/",["ready":true]); fake.mark()
         func send(_ action:ReviewAction) async -> ReviewFailure? { await failure { try await server.send(action,to:change,project:"lib/app",token:token) } }
         var place: [String:Any] = ["in_reply_to":"r2","line":5,"side":"PARENT","parent":1,"range":range,"message":"고쳤습니다"]
+        var result = await send(.reply(thread,"고쳤습니다",resolve:nil)); expect(result == nil); fake.wrote("POST /a/changes/lib%2Fapp~102/revisions/2/review",["drafts":"KEEP","comments":["src/a.swift":[place]]])
+        place["unresolved"] = false; result = await send(.reply(thread,"고쳤습니다",resolve:true)); expect(result == nil); fake.wrote("POST /a/changes/lib%2Fapp~102/revisions/2/review",["drafts":"KEEP","comments":["src/a.swift":[place]]])
+        place["message"] = "Done"; result = await send(.resolve(thread,true)); expect(result == nil); fake.wrote("POST /a/changes/lib%2Fapp~102/revisions/2/review",["drafts":"KEEP","comments":["src/a.swift":[place]]])
+        result = await send(.reply(change.threads[1],"다시 봐 주세요",resolve:false)); expect(result == nil); fake.wrote("POST /a/changes/lib%2Fapp~102/revisions/3/review",["drafts":"KEEP","comments":["/PATCHSET_LEVEL":[["in_reply_to":"g","message":"다시 봐 주세요","unresolved":true]]]])
 
         // 점수는 화면에 표시한 패치 세트가 지금도 최신일 때만, 허용된 값만 보낸다.
         for values in [["Code-Review":2],["Verified":1],["Unknown":1],[:]] { result = await send(.score(values)); expect(result?.kind == .refused && fake.lines.isEmpty) }
+        fake.on("GET /a/changes/lib%2Fapp~102?o=CURRENT_REVISION",["current_revision":same,"status":"NEW"]); result = await send(.score(["Code-Review":-1])); expect(result == nil && fake.lines.count == 2); fake.wrote("POST /a/changes/lib%2Fapp~102/revisions/\(same)/review",["drafts":"KEEP","labels":["Code-Review":-1]])
         for values in [["current_revision":"ffff","status":"NEW"],["current_revision":same,"status":"MERGED"]] { fake.on("GET /a/changes/lib%2Fapp~102?o=CURRENT_REVISION",values); result = await send(.score(["Code-Review":1])); expect(result?.kind == .stale && fake.writes.isEmpty) }
         fake.on("GET /a/changes/lib%2Fapp~102?o=CURRENT_REVISION",[:],500); result = await send(.score(["Code-Review":1])); expect(result?.kind == .refused && fake.writes.isEmpty)
 

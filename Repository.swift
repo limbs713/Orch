@@ -40,6 +40,14 @@ struct Integration: Codable, Identifiable, Equatable, Sendable {
         let user = username.isEmpty ? (kind == .github ? "x-access-token" : "oauth2") : username
         return "Basic " + Data("\(user):\(token)".utf8).base64EncodedString()
     }
+    /// 원격 주소의 scheme, 호스트, 포트가 이 연동의 서버와 모두 같은지. 적지 않은 포트는 기본 포트로 본다.
+    func serves(_ url:String) -> Bool {
+        func server(_ text:String) -> [String]? {
+            guard let parts = URLComponents(string:text), let scheme = parts.scheme?.lowercased(), let port = parts.port ?? ["https":443,"http":80][scheme], let host = parts.host?.lowercased(), !host.isEmpty else { return nil }
+            return [scheme,host,String(port)]
+        }
+        return server(url).map { $0 == server(address) } ?? false
+    }
     /// 이 연동의 주소로 보내는 HTTPS fetch에만 적용되는 Git 설정. 프로세스 인자에 토큰이 보이지 않도록 환경 변수로 전달한다.
     func gitConfig(_ token:String) throws -> [(String,String)] {
         try validate(); try check(token)
@@ -68,6 +76,7 @@ struct Integration: Codable, Identifiable, Equatable, Sendable {
             request.setValue("application/vnd.github+json",forHTTPHeaderField:"Accept"); request.setValue("2022-11-28",forHTTPHeaderField:"X-GitHub-Api-Version")
         }
         let config = URLSessionConfiguration.ephemeral; config.timeoutIntervalForResource = timeout * 3
+        if url.scheme?.lowercased() == "http" { config.connectionProxyDictionary = [:] }   // 이 Mac으로 보내는 토큰이 프록시를 거치지 않게 한다.
         // redirect는 따라가지 않으므로 인증 헤더가 다른 호스트로 나가지 않는다.
         let session = URLSession(configuration:config,delegate:AgentAPI.NoRedirect(),delegateQueue:nil)
         defer { session.invalidateAndCancel() }
@@ -321,6 +330,9 @@ enum Repository {
         if has("not found","does not appear to be a git repository","does not exist") { return "원격 저장소를 찾지 못했습니다. 소스 폴더의 원격 주소와 권한을 확인해 주세요." }
         return "원격 저장소의 내용을 가져오지 못했습니다. 터미널에서 git fetch가 되는지 확인해 주세요."
     }
+    /// 원격이 연동과 다른 서버이면 비워 두어 사용자의 Git 인증을 그대로 사용한다.
+    fileprivate static func config(_ source:URL,_ remote:String,_ integration:Integration?,_ secret:Secret) async throws -> [(String,String)] {
+        guard let integration, !integration.ssh, let url = try lines(source,["remote","get-url","--",remote]).first, integration.serves(url),
               let token = try await secret(integration) else { return [] }
         return try integration.gitConfig(token)
     }
@@ -1412,6 +1424,21 @@ struct Lab {
         ("12a 완료한 뒤 대상 브랜치를 바꿈",{
             var lab = try Lab(); lab.commit(lab.folder,"a.txt","a\n"); lab.push(); Lab.git(lab.remote,["checkout","-q","-b","dev"]); Lab.git(lab.remote,["merge","-q","--ff-only","story"]); Lab.git(lab.remote,["checkout","-q","main"])
             lab.story = done; Lab.git(lab.source,["worktree","remove","--force",lab.folder.path]); await lab.apply(); precondition(lab.story.folder == .done && lab.story.mergeCheck == done.mergeCheck)
+        }),
+        ("13a 원격과 연동의 주소",{
+            let lab = try Lab(), secret: Repository.Secret = { _ in "tok" }
+            func keys(_ url:String,_ address:String) async throws -> [String] {
+                Lab.git(lab.source,["remote","set-url","origin",url]); return try await Repository.config(lab.source,"origin",Integration(name:"L",address:address),secret).map(\.0)
+            }
+            for (url,address) in [("https://git.example.com/lib/app.git","https://git.example.com"),("https://me@Git.Example.com:443/lib/app.git","https://git.example.com/"),("https://git.example.com/lib/app.git","https://git.example.com:443"),("http://127.0.0.1/app.git","http://127.0.0.1:80"),("https://git.example.com:8443/app.git","https://git.example.com:8443")] {
+                // Git도 같은 주소로 보고 헤더를 보내는지 확인한다
+                precondition(Lab.git(lab.source,["-c",found[0] + "=X","config","--get-urlmatch","http.extraHeader",url]) == "X",url)
+            }
+            for (url,address) in [("http://127.0.0.1/app.git","https://127.0.0.1"),("https://git.example.com/app.git","https://git.example.com:8443"),("https://git.example.com:8443/app.git","https://git.example.com"),("https://git.example.com.evil.com/app.git","https://git.example.com"),("https://other.example.com/app.git","https://git.example.com"),("ssh://git@git.example.com/app.git","https://git.example.com"),("git@git.example.com:app.git","https://git.example.com"),("/tmp/app.git","https://git.example.com")] {
+                let found = try await keys(url,address); precondition(found.isEmpty,"\(url) \(address) \(found)")
+            }
+            // 다른 서버이면 키체인도 읽지 않는다
+            Lab.git(lab.source,["remote","set-url","origin","https://git.example.com:8443/app.git"]); _ = try await Repository.config(lab.source,"origin",Integration(name:"L",address:"https://git.example.com")) { _ in preconditionFailure() }
         }),
     ]
     static let story = "story\n\nChange-Id: I" + String(repeating:"a1b2",count:10)
