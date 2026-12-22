@@ -777,6 +777,11 @@ extension Feature {
         let folderState: FolderState = ["A":["active":false,"done":true],"B":["documents":true]]
         assert(StoryFolder.allCases.filter { isOpen(folderState,"A",$0) } == [.done] && StoryFolder.allCases.filter { isOpen(folderState,"B",$0) } == [.documents,.active])
         assert(moving(folderState,"A",to:"C") == ["C":["active":false,"done":true],"B":["documents":true]] && moving(folderState,"A",to:nil) == ["B":["documents":true]] && moving(folderState,"없음",to:"B") == ["A":["active":false,"done":true]])
+        // 프로젝트를 접어도 안쪽 폴더의 상태는 그대로 남고, 이름을 바꾸면 함께 따라간다
+        let closedProject: FolderState = ["A":[projectOpenKey:false,"active":false,"done":true],"B":[projectOpenKey:true]]
+        assert(StoryFolder(rawValue:projectOpenKey) == nil && isOpen([:],"A") && isOpen(folderState,"A") && !isOpen(closedProject,"A") && isOpen(closedProject,"B"))
+        assert(StoryFolder.allCases.filter { isOpen(closedProject,"A",$0) } == [.done] && StoryFolder.allCases.filter { isOpen(closedProject,"B",$0) } == [.active])
+        assert(!isOpen(moving(closedProject,"A",to:"C"),"C") && isOpen(moving(closedProject,"A",to:"C"),"A") && isOpen(moving(closedProject,"A",to:nil),"A"))
         assert(savedFolders(folderDefaults.object(forKey:foldersKey)) == [:] && savedFolders("손상된 값") == [:])
         folderDefaults.set(folderState,forKey:foldersKey); assert(savedFolders(folderDefaults.object(forKey:foldersKey)) == folderState)
         // 새로 생기거나 폴더가 바뀐 스토리만 펼칠 대상이고, 삭제로 번호가 밀린 스토리는 대상이 아니다

@@ -16,6 +16,9 @@ typealias FolderState = [String:[String:Bool]]
 let foldersKey = "orch.folders.v1"
 func savedFolders(_ value:Any?) -> FolderState { value as? FolderState ?? [:] }
 func isOpen(_ state:FolderState,_ project:String,_ folder:StoryFolder) -> Bool { state[project]?[folder.rawValue] ?? (folder == .active) }
+// 프로젝트 자체의 펼침 상태. StoryFolder의 case 이름과 겹치지 않아야 합니다.
+let projectOpenKey = "project"
+func isOpen(_ state:FolderState,_ project:String) -> Bool { state[project]?[projectOpenKey] ?? true }
 func moving(_ state:FolderState,_ project:String,to name:String?) -> FolderState {
     var state = state; let value = state.removeValue(forKey:project)
     if let name { state[name] = value }
@@ -348,9 +351,14 @@ struct Workspace: View {
                 VStack(alignment:.leading,spacing:5) {
                     ForEach(projects,id:\.self) { p in
                         HStack {
+                            Button { withAnimation(.easeOut(duration:0.15)) { folders[p,default:[:]][projectOpenKey] = !isOpen(folders,p) } } label: {
+                                HStack { Label(p,systemImage:"folder").font(.headline).multilineTextAlignment(.leading); Spacer(minLength:0) }.padding(.vertical,7).contentShape(Rectangle())
+                            }.buttonStyle(.plain).accessibilityValue(isOpen(folders,p) ? "펼침" : "접힘")
                             Button { settingsProject = p; show("새 스토리") } label: { Image(systemName:"plus") }
                             Button { settingsProject = p; show("프로젝트 설정") } label: { Image(systemName:"gearshape") }
                                 .buttonStyle(.plain).help("\(p) 프로젝트 설정 · 소스 폴더")
+                        }
+                        if isOpen(folders,p) { ForEach(StoryFolder.allCases,id:\.self) { folderGroup(p,$0) } }
                     }
                 }
             }
