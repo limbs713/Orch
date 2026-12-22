@@ -607,6 +607,7 @@ struct ReviewDraft: Equatable {
     func dismiss(_ key:String) { drafts[key] = nil; if notices[key]?.kind != .unknown { notices[key] = nil } }
     /// 내용이 바뀌었을 수 있으면 자동으로 다시 확인한다.
     func due(_ story:Feature,_ basis:ReviewBoard.Basis) -> Bool {
+        guard let id = story.workID, runs[id] == nil, sending?.hasPrefix("\(id)/") != true else { return false }
         guard let board = boards[id], board.basis == basis else { return true }
         return story.completedAt == nil && Date().timeIntervalSince(board.tried) > 60
     }
@@ -620,6 +621,7 @@ struct ReviewDraft: Equatable {
         runs[id] = nil
         if next.error != nil, var last = boards[id], last.date != nil, last.basis.sameServer(next.basis) { last.error = next.error; last.tried = next.tried; last.basis = next.basis; boards[id] = last; return }
         // 예전에 같은 글을 남겼을 수 있으므로, 등록 여부는 새로 생긴 코멘트로만 확인한다.
+        let seen = boards[id].flatMap { $0.date != nil && $0.source?.sameServer(next.source) == true ? Set($0.items.flatMap(\.threads).flatMap(\.notes).map(\.id)) : nil }
         boards[id] = next
         guard next.error == nil else { return }
         // 다시 조회할 때마다 새로 고르면 보고 있던 자리에 다른 변경이 나타나므로, 처음이거나 목록에서 없어졌을 때만 고른다.
@@ -1393,6 +1395,11 @@ import Network
         let run = store.runs[id]; await check(); await send(.resolve(thread,true)) {}; expect(run != nil && store.runs[id] == run && store.sending == key && fake.writes.count == 1 && fake.lines.count == 1)
         await gate.open(); await one.value; expect(store.sending == nil && store.runs[id] == nil && thread.resolved == true && fake.writes.count == 1)
         // 거절된 전송 때문에 미룬 확인은 전송이 끝난 뒤에 실행한다. 스토리가 삭제돼 다시 조회하지 못해도 전송이 끝난다.
+        fake.on("PUT \(path)/discussions/d1",[:],403); notes([(2,"질문")]); await gate.arm(); let two = Task { await send(.resolve(thread,false)) { await check() } }; await gate.wait()
+        // 전송하는 동안 자동 확인을 미루는 것은 그 스토리뿐이다. 다른 스토리로 옮기면 바로 확인한다.
+        var moved = lab.story; moved.mergeCheck = MergeCheck(state:.partial,target:"main",merged:1,total:2); expect(!store.due(moved,.init(moved,lab.config,[server])))
+        moved.workID = UUID(); expect(store.sending == key && store.due(moved,.init(moved,lab.config,[server])))
+        await check(); expect(store.runs[id] == nil && thread.resolved == true)
         await gate.open(); await two.value; expect(store.notices[key]?.kind == .refused && thread.resolved == false && store.sending == nil)
         fake.on("PUT \(path)/discussions/d1",["id":"d1"]); await send(.resolve(thread,true)) {}; expect(store.sending == nil && store.runs[id] == nil)
 
@@ -1411,6 +1418,10 @@ import Network
         notes(asked); await check(); await send(.reply(thread,"고쳤습니다",resolve:nil)) {}; expect(store.notices[key]?.kind == .unknown); shown = await opens(asked + [(1,"고쳤습니다")]); expect(!shown && store.drafts[key] == nil)
         store.drafts[key] = ReviewDraft(text:"고쳤습니다"); fake.on("GET \(path)",["iid":7,"title":"MR 7","state":"merged","target_branch":"main","sha":tip]); shown = await opens(asked); expect(!shown && item.state == .merged); store.dismiss(key); requests([7]); await check()
 
+        // 등록 여부를 모르는 동안 연동의 이름만 바꿔도 등록된 답글을 알아본다.
+        var renamed = server; renamed.name = "새 이름"; notes(asked); await check(); store.drafts[key] = ReviewDraft(text:"고쳤습니다"); await send(.reply(thread,"고쳤습니다",resolve:nil)) {}; expect(store.notices[key]?.kind == .unknown)
+        notes(asked + [(1,"고쳤습니다")]); await store.check(lab.story,config:lab.config,integrations:[renamed]); expect(store.boards[id]?.error == nil && store.notices[key] == nil && store.drafts[key] == nil)
+
         // 5. 연결하는 중에 TLS가 실패하면 전송되지 않았다고 확정하지 않는다.
         let settings = NWParameters.tcp; settings.requiredLocalEndpoint = .hostPort(host:"127.0.0.1",port:.any); let listener = try NWListener(using:settings)
         listener.newConnectionHandler = { $0.start(queue:.global()); $0.send(content:Data("HTTP/1.1 400 X\r\n\r\n".utf8),completion:.contentProcessed { _ in }) }
@@ -1421,6 +1432,7 @@ import Network
         let other = try Fake(), next = Integration(name:"GitLab2",address:other.address), old = item; other.on("GET /api/v4/user",["id":1]); other.on("GET \(root)?source_branch=",[[String:Any]]()); other.on("GET /api/v4/projects/lib%2Fapp/repository/commits/",[[String:Any]]())
         lab.config.repository = RepositoryLink(integration:next.id,project:"lib/app"); await store.check(lab.story,config:lab.config,integrations:[next]); expect(store.boards[id]?.error == nil); fake.mark(); other.mark()
         await store.send(.approve(true),key:"k",item:old,from:source,story:id) {}; expect(fake.lines.isEmpty && other.lines.isEmpty && store.notices["\(id)/"]?.kind == .stale && store.sending == nil)
+        print("검토에서 찾은 문제 9건의 회귀 검사 통과")
     }
 }
 #endif
