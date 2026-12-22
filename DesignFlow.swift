@@ -1,8 +1,52 @@
 import SwiftUI
 
+struct ArchitectureData: Codable, Equatable {
+    struct Component: Codable, Equatable {
+        let name, role: String
+        var kind, source: String?
+        // 종류가 없거나 정해진 값이 아닌 예전 설계는 이름으로 추정한다.
+        var group: String {
+            if let kind, ["화면","API","서비스","저장소","외부 시스템"].contains(kind) { return kind }
+            return [("화면",["화면","페이지"]),("API",["API","컨트롤러"]),("저장소",["저장소","DB","Repository"])].first { $0.1.contains { name.contains($0) } }?.0 ?? "서비스"
+        }
+    }
+    struct Link: Codable, Equatable { let from, to, action: String; var endpoints: [String]? }
     let components: [Component]
     let links: [Link]
+    // 종류별 열. 다른 열에 연결된 상대의 평균 위치로 정렬하는 과정을 반복한 뒤 두 개씩 바꿔 보며, 교차가 가장 적고 연결이 가장 짧은 순서를 고른다.
+    var lanes: [(title:String,items:[Component])] {
+        let groups = components.map(\.group), lane = groups.map { ["화면":0,"API":1,"서비스":2][$0] ?? 3 }
+        let at = Dictionary(components.indices.map { (components[$0].name,$0) }) { a, _ in a }
+        let across = links.compactMap { l in at[l.from].flatMap { a in at[l.to].map { lane[a] < lane[$0] ? (a,$0) : ($0,a) } } }.filter { lane[$0.0] != lane[$0.1] }
+        let rivals = across.indices.flatMap { i in across[..<i].filter { lane[$0.0] == lane[across[i].0] && lane[$0.1] == lane[across[i].1] }.map { (across[i].0,across[i].1,$0.0,$0.1) } }
+        var order = (0...3).map { i in components.indices.filter { lane[$0] == i } }.filter { !$0.isEmpty }, y = [Double](repeating:0,count:components.count)
+        func cost() -> (Int,Double) {
+            for items in order { for (n,c) in items.enumerated() { y[c] = Double(n)-Double(items.count-1)/2 } }
+            var crossings = 0
+            for (a,b,c,d) in rivals where (y[a]-y[c])*(y[b]-y[d]) < 0 { crossings += 1 }
+            return (crossings,across.reduce(0) { $0+abs(y[$1.0]-y[$1.1]) })
         }
+        var least = cost(), best = order
+        for pass in 0..<8 {
+            for i in pass % 2 == 0 ? Array(order.indices) : order.indices.reversed() {
+                let score = order[i].enumerated().map { n, c -> (Double,Int) in
+                    let near = across.compactMap { $0.0 == c ? y[$0.1] : $0.1 == c ? y[$0.0] : nil }
+                    return (near.isEmpty ? y[c] : near.reduce(0,+)/Double(near.count),n)
+                }
+                order[i] = score.sorted { $0 < $1 }.map { [items = order[i]] in items[$0.1] }
+                let next = cost(); if next < least { best = order; least = next }
+            }
+        }
+        order = best
+        var improved = true
+        while improved {
+            improved = false
+            for i in order.indices { for a in order[i].indices { for b in order[i].indices.dropFirst(a+1) {
+                order[i].swapAt(a,b)
+                let next = cost(); if next < least { least = next; improved = true } else { order[i].swapAt(a,b) }
+            } } }
+        }
+        return order.map { items in (["화면","API","서비스","저장소","외부 시스템"].filter { kind in items.contains { groups[$0] == kind } }.joined(separator:"·"),items.map { components[$0] }) }
     }
     var description: String {
         (components.map { "\($0.name) · \($0.role)" } + links.map { "\($0.from) → \($0.to) · \($0.action)" }).joined(separator:"\n")

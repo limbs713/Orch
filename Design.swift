@@ -195,6 +195,163 @@ extension Feature {
 }
 
 #if !FLOW_CHECK
+struct ArchitectureMap: View {
+    let graph:ArchitectureData
+    @State private var selected:String?
+    @State private var hovered:String?
+    // 순서 계산은 설계가 바뀔 때만 한다. 마우스를 올릴 때마다 다시 계산하지 않는다.
+    @State private var lanes:[(title:String,items:[ArchitectureData.Component])] = []
+    private struct CardFrames: PreferenceKey {
+        static var defaultValue: [String:Anchor<CGRect>] = [:]
+        static func reduce(value: inout [String:Anchor<CGRect>], nextValue: () -> [String:Anchor<CGRect>]) { value.merge(nextValue()) { $1 } }
+    }
+    private var current:ArchitectureData.Component? { graph.components.first { $0.name == selected } }
+    private var focus:String? { current?.name ?? hovered }
+    private func tint(_ c:ArchitectureData.Component) -> Color { c.group == "외부 시스템" ? green : purple }
+
+    var body: some View {
+        ViewThatFits(in:.horizontal) {
+            HStack(alignment:.top,spacing:28) {
+                map(gap:64)
+                // 다이어그램이 화면보다 길어도 누른 구성 요소의 설명이 보이도록 스크롤을 따라간다.
+                panel(beside:true).frame(width:340).visualEffect { content, geo in
+                    let room = (geo.bounds(of:.named("map"))?.maxY ?? 0) - geo.size.height
+                    return content.offset(y:max(0,min(room,(geo.bounds(of:.scrollView)?.minY ?? 0) + 16)))
+                }
+            }.coordinateSpace(.named("map")).frame(minWidth:1150,idealWidth:1150,maxWidth:.infinity)
+            VStack(alignment:.leading,spacing:24) { map(gap:48); panel(beside:false) }
+        }.padding(.bottom,14).animation(.easeOut(duration:0.15),value:focus).onChange(of:graph,initial:true) { lanes = graph.lanes; hovered = nil }
+    }
+
+    private func map(gap:CGFloat) -> some View {
+        let lane = Dictionary(lanes.indices.flatMap { i in lanes[i].items.map { ($0.name,i) } }) { a, _ in a }
+        let gutter:CGFloat = graph.links.contains { lane[$0.from] == 0 && lane[$0.to] == 0 } ? 40 : 0
+        return VStack(alignment:.leading,spacing:14) {
+            HStack(spacing:gap) {
+                ForEach(lanes.indices,id:\.self) { i in
+                }
+            }
+            HStack(spacing:gap) {
+                ForEach(lanes.indices,id:\.self) { i in
+                    VStack(spacing:16) { ForEach(lanes[i].items,id:\.name) { card($0) } }.frame(maxWidth:.infinity)
+                }
+            }
+        }.padding(.leading,gutter).backgroundPreferenceValue(CardFrames.self) { anchors in
+            GeometryReader { geo in
+                let frames = anchors.mapValues { geo[$0] }, columns = lanes.map { $0.items.compactMap { frames[$0.name] } }
+                // 겹친 선이 진해지지 않도록 평소의 선은 한 겹으로 합쳐서 흐리게 하고, 강조한 선은 그 위에 그린다.
+                ForEach([false,true],id:\.self) { on in
+                    ZStack {
+                        ForEach(graph.links.indices,id:\.self) { i in
+                            let l = graph.links[i]
+                            if (focus == l.from || focus == l.to) == on, let a = frames[l.from], let b = frames[l.to], let from = lane[l.from], let to = lane[l.to] {
+                                let route = route(a,b,from,to,columns,gap)
+                                route.line.stroke(on ? purple : ink,style:StrokeStyle(lineWidth:on ? 2 : 1.3,lineCap:.round,dash:from == to ? [4,5] : []))
+                                route.head.fill(on ? purple : ink)
+                            }
+                        }
+                    }.compositingGroup().opacity(on ? 1 : focus == nil ? 0.38 : 0.12)
+                }
+            }.accessibilityHidden(true)
+        }
+    }
+
+    private func card(_ c:ArchitectureData.Component) -> some View {
+        let near = focus == nil || focus == c.name || graph.links.contains { ($0.from == focus && $0.to == c.name) || ($0.to == focus && $0.from == c.name) }
+        let outside = c.group == "외부 시스템", source = (c.source ?? "").split(separator:"\n")
+        return Button { selected = selected == c.name ? nil : c.name } label: {
+            VStack(alignment:.leading,spacing:6) {
+                if outside { pill(c.group,green).padding(.bottom,2) }
+                Text(c.name).font(.system(size:14,weight:.bold)).fixedSize(horizontal:false,vertical:true)
+                Text(c.role).font(.system(size:12.5)).lineSpacing(4).foregroundStyle(ink.opacity(0.78)).fixedSize(horizontal:false,vertical:true)
+                if let first = source.first, first != "신규" {
+                    Text(source.count > 1 ? "\(first) 외 \(source.count-1)" : String(first)).font(.system(size:11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head).padding(.top,2)
+                }
+            }.multilineTextAlignment(.leading).frame(maxWidth:.infinity,alignment:.leading).padding(14).opacity(near ? 1 : 0.35)
+                // 뒤에 있는 연결선이 비치지 않도록 바탕은 항상 불투명하게 둔다.
+                .background { RoundedRectangle(cornerRadius:9).fill(.white).overlay(RoundedRectangle(cornerRadius:9).fill(green.opacity(outside ? 0.06 : 0))) }
+                .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(focus == c.name ? purple : (outside ? green : ink).opacity(near ? 0.24 : 0.12),lineWidth:focus == c.name ? 2 : 1))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).textSelection(.disabled).onHover { hovered = $0 ? c.name : hovered == c.name ? nil : hovered }
+            .accessibilityLabel("\(c.group), \(c.name)").accessibilityHint(c.role).accessibilityAddTraits(selected == c.name ? .isSelected : [])
+            .anchorPreference(key:CardFrames.self,value:.bounds) { [c.name:$0] }
+    }
+
+    private func route(_ a:CGRect,_ b:CGRect,_ from:Int,_ to:Int,_ columns:[[CGRect]],_ gap:CGFloat) -> (line:Path,head:Path) {
+        // 같은 열의 연결과 되돌아가는 연결은 정방향 화살표와 겹치지 않게 카드 가운데에서 조금 비켜 붙인다.
+        let same = from == to, back = to < from, shift:CGFloat = same ? (b.midY > a.midY ? 12 : -12) : back ? 12 : 0, face:CGFloat = back ? -1 : 1
+        let start = CGPoint(x:to > from ? a.maxX : a.minX,y:a.midY+shift), tip = CGPoint(x:back ? b.maxX+1 : b.minX-1,y:b.midY+(same ? -shift : shift)), end = CGPoint(x:tip.x-7*face,y:tip.y)
+        var line = Path(), head = Path(), p = start
+        func bend(_ q:CGPoint) { let x = (p.x+q.x)/2; line.addCurve(to:q,control1:CGPoint(x:x,y:p.y),control2:CGPoint(x:x,y:q.y)); p = q }
+        line.move(to:start)
+        if same {
+            let x = a.minX-min(gap-10,28+abs(end.y-start.y)*0.04)
+            line.addCurve(to:end,control1:CGPoint(x:x,y:start.y),control2:CGPoint(x:x,y:end.y))
+        } else {
+            // 열을 건너뛰는 연결은 사이에 있는 열의 카드 틈으로 지나간다.
+            for k in stride(from:back ? from-1 : from+1,to:to,by:back ? -1 : 1) {
+                guard let first = columns[k].first, let last = columns[k].last else { continue }
+                let want:CGFloat = start.y+(end.y-start.y)*(first.midX-start.x)/(end.x-start.x)
+                let gaps:[CGFloat] = zip(columns[k],columns[k].dropFirst()).map { ($0.maxY+$1.minY)/2 } + [first.minY-8,last.maxY+8]
+                let y = gaps.min { abs($0-want) < abs($1-want) } ?? want
+                bend(CGPoint(x:back ? first.maxX : first.minX,y:y)); p.x = back ? first.minX : first.maxX; line.addLine(to:p)
+            }
+            bend(end)
+        }
+        head.move(to:tip); head.addLine(to:CGPoint(x:tip.x-9*face,y:tip.y-5)); head.addLine(to:CGPoint(x:tip.x-9*face,y:tip.y+5)); head.closeSubpath()
+        return (line,head)
+    }
+
+    private func panel(beside:Bool) -> some View {
+        VStack(alignment:.leading,spacing:20) {
+            if let c = current {
+                VStack(alignment:.leading,spacing:8) {
+                    pill(c.group,tint(c))
+                    Text(c.name).font(.system(size:17,weight:.bold)).fixedSize(horizontal:false,vertical:true).padding(.top,2)
+                    Text(c.role).font(.system(size:13)).lineSpacing(5).fixedSize(horizontal:false,vertical:true)
+                }
+                Divider()
+                let layout = beside ? AnyLayout(VStackLayout(alignment:.leading,spacing:28)) : AnyLayout(HStackLayout(alignment:.top,spacing:32))
+                layout {
+                    calls("호출하는 대상",graph.links.filter { $0.from == c.name },\.to)
+                    calls("호출받는 곳",graph.links.filter { $0.to == c.name },\.from)
+                }
+            } else {
+                VStack(alignment:.leading,spacing:10) {
+                    ForEach(["계층 사이의 호출","같은 계층 안의 연결"],id:\.self) { title in
+                        HStack(spacing:10) {
+                            Path { $0.move(to:CGPoint(x:0,y:1)); $0.addLine(to:CGPoint(x:30,y:1)) }.stroke(ink.opacity(0.6),style:StrokeStyle(lineWidth:1.5,lineCap:.round,dash:title.hasPrefix("같은") ? [4,5] : [])).frame(width:30,height:2)
+                            Text(title)
+                        }
+                    }
+                }.font(.system(size:12.5))
+                Text("구성 요소를 누르면 연결 관계와 API를 볼 수 있습니다.").font(.system(size:12.5)).lineSpacing(4).fixedSize(horizontal:false,vertical:true).foregroundStyle(.secondary)
+            }
+        }.fixedSize(horizontal:false,vertical:true).frame(maxWidth:.infinity,alignment:.leading).padding(18).background(mist,in:RoundedRectangle(cornerRadius:9)).id(current?.name)
+    }
+
+    private func calls(_ title:String,_ links:[ArchitectureData.Link],_ other:KeyPath<ArchitectureData.Link,String>) -> some View {
+        VStack(alignment:.leading,spacing:18) {
+            HStack(spacing:6) { Text(title).bold(); Text("\(links.count)").foregroundStyle(.secondary) }.font(.system(size:13))
+            ForEach(links.indices,id:\.self) { i in
+                let apis = links[i].endpoints ?? [], name = links[i][keyPath:other]
+                VStack(alignment:.leading,spacing:6) {
+                    Button { selected = name } label: { Text(name).font(.system(size:14,weight:.semibold)).fixedSize(horizontal:false,vertical:true).foregroundStyle(purple).multilineTextAlignment(.leading).contentShape(Rectangle()) }
+                        .buttonStyle(.plain).textSelection(.disabled).accessibilityHint("이 구성 요소를 선택합니다.")
+                    Text(links[i].action).font(.system(size:13)).lineSpacing(4).fixedSize(horizontal:false,vertical:true)
+                    if apis.count > 4 { DisclosureGroup("API \(apis.count)개") { list }.disclosureGroupStyle(OrchDisclosure()).font(.system(size:13)).padding(.top,4) }
+                    else if !apis.isEmpty { list.padding(.top,4) }
+                }
+            }
+        }.frame(maxWidth:.infinity,alignment:.leading)
+    }
+}
+
+    let parts = endpoint.split(separator:" ",maxSplits:1).map(String.init)
+    return HStack(alignment:.firstTextBaseline,spacing:8) {
+    }
+}
+
 extension Workspace {
         let plans = (f.designLevel ?? 0) < stage ? [] : f.plans
         return VStack(alignment:.leading,spacing:16) {
@@ -229,6 +386,7 @@ extension Workspace {
     }
 
     private var architecture: some View {
+        VStack(alignment:.leading,spacing:18) {
             HStack { Text("컴포넌트 다이어그램").font(.headline); Spacer(); badge("C4 · Level 3",purple) }
         }
     }

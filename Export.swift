@@ -346,6 +346,21 @@ extension String { var nonEmpty: String? { isEmpty ? nil : self } }
         do { var bad = feature; try bad.acceptDesign(rich.replacingOccurrences(of:"[\"POST /clone\"]",with:"[\"GET /none\"]"),stage:1); preconditionFailure() } catch {}
         do { var bad = feature; try bad.acceptDesign(rich.replacingOccurrences(of:"[\"POST /clone\"]",with:"[\"POST /clone\",\"POST /clone\"]"),stage:1); preconditionFailure() } catch {}
         let cyc = ArchitectureData(components:["a","b","c"].map { .init(name:$0,role:"r") },links:[("a","b"),("b","c"),("c","a")].map { .init(from:$0.0,to:$0.1,action:"x") })
+        precondition(cyc.lanes.map(\.title) == ["서비스"] && cyc.lanes[0].items.map(\.name) == ["a","b","c"])
+        let kinds = ArchitectureData(components:[("메일","외부 시스템"),("주문 DB",nil),("주문 처리","컴포넌트"),("OrderRepository",nil),("주문 페이지",nil),("주문 컨트롤러",nil),("결제","화면")].map { .init(name:$0.0,role:"r",kind:$0.1) },links:[])
+        precondition(kinds.lanes.map(\.title) == ["화면","API","서비스","저장소·외부 시스템"] && kinds.lanes.map { $0.items.map(\.name) } == [["주문 페이지","결제"],["주문 컨트롤러"],["주문 처리"],["메일","주문 DB","OrderRepository"]])
+        let cross = ArchitectureData(components:[("화면1","화면"),("화면2","화면"),("화면3","화면"),("서비스1","서비스"),("서비스2","서비스"),("서비스3","서비스"),("저장소1","저장소"),("저장소2","저장소")].map { .init(name:$0.0,role:"r",kind:$0.1) },
+            links:[("화면1","서비스3"),("화면2","서비스2"),("화면3","서비스1"),("서비스1","저장소2"),("서비스3","저장소1"),("저장소1","화면1"),("서비스1","서비스2")].map { .init(from:$0.0,to:$0.1,action:"x") })
+        func crossings(_ order:[[ArchitectureData.Component]]) -> Int {
+            let lines = cross.links.compactMap { l -> [Int]? in
+                let ends = [l.from,l.to].flatMap { n in order.indices.flatMap { i in order[i].indices.filter { order[i][$0].name == n }.map { [i,$0] } } }.sorted { $0[0] < $1[0] }
+                return ends[0][0] == ends[1][0] ? nil : [ends[0][0],ends[1][0],ends[0][1],ends[1][1]]
+            }
+            return lines.indices.reduce(0) { n, i in n + lines[..<i].filter { $0[0] == lines[i][0] && $0[1] == lines[i][1] && ($0[2]-lines[i][2])*($0[3]-lines[i][3]) < 0 }.count }
+        }
+        let sorted = cross.lanes
+        precondition(crossings(["화면","서비스","저장소"].map { kind in cross.components.filter { $0.group == kind } }) == 4 && crossings(sorted.map(\.items)) == 0 && sorted.map(\.title) == ["화면","서비스","저장소"])
+        precondition(sorted.flatMap(\.items).map(\.name).sorted() == cross.components.map(\.name).sorted() && sorted.flatMap(\.items).map(\.name) == cross.lanes.flatMap(\.items).map(\.name))
         var partial = feature
         partial.drafted = [Requirement("보류 기능","보류 내용",Scenario("준비","보류 동작","결과"))] + feature.requirements
         partial.decisions = [AnalysisDecision(question:"정책",choices:["A","B"],requirementIDs:["FR-01-01"])]
