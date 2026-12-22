@@ -45,3 +45,5 @@ Orch 앱의 화면에는 macOS가 기본으로 그려 주는 컨트롤 모양을
 - 실제 사용자의 UserDefaults를 읽거나 수정하는 셸 명령(`defaults read/write/delete`)을 실행하지 않는다. 검사에서는 값을 인자로 받는 순수 함수나 임시 저장소를 사용한다.
 
 ## 빌드와 검사
+
+- 앱 반영: `zsh install.sh` 후 Orch를 다시 실행한다. 사용자의 작업을 방해하지 않도록 반드시 백그라운드로 연다: `open -g Orch.app`.

@@ -153,6 +153,7 @@ private struct OrchMenuRow: View {
         }.buttonStyle(.plain).onHover { hover = $0 }
     }
 }
+// 닫으면 호출한 쪽이 대상 값을 비울 수 있으므로 동작을 먼저 실행한다.
 private struct OrchConfirm: ViewModifier {
     let title:String
     @Binding var isPresented:Bool
@@ -166,6 +167,7 @@ private struct OrchConfirm: ViewModifier {
                         if !message.isEmpty { Text(message).lineSpacing(4).fixedSize(horizontal:false,vertical:true) }
                         HStack(spacing:10) {
                             Spacer()
+                            else { Button(confirm) { action(); isPresented = false }.buttonStyle(OrchButton(role)).keyboardShortcut(.defaultAction) }
                         }
                     }.padding(28).frame(width:460).foregroundStyle(ink)
                         .background { RoundedRectangle(cornerRadius:20).fill(.white).shadow(color:ink.opacity(0.16),radius:28,y:12) }

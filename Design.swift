@@ -86,6 +86,14 @@ struct APIResponse: Codable, Identifiable {
 extension Plan {
     var responses: [APIResponse] { customResponses ?? ([.legacy(output,success:true)] + errors.map { .legacy($0,success:false) }) }
     var requestBlocks: [(String,String)] {
+        if let json = APIResponse.pretty(input) {
+            // {"path":{…},"query":{…},"body":…}처럼 위치별로 묶은 예시는 위치마다 나눈다.
+            guard let object = (try? JSONSerialization.jsonObject(with:Data(input.utf8))) as? [String:Any], !object.isEmpty,
+            return titles.compactMap { k,title in
+                guard let v = object[k], let data = try? JSONSerialization.data(withJSONObject:v,options:[.prettyPrinted,.sortedKeys,.fragmentsAllowed]) else { return nil }
+                return (title,String(decoding:data,as:UTF8.self))
+            }
+        }
         var params = [String:Any]()
         var blocks = [(String,String)]()
         for part in input.components(separatedBy:" · ") {
@@ -239,14 +247,32 @@ extension Workspace {
         }
     }
 
+        return VStack(alignment:.leading,spacing:32) {
+            VStack(alignment:.leading,spacing:20) {
+                designField("인증·권한",p.auth)
+                ForEach(notes.indices,id:\.self) { designField(notes[$0].0,notes[$0].1) }
+            }
+    private func specTitle(_ text:String) -> some View { Text(text).font(.system(size:15,weight:.bold)) }
+
     private func paramList(_ params:[APIParam]) -> some View {
+        VStack(alignment:.leading,spacing:28) {
             if params.isEmpty { Text("요청 파라미터 없음").foregroundStyle(.secondary) }
+            ForEach([("path","Path 파라미터"),("query","Query 파라미터"),("header","Header 파라미터"),("body","Request Body 파라미터")],id:\.0) { location, title in
                     }
                 }
             }
         }
     }
 
+        VStack(alignment:.leading,spacing:24) {
+            ForEach([true,false],id:\.self) { success in
+                let indices = entries.indices.filter { entries[$0].success == success }
+                let color: Color = success ? green : .red
+                if !indices.isEmpty {
+                    VStack(alignment:.leading,spacing:14) {
+                        Text((success ? "성공" : "실패") + " \(indices.count)").font(.callout.bold()).foregroundStyle(color)
+                            let response = entries[j]
+                            let heading = HStack(spacing:10) { badge(APIResponse.label(response.status),color); Text(response.condition); Spacer() }
                     }
                 }
             }
@@ -254,15 +280,27 @@ extension Workspace {
     }
 
         let lines = sentences(value)
+        return VStack(alignment:.leading,spacing:8) {
+            Text(label).font(.callout.bold()).foregroundStyle(purple)
         }
     }
 }
 
+/// 기본 글꼴은 공백이 좁아 들여쓰기가 보이지 않으므로 표시할 때만 줄 앞 공백을 세 배로 늘립니다. 복사할 때는 원문을 씁니다.
+func jsonDisplay(_ text:String) -> String {
+    text.components(separatedBy:"\n").map { line in
+        let body = line.drop { $0 == " " }
+        return String(repeating:" ",count:(line.count - body.count)*3) + body.replacingOccurrences(of:#"^("(?:[^"\\]|\\.)*") : "#,with:"$1: ",options:.regularExpression)
+    }.joined(separator:"\n")
+}
     let copy = Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text,forType:.string) } label: {
         Image(systemName:"doc.on.doc").foregroundStyle(Color(white:0.7))
     }.buttonStyle(.plain)
+    let code = Text(jsonHighlight(jsonDisplay(text))).font(.system(size:13)).lineSpacing(6).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+        .frame(maxWidth:.infinity,alignment:.leading).padding(16)
     return VStack(alignment:.leading,spacing:0) {
         if let title {
+            HStack { Text(title).font(.callout.bold()).foregroundStyle(Color(white:0.82)); Spacer(); copy }.padding(.horizontal,16).padding(.vertical,11)
             Rectangle().fill(Color.white.opacity(0.12)).frame(height:1)
             code
         } else { code.padding(.trailing,18).overlay(alignment:.topTrailing) { copy.padding(10) } }

@@ -417,6 +417,11 @@ extension String { var nonEmpty: String? { isEmpty ? nil : self } }
             precondition(derived.map { $0.type ?? "" } == ["number","number","object","string","boolean","array"] && derived.allSatisfy { $0.required == nil && $0.description == nil })
             let query = Plan("n","GET /a","?title=sea&language=ko","200 · {}","a","m","f",invalid:"",missing:"",risk:"",mitigation:"").parameters
             precondition(query.map(\.name) == ["language","title"] && query.allSatisfy { $0.location == "query" && $0.type == "string" })
+            func blocks(_ input:String) -> Plan { Plan("n","GET /a",input,"200 · {}","a","m","f",invalid:"",missing:"",risk:"",mitigation:"") }
+            precondition(blocks("{\"query\":{\"owner\":\"A\"}}").parameters.map { ($0.location ?? "") + "." + $0.name } == ["query.owner"])
+            precondition(blocks("{\"path\":{\"id\":1},\"body\":{\"on\":true}}").requestBlocks.map(\.0) == ["경로 매개변수","요청 본문"])
+            precondition(["{\"query\":\"글\"}","{\"query\":{},\"name\":1}","{\"body\":{\"a\":1}}","{}"].allSatisfy { blocks($0).requestBlocks.map(\.0) == ["요청 본문"] })
+            precondition(jsonDisplay("{\n  \"a\" : \"x : y\"\n}") == "{\n      \"a\": \"x : y\"\n}")
             precondition(sentences("a는 1.5. b는 America/New_York. c") == ["a는 1.5.","b는 America/New_York.","c"] && sentences("v1.0 하나") == ["v1.0 하나"] && sentences("첫 줄\n둘째. ") == ["첫 줄","둘째."])
             for text in ["{\n  \"a\\\"b\" : \"x\\\"y\",\n  \"n\" : -1.5e3,\n  \"t\" : [true, null]\n}","그냥 글입니다. \"닫히지 않은 따옴표","끝이 \"\\","", "{\"a\":1"] {
                 precondition(String(jsonHighlight(text).characters) == text)
