@@ -544,8 +544,16 @@ extension Workspace {
         }.padding(.top,12)
     }
     /// LazyVStack의 행이 되도록 묶지 않고 나열한다.
+    @ViewBuilder private func apiSpec(_ p:Plan,narrow:Bool) -> some View {
         let params = p.parameters, codes = p.unwrapped.requestBlocks.filter { $0.0 != "참고" && $0.1.filter { !$0.isWhitespace } != "{}" }
+        specColumns(narrow:narrow || codes.isEmpty) {
+            if !p.templated && !params.isEmpty && params.allSatisfy({ $0.description?.nonEmpty == nil }) { Text("파라미터 설명이 없는 예전 설계입니다. 설계를 다시 실행하면 채워집니다.").foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true) }
+            paramList(params)
+        } code: {
+            ForEach(codes.indices,id:\.self) { j in jsonBlock(codes[j].1,title:codes.count == 1 ? "요청" : "요청 · " + (["경로 매개변수":"Path","쿼리 매개변수":"Query","요청 헤더":"Header"][codes[j].0] ?? "Body")) }
         }.padding(.top,16)
+        VStack(alignment:.leading,spacing:18) { specTitle("Response"); responseList(p.responses,narrow:narrow) }.padding(.top,16).padding(.bottom,24)
+    }
     private func specTitle(_ text:String) -> some View { Text(text).font(.system(size:15,weight:.bold)) }
     private func specText(_ text:String) -> some View { Text(codeText(text)).lineSpacing(5).fixedSize(horizontal:false,vertical:true) }
     private func cautionBox(_ text:String) -> some View {
@@ -560,6 +568,7 @@ extension Workspace {
             if params.isEmpty { Text("요청 파라미터 없음").foregroundStyle(.secondary) }
             ForEach([("path","Path 파라미터"),("query","Query 파라미터"),("header","Header 파라미터"),("body","Request Body 파라미터")],id:\.0) { location, title in
                 let items = params.filter { $0.place == location }
+                if !items.isEmpty { VStack(alignment:.leading,spacing:14) { specTitle(title); fieldList(items,required:true) } }
             }
         }
     }
@@ -568,17 +577,21 @@ extension Workspace {
         let items = paramTree(fields)
         return VStack(alignment:.leading,spacing:0) {
             ForEach(items.indices,id:\.self) { k in
+                let item = items[k].item, depth = items[k].depth, childNext = k + 1 < items.count && items[k+1].depth > 0 // 하위 필드는 부모와 한 묶음으로 보이게 간격을 줄인다.
                 if depth == 0 { Divider() }
                 HStack(alignment:.top,spacing:8) {
                 if depth > 0 { Path { $0.move(to:CGPoint(x:1,y:0)); $0.addLine(to:CGPoint(x:1,y:9)); $0.addLine(to:CGPoint(x:10,y:9)) }.stroke(ink.opacity(0.35),lineWidth:1.5).frame(width:11,height:12).accessibilityHidden(true) }
+                VStack(alignment:.leading,spacing:10) {
                     HStack(spacing:7) {
                         Text(verbatim:items[k].label).bold()
                         if required && item.required == true && item.requiredWhen == nil { Text("필수").foregroundStyle(.red); Text("·").foregroundStyle(.secondary) }
                         if let type = item.type { Text(verbatim:type).foregroundStyle(green) }
                     }
                     ForEach([item.description,item.choices,required ? item.requiredWhen : nil,item.constraint].enumerated().filter { $0.element?.isEmpty == false },id:\.offset) { row, note in
+                        Text(codeText(note!)).fontWeight(row == 2 ? .bold : .regular).foregroundStyle(ink.opacity(row == 2 ? 1 : 0.72)).lineSpacing(10).fixedSize(horizontal:false,vertical:true)
                     }
                 }
+                }.padding(.top,depth == 0 ? 24 : 2).padding(.bottom,childNext ? 20 : 34).padding(.leading,depth == 0 ? 0 : CGFloat(depth)*20 - 12)
             }
         }
     }
@@ -588,11 +601,13 @@ extension Workspace {
                 VStack(alignment:.leading,spacing:14) {
                     specTitle(o.name + " 객체")
                     if let description = o.description { specText(description) }
+                    VStack(alignment:.leading,spacing:16) { Text("객체 상세").font(.callout.bold()).foregroundStyle(purple); fieldList(o.fields) }
                 }.padding(.top,16).padding(.bottom,o.name == objects.last?.name ? 24 : 0)
             }
         }
     }
 
+    private func responseList(_ entries:[APIResponse],narrow:Bool) -> some View {
         VStack(alignment:.leading,spacing:24) {
             ForEach([true,false],id:\.self) { success in
                 let indices = entries.indices.filter { entries[$0].success == success }
@@ -618,6 +633,7 @@ extension Workspace {
         if detail.intro != nil || !detail.fields.isEmpty {
             VStack(alignment:.leading,spacing:18) {
                 if let intro = detail.intro { specText(intro) }
+                if !detail.fields.isEmpty { VStack(alignment:.leading,spacing:16) { Text("응답 필드").font(.callout.bold()).foregroundStyle(purple); fieldList(detail.fields) } }
                 if let object = detail.object {
                     DisclosureGroup {
                     } label: { Text(object.name + " 객체 상세").bold() }.disclosureGroupStyle(OrchDisclosure())
