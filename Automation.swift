@@ -14,11 +14,19 @@ extension Feature {
     mutating func recoverTestFiles() {
         guard managed, completedAt == nil, let workPath, step >= 4 else { return }
         let root = URL(fileURLWithPath:workPath)
+        // 예전에 테스트로 잘못 등록한 문서를 뺀다. 결과는 실행 기록에 ID가 나온 항목에만 있으므로, 결과가 하나라도 있으면 실제 테스트를 실행한 것으로 보고 유지한다.
+        for (stage,paths) in testFiles ?? [:] where paths.contains(where:Self.isDocument) {
+            let tests = paths.filter { !Self.isDocument($0) }
+            testFiles?[stage] = tests.isEmpty ? nil : tests
+            if tests.isEmpty && stage == step && !checks(stage).contains(where:{ results?[$0.id] != nil }) { resetTestRun(stage) }
+            history.append("\(stages[stage]) · 테스트로 잘못 등록된 문서를 목록에서 제외했습니다.")
+        }
         if testFiles == nil {
             testFiles = [:]
             for stage in 4...min(step,6) {
                 let prefix = stages[stage] + " · "
                 for line in history.reversed() where line.hasPrefix(prefix) {
+                    let paths = String(line.dropFirst(prefix.count)).components(separatedBy:", ").filter { !Self.isDocument($0) }
                     if Worktree.present(paths,root:root) { testFiles?[stage] = paths; break }
                 }
             }
@@ -35,6 +43,8 @@ extension Feature {
             history.append("\(stages[stage]) · 기존 테스트 파일 확인: " + paths.joined(separator:", "))
         }
     }
+    /// syncDocs가 작업 공간에 저장한 문서. 모든 항목의 ID가 들어 있고 이름도 테스트 파일과 비슷하지만 테스트가 아니다.
+    private static func isDocument(_ path:String) -> Bool { path.lowercased().hasPrefix("docs/orch-") }
     private static func isTestPath(_ parts:[String]) -> Bool {
         parts.contains { ["test","tests","__tests__","spec","specs"].contains($0) } || parts.last!.range(of:#"(^test|[._-](test|spec)|tests?\.|postman_collection\.)"#,options:.regularExpression) != nil
     }
@@ -43,8 +53,10 @@ extension Feature {
         let found = foundTests(stage,root:root,changed:changed), body = found.values.joined(separator:"\n").replacingOccurrences(of:"_",with:".")
     }
     /// 등록 목록이 비어 있을 때 작업 공간에 남아 있는 이 단계의 예전 테스트. 설계가 바뀌어 일부 항목이 없어도 포함한다.
+    /// 단위 테스트는 검증 코드가 있는 파일만 고른다.
     func oldTests(_ stage:Int, root:URL, base:String?) -> [String:String] {
         guard stage >= 4, testFiles?[stage]?.isEmpty != false else { return [:] }
+        return foundTests(stage,root:root,changed:Worktree.changedFiles(root,base:base)).filter { stage > 4 || $0.value.range(of:Self.assertion,options:.regularExpression) != nil }
     }
     private func foundTests(_ stage:Int, root:URL, changed:[String]?) -> [String:String] {
         guard !ids.isEmpty else { return [:] }
@@ -53,6 +65,7 @@ extension Feature {
         // ponytail: 이 작업 공간에서 새로 생기거나 바뀐 파일만. 후보 2000개, 파일당 300KB까지만 메인 스레드에서 동기로 읽음. 더 큰 저장소는 테스트 생성 버튼이 남음
         let candidates = (changed ?? Worktree.changedFiles(root,base:baseCommit)).filter { path in
             let parts = path.lowercased().components(separatedBy:"/")
+            return names[stage].map { path == $0 } ?? (Self.isTestPath(parts) && !Self.isDocument(path) && !parts.contains { $0.hasPrefix(".") })
         }.prefix(2000)
         for path in candidates {
             let url = root.appendingPathComponent(path)
@@ -110,6 +123,7 @@ extension Feature {
             let test = Self.isTestPath(parts)
             switch stage {
             case 3: if test { throw invalid }
+            case 4: guard test, !Self.isDocument(name), body.range(of:Self.assertion,options:.regularExpression) != nil else { throw invalid }
             case 5:
                 guard name == "orch.postman_collection.json",
                       let collection = try? JSONSerialization.jsonObject(with:Data(body.utf8)) as? [String:Any], collection["info"] != nil,
@@ -463,6 +477,27 @@ enum Automation {
         do { try Worktree.apply(rewritten,root:root,originals:start); fatalError("changed during the job") } catch {}
         precondition(read("test_one.py") == hidden + "# user\n")
         try write("test_one.py",hidden); try Worktree.apply(rewritten,root:root,originals:start); precondition(read("test_one.py") == one + two)
+        // 앱이 저장한 문서에는 모든 항목의 ID가 있지만 단위 테스트로 등록하지 않는다
+        let doc = Worktree.changedFiles(root).first { $0.hasSuffix("_testcase.md") }!, real = one + two
+        for name in ["test_one.py","tests/guide.md"] { try fm.removeItem(at:path(name)) }; precondition(again.checks(4).allSatisfy { read(doc)!.contains($0.id) })
+        var fresh = again; fresh.testFiles = [:]; fresh.recoverTestFiles(); precondition(fresh.testFiles == [:] && fresh.status == "생성 대기","\(fresh.testFiles!)")
+        fresh.testFiles = nil; fresh.history = ["\(stages[4]) · \(doc)"]; fresh.recoverTestFiles(); precondition(fresh.testFiles == [:])
+        precondition(failure(fresh,[doc:real],["test_one.py":real]) != nil)
+        // 문서만 등록되어 테스트 없이 실행한 스토리는 실패 상태까지 정리한다
+        var stuck = again; stuck.testFiles = [4:[doc],5:[]]; stuck.failed = true; stuck.testError = "실패"; stuck.unitEvidence = "측정값 없음"
+        stuck.recoverTestFiles(); precondition(stuck.testFiles == [5:[]] && stuck.status == "생성 대기" && stuck.testError == nil && stuck.unitEvidence == nil)
+        // 결과가 있으면 실제 테스트를 실행한 것이므로, 문서만 빼고 결과와 단계는 유지한다
+        var tested = again; tested.completedTasks = Set(tested.requirements.indices); tested.implementationNote = "app.py"; tested.unitEvidence = "TOTAL 90%"; tested.qualityConfirmed = true
+        tested.results = Dictionary(uniqueKeysWithValues:(4...6).flatMap(tested.checks).map { ($0.id,"통과") })
+        for step in [4,5,7] {
+            var g = tested; g.step = step; g.testFiles = [4:[doc]]; g.recoverTestFiles(); g.restoreProgress()
+            precondition(g.testFiles == [:] && g.step == step && g.results == tested.results && g.unitEvidence == "TOTAL 90%" && g.qualityConfirmed == true,"\(step)단계: \(g.history.last!)")
+        }
+        try write("test_one.py",real)
+        for files in [[doc,"test_one.py"],[doc]] {
+            var g = tested; g.testFiles = [4:files]; g.recoverTestFiles()
+            precondition(g.testFiles == [4:["test_one.py"]] && g.results == tested.results && g.unitEvidence == "TOTAL 90%")
+        }
         // .git, 무시 목록, 민감한 이름
         do { _ = try Worktree.written(root,since:job.snapshot!,touched:[path(".git").path]); fatalError("git file") } catch {}
         precondition(fm.fileExists(atPath:path(".git").path))
