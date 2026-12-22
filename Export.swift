@@ -1,0 +1,409 @@
+import SwiftUI
+import AppKit
+
+struct ExportButton: View {
+    let f: Feature
+
+    var body: some View {
+    }
+
+        do {
+        } catch {
+        }
+    }
+}
+
+struct FeatureDocuments {
+    let f: Feature
+    private var slug: String {
+        return name.isEmpty || name.utf8.count > 190 ? "feature" : name
+    }
+
+    func write(to root: URL) throws -> URL {
+        let fm = FileManager.default
+        let docs = root.appendingPathComponent("docs")
+        try fm.createDirectory(at: docs, withIntermediateDirectories: true)
+        let temp = docs.appendingPathComponent(".orch-" + UUID().uuidString)
+        try fm.createDirectory(at: temp, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: temp) }
+        try fm.createDirectory(at: temp.appendingPathComponent("testcase"), withIntermediateDirectories: false)
+        for (name, text) in files() {
+            try text.write(to: temp.appendingPathComponent(name), atomically: true, encoding: .utf8)
+        }
+        var target = docs.appendingPathComponent(slug)
+        var version = 1
+        while fm.fileExists(atPath: target.path) {
+            version += 1
+            target = docs.appendingPathComponent("\(slug)-\(version)")
+        }
+        try fm.moveItem(at: temp, to: target)
+        return target
+    }
+
+    private func cell(_ s: String) -> String {
+        s.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: "|", with: "&#124;").components(separatedBy: .newlines).joined(separator: "<br>")
+    }
+
+    private func table(_ headers: String, _ rows: [[String]]) -> String {
+        guard !rows.isEmpty else { return "미작성" }
+        let rule = headers.split(separator: "|").map { _ in "---" }.joined(separator: "|")
+        return "|\(headers)|\n|\(rule)|\n" + rows.map { "|" + $0.map(cell).joined(separator: "|") + "|" }.joined(separator: "\n")
+    }
+
+    func files() -> [String: String] {
+        var docs = [String: String]()
+        let date = String(Date().ISO8601Format().prefix(10))
+        let reqs = f.requirements
+        let indices = f.requirementIndices
+        let integration = f.step >= 1 ? f.checks(5) : []
+        let system = f.checks(6)
+        let listName = "\(slug)_testcase.md"
+        let apiName = "API_\(slug).md"
+        let lldName = "LLD_\(slug).md"
+        func available(_ i:Int) -> Bool { f.step >= i && (!f.managed || i <= (f.designLevel ?? 0)) }
+        func status(_ i: Int) -> String { !available(i) || reqs.isEmpty ? "미작성" : f.step == i ? "미승인" : "승인 완료" }
+        func number(_ i: Int) -> String { String(format: "%02d", i + 1) }
+        func section(_ i: Int, _ body: @autoclosure () -> String) -> String {
+            !available(i) ? "(\(i + 1)단계에서 작성)" : body()
+        }
+        func summary(_ name: String, _ it: [WorkCheck], _ st: [WorkCheck]) -> [String] {
+            let all = it + st
+            let counts = ["P0", "P1", "P2"].map { p in String(all.filter { $0.priority == p }.count) }
+            let results = ["통과", "실패", "미실행"].map { r in String(all.filter { f.result($0.id) == r }.count) }
+            return [name, String(it.count), String(st.count)] + counts + results
+        }
+        var totals = [[String]](), trace = [[String]](), risks = [[String]]()
+        var list = """
+
+        \(notice)
+
+        ## 참고 문서 (출처)
+        [설계서](../\(lldName)) · [API 명세](../\(apiName))
+
+        ## TC 그룹핑 기준 (P0 / P1 / P2)
+        - P1: 오류, 경계값, 권한, 옵션을 확인합니다.
+        - P2: 자동화가 어려워 수동으로 확인합니다.
+
+        ## 자동화 위치
+        테스트 항목별 실행 근거는 각 요구사항의 상세 문서에 기록됩니다.
+        """
+        for (i, req) in reqs.enumerated() {
+            let fr = "FR-" + number(indices[i])
+            let plan = plans.indices.contains(i) ? plans[i] : nil
+            let ut = units.filter { $0.fr == i }
+            let it = integration.filter { $0.fr == i }, st = system.filter { $0.fr == i }
+            let ids = (ut + it + st).map(\.id).joined(separator: "\n")
+            let file = "\(slug)_FR\(number(indices[i])).md"
+            trace.append([fr + "-01", req.name, req.detail, section(1, endpoint), ids.isEmpty ? "미작성" : ids])
+            totals.append(summary(fr, it, st))
+            if let plan { risks.append([plan.risk, plan.fmea?.symptom ?? "미정", plan.fmea?.cause ?? "미정", plan.fmea?.severity ?? "미정", plan.mitigation, ut.last?.id ?? "미연결"]) }
+            list += "\n\n## [\(fr): \(cell(req.name))](\(file))\n\n> **테스트 목표**: \(cell(req.detail))\n\n### Unit Test\n\n"
+            list += section(2,table("ID|테스트 목적|검증 내용|결과",ut.map { [$0.id,$0.title,$0.expected,f.result($0.id)] }))
+            list += "\n\n### Integration Test\n\n"
+                [$0.id, $0.title, $0.expected, endpoint, $0.priority, f.observations?[$0.id] ?? "미기록", f.result($0.id)]
+            }))
+            list += "\n\n### System Test\n\n" + table("ID|테스트 목적|검증 내용|등급|실행 근거|결과", st.map {
+                [$0.id, $0.title, $0.expected, $0.priority, f.observations?[$0.id] ?? "미기록", f.result($0.id)]
+            })
+            for c in ut + it + st {
+                detail += "\n\n## \(c.id) · \(cell(c.title))\n\n**Purpose**: \(cell(c.title))\n\n**Pre-condition**: \(cell(c.setup))\n\n**Constraints**: \(c.priority) · \(f.result(c.id))\n\n"
+                detail += table("Step|Test Step|Test Data|Expected Result", [["1", c.action, c.id.contains(".ITC.") ? endpoint : c.setup, c.expected]])
+                if let note = f.observations?[c.id] { detail += "\n\n**확인한 내용**: \(cell(note))" }
+            }
+            docs["testcase/" + file] = detail + "\n"
+        }
+        totals.append(summary("합계", integration, system))
+        docs["testcase/" + listName] = list + "\n\n## 통합·시스템 테스트 집계\n\n" + table("FR|Integration Test|System Test|P0|P1|P2|통과|실패|미실행", totals) + "\n"
+        func responses(_ p: Plan, success: Bool) -> String {
+            let items = p.responses.filter { $0.success == success }
+            return items.isEmpty ? "등록된 응답이 없습니다." : items.map { r in
+                let body = r.body.isEmpty ? "본문 없음" : "```json\n\(r.body)\n```"
+            }.joined(separator: "\n\n")
+        }
+        let components = f.architectureData?.components ?? []
+        let outside = components.filter { $0.kind == "외부 시스템" }
+        let held = f.allRequirements.indices.filter { !indices.contains($0) }
+        let common = [f.apiCommon?.headers.map { "공통 헤더: \(cell($0))." }, f.apiCommon?.version.map { "버전: \(cell($0))." }].compactMap { $0 }.joined(separator:" ").nonEmpty ?? "공통 헤더와 버전은 미정입니다."
+        let quality = table("ID|품질 항목|기준|원문 근거",(f.nonfunctional ?? []).enumerated().map { i,q in ["QA-"+number(i),q.name,q.detail,q.references.joined(separator:"\n")] })
+        let pending = f.questions.compactMap { q, _ -> String? in
+            guard f.answers?[q] == nil else { return nil }
+            return "- \(f.deferred?.contains(q) == true ? "보류" : "미결"): \(cell(q))"
+        }
+        docs[lldName] = """
+
+        \(notice)
+
+        \(table("설계 단계|상태", (0...2).map { [stages[$0],status($0)] }))
+
+        ## 문서 작성 근거
+        \(table("소스|역할|비고", [[f.source?.absoluteString ?? "직접 입력", "요구사항", f.title], ["구현 기록", "변경 파일·커밋", f.implementationNote ?? "미기록"]]))
+
+        ## 변경 이력
+        \(history)
+
+        ## 1. 개요 (Overview)
+        \(cell(reqs.count == f.allRequirements.count ? f.spec : reqs.map(\.name).joined(separator:", ")))
+
+        ## 1-B. Business Constraints
+        \(table("결정할 사항|결정 내용", f.questions.map { [$0.0, f.answers?[$0.0] ?? (f.deferred?.contains($0.0) == true ? "보류" : "미결")] }))
+
+        ## 1-C. Technical Constraints
+        \(table("제약|내용|원문 근거", (f.technical ?? []).map { [$0.name,$0.detail,$0.references.joined(separator:"\n")] }))
+
+        ## 2. 아키텍처 (Architecture)
+        \(section(1, architecture))
+
+        ## 2-B. Physical Perspectives (소스 디렉토리 구조)
+        \(section(2, cell(f.implementationNote ?? "구현 전")))
+
+        ## 3. 도메인별 상세 설계
+        \(section(2, table("함수|호출 순서와 분기|DB 처리|정상 처리 결과|예외 조건|대응", plans.map { p in
+        })))
+
+        ## 4. 호출 흐름 (Call Flows)
+
+        ## 5. API 목록
+        \(section(1, endpoints))
+
+        [API 명세](\(apiName)) · [테스트 목록](testcase/\(listName))
+
+        ## 검증 기록
+        \(table("단계|결과",(4...6).map { [stages[$0],f.progress($0)] }))
+
+        \(cell(f.unitEvidence ?? "아직 단위 테스트 결과가 없습니다."))
+
+        ## 6. 트랜잭션·동시성
+
+        ## 7. 데이터 모델
+
+        ## 8. 외부 의존성
+        \(section(1, external))
+
+        ## 9. 에러 코드 체계
+            p.responses.filter { !$0.success }.map { [String($0.status), $0.code, $0.condition, p.endpoint] }
+        })))
+
+        ## 10. 기능 요구사항 (Functional Requirements)
+        \(table("ID|Function|Description|API|TC", trace))
+
+        ### 범위 밖
+        \(table("항목|사유", scope))
+
+        ## 11. 비기능 요구사항 (Non-Functional Requirements)
+        \(quality)
+
+        ## 12. FMEA Review
+        \(section(2, table("고장모드|증상|원인|심각도(Critical/Major/Minor)|대책|확인(TC)", risks)))
+
+        ## 13. System Context
+
+        ## 14. 용어 및 약어
+        FR: 기능 요구사항 · ITC: 통합 테스트 · STC: 시스템 테스트
+
+        ## 15. Reference
+        \(section(2, cell(f.source?.absoluteString ?? "직접 입력")))
+
+        ## 미결:
+        \(pending.isEmpty ? "등록된 미결 사항이 없습니다." : pending.joined(separator: "\n"))
+
+        """
+            api += "\n\n## API summary\n\n\(endpoints)\n\n## Overview of the API\n\n인증과 권한은 각 API에 표시합니다. \(common)\n\n## Internal Notes\n\n입력과 응답은 설계 예시입니다.\n\n## Methods\n"
+                api += """
+
+                ### \(cell(p.endpoint))
+
+
+                \(cell(p.name))
+
+                #### 요청
+
+
+                #### 성공 응답
+
+                \(responses(p, success: true))
+
+                #### 오류 응답
+
+                \(responses(p, success: false))
+
+                """
+            }
+        } else { api += "(2단계에서 작성)\n" }
+        docs[apiName] = api
+        return docs
+    }
+}
+
+#if EXPORT_CHECK
+@main private struct ExportCheck {
+    static func main() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var feature = Feature.samples[0]
+        feature.step = 0
+        let draft = try FeatureDocuments(f: feature).write(to: root)
+        let original = draft.appendingPathComponent("LLD_열람실-빈자리-보기.md")
+        let text = try String(contentsOf: original, encoding: .utf8)
+        precondition(text.contains("FR.01.STC.001") && !text.contains("FR.01.ITC.001"))
+        feature.step = 2
+        var plan = feature.plans[0]
+        plan.endpoint = "GET /edited/seats"
+        plan.customDetail = FunctionDetail("층 확인\n좌석 표시","센서 값 읽기 전용","좌석 번호 반환")
+        plan.customResponses = plan.responses + [
+            APIResponse(status: 202, condition: "대기", body: "{}"),
+            APIResponse(status: 429, condition: "요청 횟수 초과", body: "{\"code\":\"RATE_LIMIT\"}")
+        ]
+        feature.edits = [0:plan]
+        let next = try FeatureDocuments(f: feature).write(to: root)
+        let lld = try String(contentsOf: next.appendingPathComponent("LLD_열람실-빈자리-보기.md"),encoding:.utf8)
+        precondition(lld.contains("센서 값 읽기 전용") && lld.contains("좌석 표시"))
+        let api = try String(contentsOf: next.appendingPathComponent("API_열람실-빈자리-보기.md"), encoding: .utf8)
+        let detail = try String(contentsOf: next.appendingPathComponent("testcase/열람실-빈자리-보기_FR01.md"), encoding: .utf8)
+        precondition(api.contains(plan.endpoint) && detail.contains(plan.endpoint))
+        let unchanged = try String(contentsOf: original, encoding: .utf8)
+        precondition(next != draft && text == unchanged && detail.contains("FR.01.ITC.001"))
+        precondition(api.contains("HTTP 202 · 대기") && api.contains("HTTP 429 · 요청 횟수 초과") && api.contains("RATE_LIMIT"))
+        precondition(detail.contains("202") && detail.contains("429"))
+    }
+}
+#endif
+
+extension Feature {
+        struct Conflict: LocalizedError {
+            let path:String
+            var errorDescription:String? { "문서를 저장할 수 없습니다. 기존 파일이나 연결 경로를 확인해 주세요: \(path)" }
+        }
+        guard let workID else { throw Conflict(path:root.path) }
+        let fm = FileManager.default
+        func folder(_ parent:URL,_ name:String) throws -> URL {
+            let url = parent.appendingPathComponent(name)
+            if !fm.fileExists(atPath:url.path) { try fm.createDirectory(at:url,withIntermediateDirectories:false) }
+            guard try fm.attributesOfItem(atPath:url.path)[.type] as? FileAttributeType == .typeDirectory else { throw Conflict(path:url.path) }
+            return url
+        }
+        let docs = try folder(root,"docs")
+        let target = try folder(docs,"orch-" + workID.uuidString.lowercased())
+        let tc = try folder(target,"testcase")
+        for dir in [target,tc] {
+            for url in try fm.contentsOfDirectory(at:dir,includingPropertiesForKeys:nil) where url.pathExtension == "md" {
+                let key = (dir == tc ? "testcase/" : "") + url.lastPathComponent
+                let regular = try fm.attributesOfItem(atPath:url.path)[.type] as? FileAttributeType == .typeRegular
+                let owned = regular && (try? String(contentsOf:url,encoding:.utf8).hasPrefix(marker)) == true
+                if content[key] != nil && !owned { throw Conflict(path:url.path) }
+            }
+        }
+    }
+}
+
+extension String { var nonEmpty: String? { isEmpty ? nil : self } }
+
+#if DESIGN_CHECK
+@main private struct DesignCheck {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
+        defer { try? FileManager.default.removeItem(at:root) }
+        var feature = Feature.samples[0]
+        feature.workID = UUID(); feature.designLevel = 0
+        precondition(feature.plans.isEmpty)
+        try feature.syncDocs(root:root)
+        let folder = root.appendingPathComponent("docs/orch-" + feature.workID!.uuidString.lowercased())
+        let other = folder.appendingPathComponent("notes.md")
+        try "직접 작성한 문서".write(to:other,atomically:true,encoding:.utf8)
+        let contract = #"{"architecture":{"components":[{"name":"화면","role":"요청"},{"name":"서버","role":"저장"}],"links":[{"from":"화면","to":"서버","action":"복제"}]},"contracts":[{"fr":"FR-01-01","endpoint":"POST /clone","input":"{}","auth":"관리자","model":"복제본","responses":[{"status":201,"condition":"완료","body":"{}"},{"status":400,"condition":"누락","body":"{}"}]}]}"#
+        for bad in [contract.replacingOccurrences(of:"FR-01",with:"FR-02"), contract.replacingOccurrences(of:"201",with:"999"), contract.replacingOccurrences(of:"{}",with:"oops"), contract.replacingOccurrences(of:"\"to\":\"서버\"",with:"\"to\":\"없음\"")] {
+            do { try feature.acceptDesign(bad,stage:1); preconditionFailure() } catch {}
+            precondition(feature.plans.isEmpty && feature.versions == nil)
+        }
+        let rich = contract.replacingOccurrences(of:"\"role\":\"요청\"",with:"\"role\":\"요청\",\"kind\":\"화면\",\"source\":\"신규\"").replacingOccurrences(of:"\"action\":\"복제\"",with:"\"action\":\"복제\",\"endpoints\":[\"POST /clone\"]")
+        var rich1 = feature; try rich1.acceptDesign(rich,stage:1)
+        precondition(rich1.architectureData?.components[0].kind == "화면" && rich1.architectureData?.links[0].endpoints == ["POST /clone"] && feature.architectureData == nil)
+        do { var bad = feature; try bad.acceptDesign(rich.replacingOccurrences(of:"[\"POST /clone\"]",with:"[\"GET /none\"]"),stage:1); preconditionFailure() } catch {}
+        do { var bad = feature; try bad.acceptDesign(rich.replacingOccurrences(of:"[\"POST /clone\"]",with:"[\"POST /clone\",\"POST /clone\"]"),stage:1); preconditionFailure() } catch {}
+        let cyc = ArchitectureData(components:["a","b","c"].map { .init(name:$0,role:"r") },links:[("a","b"),("b","c"),("c","a")].map { .init(from:$0.0,to:$0.1,action:"x") })
+        var partial = feature
+        partial.drafted = [Requirement("보류 기능","보류 내용",Scenario("준비","보류 동작","결과"))] + feature.requirements
+        partial.decisions = [AnalysisDecision(question:"정책",choices:["A","B"],requirementIDs:["FR-01-01"])]
+        partial.deferred = ["정책"]
+        precondition(!partial.designPrompt(1).contains("보류 동작") && !partial.designPrompt(1).contains("FR-01-01"))
+        do { try partial.acceptDesign(contract,stage:1); preconditionFailure() } catch {}
+        try partial.acceptDesign(contract.replacingOccurrences(of:"FR-01",with:"FR-02"),stage:1)
+        let exported = FeatureDocuments(f:partial).files()
+        precondition(partial.edits?[1]?.endpoint == "POST /clone")
+        precondition(exported["testcase/열람실-빈자리-보기_FR01.md"] == nil && exported["testcase/열람실-빈자리-보기_FR02.md"]?.contains("FR.02.STC.001") == true)
+        try feature.acceptDesign(contract,stage:1)
+        precondition(feature.designPrompt(2).contains("/clone") && feature.checks(4).isEmpty)
+        feature.step = 2
+        try feature.acceptDesign(#"{"details":[{"fr":"FR-01-01","function":"copy()","calls":["clone.swift:copy"],"storage":"DB","result":"복제","risk":"경합","mitigation":"잠금"}]}"#,stage:2)
+        try feature.syncDocs(root:root)
+        let doc = folder.appendingPathComponent("LLD_열람실-빈자리-보기.md")
+        let text = try String(contentsOf:doc,encoding:.utf8)
+        let untouched = try String(contentsOf:other,encoding:.utf8)
+        precondition(text.contains("clone.swift:copy") && text.contains("FR.01.UNIT.001") && untouched == "직접 작성한 문서")
+        let api = try String(contentsOf:folder.appendingPathComponent("API_열람실-빈자리-보기.md"),encoding:.utf8)
+        for fixed in ["## 1-C. Technical Constraints\n미작성\n","## 8. 외부 의존성\n미확인\n","### 범위 밖\n미작성\n","|경합|미정|미정|미정|잠금|"] { precondition(text.contains(fixed)) }
+        precondition(api.contains("공통 헤더와 버전은 미정입니다."))
+        do {
+            let full = rich.replacingOccurrences(of:"{\"name\":\"서버\",\"role\":\"저장\"}",with:"{\"name\":\"결제사\",\"role\":\"결제 승인\",\"kind\":\"외부 시스템\",\"source\":\"신규\"},{\"name\":\"서버\",\"role\":\"저장\"}").dropLast() + #","common":{"headers":"Authorization","version":"URL 경로의 v1"}}"#
+            let linked = String(full).replacingOccurrences(of:"\"links\":[",with:"\"links\":[{\"from\":\"서버\",\"to\":\"결제사\",\"action\":\"승인 요청\"},")
+            var g = Feature.samples[0]; g.workID = UUID(); g.designLevel = 0
+            try g.acceptDesign(linked,stage:1); g.step = 2
+            precondition(g.apiCommon?.headers == "Authorization")
+            try g.acceptDesign(#"{"details":[{"fr":"FR-01-01","function":"copy()","calls":["clone.swift:copy"],"storage":"DB","result":"복제","risk":"경합","mitigation":"잠금","symptom":"중복 복제","cause":"동시 요청","severity":"major"}]}"#,stage:2)
+            g.technical = [QualityRequirement(name:"Swift 5",detail:"macOS 14 이상",references:["a"])]
+            g.outOfScope = [QualityRequirement(name:"일괄 복제",detail:"이번 범위 제외",references:["b"])]
+            let out = FeatureDocuments(f:g).files()
+            let lld = out["LLD_열람실-빈자리-보기.md"]!, spec = out["API_열람실-빈자리-보기.md"]!
+            precondition(lld.contains("Swift 5|macOS 14 이상") && lld.contains("|결제사|결제 승인|신규|서버 → 결제사 · 승인 요청|") && lld.contains("|일괄 복제|이번 범위 제외|") && lld.contains("|경합|중복 복제|동시 요청|Major|잠금|"))
+            precondition(!lld.contains("## 1-C. Technical Constraints\n미작성") && !lld.contains("## 8. 외부 의존성\n미확인") && !lld.contains("### 범위 밖\n미작성") && !lld.contains("미정|미정"))
+            precondition(spec.contains("공통 헤더: Authorization. 버전: URL 경로의 v1.") && !spec.contains("공통 헤더와 버전은 미정입니다."))
+            var weak = g; try weak.acceptDesign(#"{"details":[{"fr":"FR-01-01","function":"copy()","calls":["clone.swift:copy"],"storage":"DB","result":"복제","risk":"경합","mitigation":"잠금","symptom":3,"cause":" ","severity":"Fatal"}]}"#,stage:2)
+            precondition(weak.plans[0].fmea == nil)
+            let held = FeatureDocuments(f:partial).files()["LLD_열람실-빈자리-보기.md"]!
+            precondition(held.contains("|FR-01-01 보류 기능|결정 보류|") && !held.contains("### 범위 밖\n미작성"))
+            var ed = g.plans[0]; ed.mitigation = "재시도"; precondition(ed.edited(from:g.plans[0]).fmea == nil && g.plans[0].edited(from:g.plans[0]).fmea != nil)
+            var inj = g; inj.apiCommon = APICommon(headers:"A\n## 주입",version:"v1\n# x"); precondition(!FeatureDocuments(f:inj).files()["API_열람실-빈자리-보기.md"]!.contains("\n## 주입"))
+            var c = g; c.invalidate(after:1)
+            precondition(c.plans[0].fmea == nil && c.apiCommon?.version == "URL 경로의 v1")
+            c.invalidate(after:0)
+            precondition(c.apiCommon == nil)
+            let none = rich.replacingOccurrences(of:"{\"name\":\"서버\",\"role\":\"저장\"}",with:"{\"name\":\"서버\",\"role\":\"저장\",\"kind\":\"서비스\"}")
+            var n = Feature.samples[0]; n.workID = UUID(); n.designLevel = 0; try n.acceptDesign(none,stage:1)
+            precondition(FeatureDocuments(f:n).files()["LLD_열람실-빈자리-보기.md"]!.contains("설계에서 확인된 외부 시스템이 없습니다."))
+        }
+        do {
+            func fresh() -> Feature { var x = Feature.samples[0]; x.workID = UUID(); x.designLevel = 0; return x }
+            precondition(fresh().designPrompt(1).contains("\"params\":[{\"name\":\"title\",\"in\":\"body\"") && fresh().designPrompt(1).contains("card.number처럼 점으로 연결"))
+            let typed = contract.replacingOccurrences(of:"\"model\":\"복제본\"",with:"\"model\":\"복제본\",\"params\":[{\"name\":\"id\",\"in\":\"path\",\"type\":\"integer\",\"required\":true,\"description\":\"원본 ID\"},{\"name\":\"opt.flag\",\"in\":\"body\",\"type\":\"boolean\"}]")
+            var a = fresh(); try a.acceptDesign(typed,stage:1)
+            let saved = a.plans[0].params ?? []
+            precondition(saved.count == 2 && saved[0].location == "path" && saved[0].required == true && saved[1].required == nil && a.plans[0].parameters.map(\.name) == ["id","opt.flag"])
+            let spec = FeatureDocuments(f:a).files()["API_열람실-빈자리-보기.md"]!
+            precondition(spec.contains("#### 요청\n") && spec.contains("|이름|위치|타입|필수|설명|") && spec.contains("|id|path|integer|필수|원본 ID|") && spec.contains("|opt.flag|body|boolean|||"))
+            for bad in ["\"oops\"","[{\"in\":\"body\"}]","[{\"name\":3}]"] {
+                var b = fresh(); try b.acceptDesign(contract.replacingOccurrences(of:"\"model\":\"복제본\"",with:"\"model\":\"복제본\",\"params\":" + bad),stage:1)
+                precondition(b.plans.count == 1 && b.plans[0].params == nil)
+            }
+            var e = a.plans[0]; e.input = "{\"x\":1}"
+            precondition(e.edited(from:a.plans[0]).params == nil && a.plans[0].edited(from:a.plans[0]).params?.count == 2)
+            let legacy = Plan("n","POST /cards/{libraryId}","libraryId = 42 · {\"card\":{\"number\":\"1\",\"valid\":true},\"amount\":3,\"tags\":[]}","200 · {}","a","m","f",invalid:"",missing:"",risk:"",mitigation:"")
+            let derived = legacy.parameters
+            precondition(derived.map(\.name) == ["libraryId","amount","card","card.number","card.valid","tags"] && derived.map { $0.location ?? "" } == ["path","body","body","body","body","body"])
+            precondition(derived.map { $0.type ?? "" } == ["number","number","object","string","boolean","array"] && derived.allSatisfy { $0.required == nil && $0.description == nil })
+            let query = Plan("n","GET /a","?title=sea&language=ko","200 · {}","a","m","f",invalid:"",missing:"",risk:"",mitigation:"").parameters
+            precondition(query.map(\.name) == ["language","title"] && query.allSatisfy { $0.location == "query" && $0.type == "string" })
+            precondition(sentences("a는 1.5. b는 America/New_York. c") == ["a는 1.5.","b는 America/New_York.","c"] && sentences("v1.0 하나") == ["v1.0 하나"] && sentences("첫 줄\n둘째. ") == ["첫 줄","둘째."])
+            for text in ["{\n  \"a\\\"b\" : \"x\\\"y\",\n  \"n\" : -1.5e3,\n  \"t\" : [true, null]\n}","그냥 글입니다. \"닫히지 않은 따옴표","끝이 \"\\","", "{\"a\":1"] {
+                precondition(String(jsonHighlight(text).characters) == text)
+            }
+            let colored = jsonHighlight("{\"a\\\"b\": \"c\"}")
+            precondition(colored.runs.map { String(colored[$0.range].characters) }.contains("\"a\\\"b\""))
+        }
+        feature.step = 5; feature.results = ["FR.01.UNIT.001":"통과"]
+        feature.invalidate(after:1)
+        precondition(feature.designLevel == 1 && feature.plans[0].function.isEmpty && feature.versions?.count == 2 && feature.results == nil)
+        do { try feature.syncDocs(root:root); preconditionFailure() } catch {}
+        print("설계 검증, 인계, 버전 보존, 재검토, 문서 동기화 확인 완료")
+    }
+}
+#endif

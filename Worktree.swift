@@ -1,0 +1,283 @@
+import Foundation
+
+struct ProjectDefaults: Codable {
+    var build = "", unit = "", baseURL = "", summary = ""
+}
+
+struct ProjectConfig: Codable {
+    var path = "", build = "", unit = "", integration = "", system = "", baseURL = ""
+    var detected: ProjectDefaults?
+
+    mutating func applyDefaults(_ next:ProjectDefaults?) {
+        if build.isEmpty || build == detected?.build { build = next?.build ?? "" }
+        if unit.isEmpty || unit == detected?.unit { unit = next?.unit ?? "" }
+        if baseURL.isEmpty || baseURL == detected?.baseURL { baseURL = next?.baseURL ?? "" }
+        detected = next
+    }
+    private static let namesKey = "orch.project.names"
+    static var names: [String] { defaults.stringArray(forKey:namesKey) ?? [] }
+    static func load(_ project:String) -> Self {
+        var value = defaults.data(forKey:"orch.config.\(project)").flatMap { try? JSONDecoder().decode(Self.self,from:$0) } ?? Self()
+        value.path = defaults.string(forKey:"orch.source.\(project)") ?? ""
+        return value
+    }
+    func save(_ project:String) {
+        if !Self.names.contains(project) { Self.defaults.set(Self.names + [project],forKey:Self.namesKey) }
+        Self.defaults.set(path,forKey:"orch.source.\(project)")
+        Self.defaults.set(try? JSONEncoder().encode(self),forKey:"orch.config.\(project)")
+    }
+    static func remove(_ project:String) {
+        defaults.removeObject(forKey:"orch.source.\(project)")
+        defaults.removeObject(forKey:"orch.config.\(project)")
+        defaults.set(names.filter { $0 != project },forKey:namesKey)
+    }
+}
+
+enum Worktree {
+    private static let fm = FileManager.default
+    #else
+    static let home = fm.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("Orch/Worktrees")
+    #endif
+        var errorDescription: String?
+        init(_ text:String) { errorDescription = text }
+    }
+        let p = Process(), pipe = Pipe()
+        p.executableURL = URL(fileURLWithPath:"/usr/bin/git")
+        p.environment = ["PATH":"/usr/bin:/bin","GIT_TERMINAL_PROMPT":"0","LC_ALL":"C"].merging(index.map { ["GIT_INDEX_FILE":$0.path] } ?? [:]) { $1 }
+        try p.run()
+        var data = Data()
+        while true {
+            let chunk = pipe.fileHandleForReading.availableData
+            if chunk.isEmpty { break }
+            if data.count <= limit { data.append(chunk.prefix(limit + 1 - data.count)) }
+        }
+        guard p.terminationStatus == 0 || (args.contains("--no-index") && p.terminationStatus == 1) else {
+            throw Problem("Git \(args.first ?? "") 작업에 실패했습니다. 저장소 경로와 커밋 이력을 확인해 주세요.")
+        }
+        if data.count > limit && args.first != "diff" { throw Problem("파일 목록이 너무 커서 읽을 수 없습니다.") }
+        return String(decoding:data.prefix(limit),as:UTF8.self) + (data.count > limit ? "\n… 일부 변경 내용만 표시합니다." : "")
+    }
+        guard !path.isEmpty else { throw Problem("프로젝트 설정에서 Git 저장소의 최상위 폴더를 선택해 주세요.") }
+        let source = URL(fileURLWithPath:path).resolvingSymlinksInPath(), root = home.appendingPathComponent(id.uuidString)
+        guard try git(source,["rev-parse","--show-prefix"]) == "\n" else { throw Problem("Git 저장소의 최상위 폴더를 선택해 주세요.") }
+        try fm.createDirectory(at:home,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+        if !fm.fileExists(atPath:root.path) {
+            try git(source,["worktree","add","-b","orch/\(id)",root.path,"HEAD"])
+        try validate(root)
+        return root
+    }
+    static func validate(_ root:URL) throws {
+        guard let id = UUID(uuidString:root.lastPathComponent), root.standardizedFileURL.path == home.appendingPathComponent(id.uuidString).path,
+              root.resolvingSymlinksInPath().path == home.resolvingSymlinksInPath().appendingPathComponent(id.uuidString).path,
+              try git(root,["rev-parse","--show-prefix"]) == "\n",
+              try git(root,["branch","--show-current"]) == "orch/\(id)\n" else { throw Problem("Orch에서 만든 작업 폴더와 브랜치를 확인해 주세요.") }
+    }
+        let parts = path.lowercased().components(separatedBy:"/")
+        return path.utf8.count < 1024 && !path.contains("\\") && !path.unicodeScalars.contains(where:CharacterSet.controlCharacters.contains) &&
+    }
+    private static func target(_ path:String,_ root:URL) throws -> URL {
+        guard allowed(path) else { throw Problem("허용하지 않는 경로이거나 민감한 파일입니다: \(path.prefix(150))") }
+        var url = root
+        for part in path.components(separatedBy:"/") {
+            url.appendPathComponent(part)
+            if (try? fm.destinationOfSymbolicLink(atPath:url.path)) != nil { throw Problem("심볼릭 링크는 읽거나 수정할 수 없습니다.") }
+        }
+        return url
+    }
+    static func present(_ paths:[String],root:URL) -> Bool {
+        !paths.isEmpty && paths.allSatisfy { path in
+            guard let url = try? target(path,root), let info = try? url.resourceValues(forKeys:[.isRegularFileKey,.fileSizeKey]) else { return false }
+            return info.isRegularFile == true && (info.fileSize ?? 0) > 0
+        }
+    }
+    static func apply(_ files:[String:String],root:URL, originals:[String:String] = [:]) throws {
+        try validate(root)
+        guard !files.isEmpty, files.count <= 100, files.values.reduce(0, { $0 + $1.utf8.count }) <= 4_000_000 else { throw Problem("적용할 파일이 없거나 변경 범위가 너무 큽니다.") }
+        let paths = Set(files.keys.map { $0.lowercased() })
+        guard paths.count == files.count else { throw Problem("중복된 경로가 있습니다.") }
+        for path in files.keys {
+            let url = try target(path,root)
+            var parent = url.deletingLastPathComponent()
+            while parent.path != root.path {
+                guard parent.path.hasPrefix(root.path + "/"), !paths.contains(String(parent.path.dropFirst(root.path.count+1)).lowercased()),
+                      !fm.fileExists(atPath:parent.path) || (try? parent.resourceValues(forKeys:[.isDirectoryKey]))?.isDirectory == true else { throw Problem("파일과 폴더 경로가 충돌합니다.") }
+                parent.deleteLastPathComponent()
+            }
+            if fm.fileExists(atPath:url.path) {
+                guard try url.resourceValues(forKeys:[.isRegularFileKey]).isRegularFile == true,
+                    throw Problem("전체 내용을 전달하지 않았거나 작업 중 변경된 파일입니다: \(path). 덮어쓰지 않았습니다.")
+                }
+            } else if originals[path] != nil { throw Problem("작업 중 삭제된 파일입니다: \(path)") }
+        }
+        for (path,text) in files {
+            let url = try target(path,root)
+            try fm.createDirectory(at:url.deletingLastPathComponent(),withIntermediateDirectories:true)
+            try Data(text.utf8).write(to:url,options:.atomic)
+        }
+    }
+    /// 작업 공간의 현재 상태(무시 목록에 없는 모든 파일)를 실제 인덱스를 건드리지 않고 Git tree로 기록한다.
+        try validate(root)
+        let index = fm.temporaryDirectory.appendingPathComponent("orch-index-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at:index) }
+        try fm.copyItem(at:URL(fileURLWithPath:git(root,["rev-parse","--path-format=absolute","--git-path","index"]).trimmingCharacters(in:.newlines)),to:index)
+        return try git(root,["write-tree"],index:index).trimmingCharacters(in:.whitespacesAndNewlines)
+    }
+        let full = path.hasPrefix("/") ? path : root.path + "/" + path
+        guard let base = [root.path,root.resolvingSymlinksInPath().path].first(where:{ full.hasPrefix($0 + "/") }) else { return nil }
+        let relative = String(full.dropFirst(base.count + 1))
+        return relative.components(separatedBy:"/").allSatisfy { !["",".",".."].contains($0) } ? relative : nil
+    }
+    }
+    private static func linked(_ relative:String,_ root:URL) -> Bool {
+        var url = root
+        return relative.split(separator:"/").contains { url.appendPathComponent(String($0)); return (try? fm.destinationOfSymbolicLink(atPath:url.path)) != nil }
+    }
+    /// 같은 디스크 파일이면 같은 값: 심볼릭 링크를 풀고 유니코드 정규화와 대소문자 무시(APFS 기본값)를 적용한다.
+        URL(fileURLWithPath:path.hasPrefix("/") ? path : root.path + "/" + path).resolvingSymlinksInPath().path.precomposedStringWithCanonicalMapping.lowercased()
+    }
+    }
+        for path in Set(touched) {
+            guard let relative = inside(path,root) else { throw Problem("작업 공간 밖의 경로입니다: \(path.prefix(150))") }
+            guard !linked(relative,root) else { throw Problem("심볼릭 링크를 거쳐 파일을 수정할 수 없습니다: \(relative.prefix(150))") }
+        }
+        var files = [String:String]()
+            guard let text = try? String(contentsOf:target(change.path,root),encoding:.utf8) else { throw Problem("허용하지 않는 경로이거나 텍스트가 아닌 파일입니다: \(change.path.prefix(150))") }
+            files[change.path] = text
+        }
+        guard files.count <= 100, files.values.reduce(0, { $0 + $1.utf8.count }) <= 4_000_000 else { throw Problem("적용할 파일이 없거나 변경 범위가 너무 큽니다.") }
+        return files
+    }
+        try validate(root)
+        }
+    }
+    }
+    static func environmentContext(_ root:URL) throws -> (text:String, unit:String) {
+        guard try git(root,["rev-parse","--show-prefix"]) == "\n" else { throw Problem("Git 저장소의 최상위 폴더를 선택해 주세요.") }
+        let markers: Set<String> = ["gradlew","mvnw","yarn.lock","pnpm-lock.yaml","package-lock.json","bun.lock","bun.lockb","uv.lock","poetry.lock","cargo.lock","gemfile.lock","composer.lock"]
+        let manifests: Set<String> = ["build.gradle","build.gradle.kts","settings.gradle","settings.gradle.kts","pom.xml","package.json","pnpm-workspace.yaml","pyproject.toml","requirements.txt","pytest.ini","tox.ini","go.mod","cargo.toml","package.swift","gemfile","composer.json","makefile","rakefile","readme.md","readme","build.sh","test.sh","start.sh","run.sh","jest.config.js","jest.config.ts","vitest.config.ts","vite.config.ts","vite.config.js"]
+        let configs: Set<String> = ["application.yml","application.yaml","application.properties","application-local.yml","application-local.yaml","application-local.properties"]
+        let files = try git(root,["ls-files","-z","--cached","--others","--exclude-standard"]).split(separator:"\u{0}").map(String.init)
+        var result = "프로젝트 설정 파일\n", snippets = "", unit = ""
+        var wrapper = false, gradleTests = false
+        let makeTargets = ["test-unit","unit-test","test_unit","unit_test","unittest","unit","test"]
+        for path in files.sorted(by:{ $0.utf8.count < $1.utf8.count }) {
+            let name = (path as NSString).lastPathComponent.lowercased()
+            guard markers.contains(name) || manifests.contains(name) || configs.contains(name) || name.hasSuffix(".csproj") || name.hasSuffix(".sln"),
+                  let url = try? target(path,root), let info = try? url.resourceValues(forKeys:[.isRegularFileKey,.fileSizeKey]), info.isRegularFile == true else { continue }
+            if result.utf8.count + path.utf8.count > 6000 { break }
+            result += path + "\n"
+            if path == "gradlew" { wrapper = true }
+            guard !markers.contains(name), !name.hasSuffix(".sln"), snippets.utf8.count < 36000,
+                  (info.fileSize ?? Int.max) < 300_000, let text = try? String(contentsOf:url,encoding:.utf8), !text.contains("PRIVATE KEY-----") else { continue }
+            var clean = redacted(text)
+            if path == "Makefile" || path == "makefile" {
+                let targets = clean.split(separator:"\n").compactMap { line -> String? in
+                    guard let colon = line.firstIndex(of:":"), !line[colon...].hasPrefix(":=") else { return nil }
+                    return String(line[..<colon]).trimmingCharacters(in:.whitespaces)
+                }
+                if let target = makeTargets.first(where:targets.contains) { unit = "make " + target }
+            } else if path == "build.gradle" || path == "build.gradle.kts" {
+                gradleTests = clean.range(of:#"testImplementation|useJUnitPlatform|tasks\.test|jacocoTestReport"#,options:.regularExpression) != nil
+            }
+            if configs.contains(name) {
+                guard let match = clean.range(of:#"(?im)^server(?:\.port|:\s*\n[ \t]+port)\s*[:=]\s*['"]?(?:\$\{[A-Z_]+:)?[0-9]{1,5}\b"#,options:.regularExpression) else { continue }
+                clean = String(clean[match])
+            } else if name.hasPrefix("readme") || name.hasSuffix(".sh") {
+                clean = clean.split(separator:"\n").filter {
+                    $0.range(of:#"(?i)build|test|coverage|localhost|127\.0\.0\.1|gradle|mvn|npm|yarn|bun |make |cargo |swift |go run|python |uv |poetry |dotnet "#,options:.regularExpression) != nil
+                }.joined(separator:"\n")
+            }
+            if !clean.isEmpty { snippets += "\n--- \(path) ---\n" + String(decoding:clean.utf8.prefix(4000),as:UTF8.self) }
+        }
+        if unit.isEmpty && gradleTests { unit = wrapper ? "./gradlew test" : "gradle test" }
+        return (result + snippets, unit)
+    }
+    }
+        let new = try git(root,["ls-files","-z","--others","--exclude-standard"]).split(separator:"\u{0}").map(String.init)
+        let tracked = try git(root,["ls-files","-z","--cached"]).split(separator:"\u{0}").map(String.init)
+        let extensions = Set("swift go java kt py js jsx ts tsx sql cs rb php prisma cpp h rs vue html css".split(separator:" ").map(String.init))
+        func priority(_ path:String) -> Int {
+            let name = (path as NSString).lastPathComponent.lowercased()
+            if ["orch.postman_collection.json", "orch.spec.ts"].contains(name) { return 0 }
+            if changed.contains(path) { return 1 }
+            if hints.localizedCaseInsensitiveContains(name) { return 1 }
+            if guides.contains(name) { return 2 }
+            if ["router","controller","service","handler","routes","main","app"].contains(where:name.contains) { return 3 }
+            return path.lowercased().contains("test") ? 5 : 4
+        }
+        for path in snippets.prefix(60) {
+            guard let url = try? target(path,root), let info = try? url.resourceValues(forKeys:[.isRegularFileKey,.fileSizeKey]), info.isRegularFile == true, (info.fileSize ?? Int.max) < 300_000,
+                  let text = try? String(contentsOf:url,encoding:.utf8), !text.contains("PRIVATE KEY-----") else { continue }
+            let clean = redacted(text)
+                originals[path] = text
+            }
+        }
+        return (result,originals)
+    }
+        try validate(root)
+        var missing = Set(signatures.compactMap { signature in
+        })
+        guard !missing.isEmpty else { throw Problem("상세 설계에서 구현할 함수 이름을 확인해 주세요.") }
+                  let url = try? target(path,root), let size = try? url.resourceValues(forKeys:[.fileSizeKey]).fileSize, size <= 4_000_000,
+                  let source = try? String(contentsOf:url,encoding:.utf8) else { continue }
+        }
+        return missing.sorted()
+    }
+        try validate(root)
+        let args = ["diff","--no-ext-diff","--no-textconv","--no-color"]
+        let files = try git(root,["ls-files","--others","--exclude-standard","-z"]).split(separator:"\u{0}")
+        for path in files.prefix(100) {
+            if text.utf8.count > 300_000 { break }
+            if (try? target(String(path),root)) == nil { text += "\n새 파일 · \(path) (내용 생략)\n"; continue }
+            text += try git(root,args + ["--no-index","--","/dev/null",String(path)],limit:300_000-text.utf8.count)
+        }
+        if files.count > 100 || text.utf8.count > 300_000 { text += "\n일부 변경 내용만 표시합니다. 전체 내용은 작업 폴더에서 확인하세요." }
+        return text
+    }
+}
+
+#if WORKTREE_CHECK
+@main private enum WorktreeCheck {
+        let fm = FileManager.default, project = UUID().uuidString, id = UUID()
+        let source = Worktree.home.appendingPathComponent("test source")
+        try fm.createDirectory(at:source,withIntermediateDirectories:true)
+        func git(_ args:String...) throws {
+            let p = Process(); p.executableURL = URL(fileURLWithPath:"/usr/bin/git"); p.arguments = ["-C",source.path,"-c","core.hooksPath=/dev/null","-c","user.name=Test","-c","user.email=test@example.com"] + args
+            try p.run(); p.waitUntilExit(); precondition(p.terminationStatus == 0)
+        }
+        try git("init","-q")
+        try "sample\npassword = abc".write(to:source.appendingPathComponent("main.swift"),atomically:true,encoding:.utf8)
+        try git("add","main.swift"); try git("commit","-qm","initial")
+        try fm.createDirectory(at:source.appendingPathComponent("api"),withIntermediateDirectories:true)
+        for (path,text) in ["api/build.gradle.kts":"jacocoTestReport\npassword=hidden","api/application.yml":"server:\n  port: 8081\nother: hidden","gradlew":"hidden","README.md":"./gradlew test\nhidden"] {
+            try text.write(to:source.appendingPathComponent(path),atomically:true,encoding:.utf8)
+        }
+        try fm.createSymbolicLink(at:source.appendingPathComponent("test.sh"),withDestinationURL:source.appendingPathComponent("main.swift"))
+        try (String(repeating:"# comment\n",count:500) + "test: hooks\n\t@go test ./...\n").write(to:source.appendingPathComponent("Makefile"),atomically:true,encoding:.utf8)
+        let (environment,unit) = try Worktree.environmentContext(source)
+        precondition(unit == "make test")
+        precondition(["api/build.gradle.kts","jacocoTestReport","port: 8081","./gradlew test"].allSatisfy(environment.contains))
+        precondition(!["main.swift","test.sh","hidden","sample"].contains(where:environment.contains))
+        ProjectConfig(path:source.path,build:"build").save(project)
+        precondition(ProjectConfig.names.contains(project) && ProjectConfig.load(project).build == "build")
+        precondition(root.path == again.path)
+        let snapshot = try Worktree.context(root), context = snapshot.text
+        precondition(context.contains("sample") && !context.contains("abc"))
+        precondition(snapshot.originals["main.swift"] == nil)
+        do { try Worktree.apply(["main.swift":"truncated"],root:root,originals:snapshot.originals); fatalError("redacted file") } catch {}
+        try Worktree.apply(["main.swift":"changed\n","foo/bar.ts":"added\n","orch.postman_collection.json":"collection-test-marker", "orch.spec.ts":"playwright-test-marker"],root:root,originals:["main.swift":"sample\npassword = abc"])
+        let repair = try Worktree.context(root).text
+        precondition(repair.contains("changed") && repair.contains("added") && repair.contains("collection-test-marker") && repair.contains("playwright-test-marker"))
+        let missing = try Worktree.verifyFunctions(["changed()", "absent(arg)"],root:root)
+        precondition(missing == ["absent"])
+        let changes = try Worktree.diff(root), original = try String(contentsOf:source.appendingPathComponent("main.swift"),encoding:.utf8)
+        precondition(changes.contains("+changed") && changes.contains("+added") && original.hasPrefix("sample"))
+        try fm.createSymbolicLink(at:root.appendingPathComponent("link"),withDestinationURL:source)
+            do { try Worktree.apply([path:"invalid","safe.txt":"invalid"],root:root); fatalError(path) } catch {}
+        }
+        precondition(!fm.fileExists(atPath:root.appendingPathComponent("safe.txt").path))
+        do { try Worktree.apply(["other":"invalid"],root:source); fatalError("wrong root") } catch {}
+        print("Project settings, isolated branch, reuse, source filters, tracked/untracked diff and path guards passed")
+    }
+}
+#endif

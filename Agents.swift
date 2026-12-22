@@ -1,0 +1,642 @@
+import SwiftUI
+
+private let tools = ["Claude Code", "Codex", "Gemini"]
+private let efforts = ["Minimal", "Low", "Medium", "High", "XHigh", "Max"]
+private struct Account: Identifiable, Codable, Equatable {
+    var id = UUID()
+    var name = "", api = true, server = "", allowed = ["Claude Code"]
+    var models: [String:[String]] = [:]
+    var error = ""
+    var origin: String { "agent:\(id)" }
+    var method: String { api ? "API 키" : "Claude 구독" }
+    var destination: String { server.isEmpty ? allowed.joined(separator: ",") : server }
+    var available: [String] { allowed.filter { models[$0]?.isEmpty == false } }
+    func checked(_ secret: String = "") async -> Self {
+        var result = self
+        result.models = [:]; result.error = ""
+        do {
+            if api {
+                try AgentAPI.validate(server: server)
+                let saved = secret.isEmpty ? try await Login.loadDetached(origin: origin) : nil
+                guard !secret.isEmpty || saved?.username == destination else {
+                    result.error = "수정에서 API 키를 다시 입력해 주세요."; return result
+                }
+                for cli in allowed {
+                    do { result.models[cli] = try await AgentAPI.models(cli:cli, server:server, key:saved?.password ?? secret) }
+                    catch { result.error += "\(cli): \(error.localizedDescription)\n" }
+                }
+                result.error = result.error.trimmingCharacters(in:.newlines)
+        } catch { result.error = error.localizedDescription }
+        return result
+    }
+}
+private struct Assignment: Codable, Equatable {
+    var account: UUID?
+    var cli = "", model = "", effort = ""
+}
+private struct Settings: Codable, Equatable {
+    static let storage = "orch.agents.v1"
+    var accounts: [Account] = []
+    var rows = Array(repeating:Assignment(), count:7)
+    // 기존 설정 파일에는 프리셋이 없습니다.
+    var presets: [String:[Assignment]]?
+    mutating func applyPreset(_ name: String) -> [String] {
+        guard let saved = presets?[name], saved.count == rows.count else { return Array(stages.prefix(7)) }
+        let missing = saved.indices.filter { i in
+            let row = saved[i]
+            guard let id = row.account else { return false }
+            guard let a = accounts.first(where: { $0.id == id }), !a.available.isEmpty, row.cli.isEmpty || a.available.contains(row.cli) else { return true }
+            return !row.model.isEmpty && a.models[row.cli]?.contains(row.model) != true
+        }
+        if missing.isEmpty { rows = saved }
+        return missing.map { stages[$0] }
+    }
+    // 끌어온 계정이 놓은 카드의 자리를 차지합니다.
+    mutating func move(_ id: UUID, onto target: UUID) {
+        guard let from = accounts.firstIndex(where:{ $0.id == id }), let to = accounts.firstIndex(where:{ $0.id == target }), from != to else { return }
+        accounts.move(fromOffsets:[from], toOffset: to > from ? to + 1 : to)
+    }
+    mutating func update(_ item: Account, delete: Bool = false) {
+        if delete { accounts.removeAll { $0.id == item.id } }
+        else if let i = accounts.firstIndex(where: { $0.id == item.id }) { accounts[i] = item }
+        else { accounts.append(item) }
+        for i in rows.indices where rows[i].account == item.id {
+            let row = rows[i]
+            if delete || item.available.isEmpty { rows[i] = Assignment() }
+            else if !item.available.contains(row.cli) { rows[i] = Assignment(account:item.id) }
+            else if item.models[row.cli]?.contains(row.model) != true { rows[i] = Assignment(account:item.id,cli:row.cli) }
+        }
+    }
+}
+struct AgentSettings: View {
+    let close: () -> Void
+    let featuresLocked: Bool
+    let applyGates: ([Bool]) -> Void
+    @State private var gates = savedGates(UserDefaults.standard.array(forKey:gatesKey))
+    @State private var sourceStart = UserDefaults.standard.string(forKey:sourceStartKey) ?? ""
+    @State private var config = restore(Settings.self,key:Settings.storage).value ?? Settings()
+    @State private var locked = restore(Settings.self,key:Settings.storage).failed
+    @State private var editing: Account?
+    @State private var checking: UUID?
+    private var accounts: Bool { category == "계정 연결" }
+    @State private var preset = ""
+    @State private var draftName = ""
+    @State private var savingPreset = false
+    @State private var deletingPreset = false
+    @State private var missing: [String] = []
+    private var ready: [Account] { config.accounts.filter { !$0.available.isEmpty } }
+    var body: some View {
+        VStack(alignment:.leading, spacing:0) {
+            HStack {
+                VStack(alignment:.leading,spacing:3) { Text("설정").font(.title2.bold()); Text("설정은 자동으로 저장되며 모든 프로젝트에 적용됩니다.").font(.callout) }; Spacer()
+            }.padding(.horizontal,24).padding(.vertical,18)
+            Divider()
+            HStack(spacing:0) {
+                VStack(alignment:.leading,spacing:4) {
+                    ForEach(categories,id:\.0) { name,icon in
+                        Button { category = name } label: {
+                        }.buttonStyle(.plain)
+                    }
+                    Spacer()
+                }.padding(16).frame(width:190).background(mist)
+                Divider()
+                VStack(alignment:.leading,spacing:18) {
+                }.padding(24).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
+            }
+        }.frame(width:1150,height:660).controlSize(.large)
+        .onChange(of:config) { _, value in
+            if !locked, let data = try? JSONEncoder().encode(value) { UserDefaults.standard.set(data,forKey:Settings.storage) }
+        }
+        .onChange(of:gates) { _, value in applyGates(value) }
+        .onChange(of:sourceStart) { _, value in UserDefaults.standard.set(value,forKey:sourceStartKey) }
+        .sheet(item:$editing) { item in
+            AccountEditor(original:item, config:$config) { editing = nil }
+        }
+    }
+    private var approval: some View {
+        VStack(alignment:.leading,spacing:14) {
+            Text("승인 설정").font(.title3.bold())
+            Text("직접 승인할 단계를 선택하세요. 선택하지 않은 단계는 Orch가 자동으로 승인합니다.")
+        }
+    }
+    private var environment: some View {
+        VStack(alignment:.leading,spacing:14) {
+            Text("환경 변수").font(.title3.bold())
+                variable("소스 폴더 기본 시작 위치","프로젝트에 소스 폴더를 연결할 때 폴더 선택 창이 처음 열리는 위치입니다. 비워 두면 홈 폴더에서 시작합니다.") {
+                    HStack {
+                        Button("기본값") { sourceStart = "" }.disabled(sourceStart.isEmpty)
+                    if !sourceStart.isEmpty && startFolder(sourceStart,home:"").isEmpty { Text("존재하는 폴더가 아닙니다. 폴더 선택 창은 홈 폴더에서 시작합니다.").foregroundStyle(.red) }
+                }
+        }
+    }
+    private func variable<Field: View>(_ name:String,_ detail:String,@ViewBuilder field:() -> Field) -> some View {
+        VStack(alignment:.leading,spacing:8) { Text(name).bold(); Text(detail).font(.callout); field() }
+            .frame(maxWidth:.infinity,alignment:.leading).padding(20).panel()
+    }
+    @ViewBuilder private var agents: some View {
+            HStack {
+                Text(accounts ? "계정 연결" : "단계별 설정").font(.title3.bold()); Spacer()
+                else { presetBar.disabled(checking != nil) }
+            }
+            ScrollView {
+                if accounts {
+                    if config.accounts.isEmpty { Text("계정을 추가한 뒤 연결을 확인해 주세요.").padding(32) }
+                    ForEach(config.accounts) { account in
+                        card(account)
+                            .draggable(account.id.uuidString)
+                            .dropDestination(for:String.self) { ids, _ in
+                                guard checking == nil, let id = ids.first.flatMap(UUID.init(uuidString:)) else { return false }
+                                config.move(id, onto:account.id); return true
+                            }
+                    }
+                } else if ready.isEmpty {
+                    HStack(alignment:.center,spacing:16) {
+                        Text("먼저 사용할 계정의 연결을 확인해 주세요.")
+                    }.frame(maxWidth:.infinity).padding(24).panel()
+                } else { table }
+            }
+            if locked { HStack {
+                Text("저장된 에이전트 설정을 읽지 못해 원본을 백업했습니다. 지금 값은 기본값이며 저장되지 않습니다.").foregroundStyle(.red); Spacer()
+            } }
+    }
+    private var presetBar: some View {
+        let names = (config.presets ?? [:]).keys.sorted()
+        let matches = config.presets?[preset] == config.rows
+        return HStack(spacing:8) {
+            if !names.isEmpty {
+                Button(matches ? "적용됨" : "적용") { missing = config.applyPreset(preset) }
+                    .disabled(preset.isEmpty || matches)
+                Button { deletingPreset = true } label: { Image(systemName:"trash") }
+                    .help("프리셋 삭제").accessibilityLabel("프리셋 삭제").disabled(preset.isEmpty)
+            }
+                .sheet(isPresented:$savingPreset) { presetEditor }
+    }
+    private var presetEditor: some View {
+        let name = draftName.trimmingCharacters(in:.whitespacesAndNewlines)
+        let exists = config.presets?[name] != nil
+        return VStack(alignment:.leading,spacing:16) {
+            Text("프리셋 저장").font(.title3.bold())
+            Text(exists ? "‘\(name)’에 저장된 설정을 현재 설정으로 덮어씁니다." : "계정, CLI, 모델, 추론 강도를 7개 단계 모두 저장합니다.").foregroundStyle(exists ? amber : ink)
+            HStack {
+                Spacer(); Button("취소") { savingPreset = false }.keyboardShortcut(.cancelAction)
+                Button(exists ? "덮어쓰기" : "저장") {
+                    if config.presets == nil { config.presets = [:] }
+                    config.presets?[name] = config.rows
+                    preset = name; savingPreset = false
+            }
+    }
+    private func card(_ item: Account) -> some View {
+        let busy = checking == item.id
+        let status = busy ? "확인 중" : !item.error.isEmpty ? (item.available.isEmpty ? "연결 실패" : "일부 연결됨") : item.available.isEmpty ? "확인 전" : "연결됨"
+        let color = busy ? purple : !item.error.isEmpty ? amber : item.available.isEmpty ? ink : green
+        return VStack(alignment:.leading,spacing:0) {
+            HStack(spacing:12) {
+                Image(systemName:"line.3.horizontal").foregroundStyle(ink.opacity(0.4)).help("끌어서 순서 변경")
+                Image(systemName:item.api ? "key.fill" : "person.fill")
+                    .font(.title3).foregroundStyle(purple).frame(width:40,height:40)
+                    .background(purple.opacity(0.09),in:RoundedRectangle(cornerRadius:11))
+                VStack(alignment:.leading,spacing:4) {
+                    HStack(spacing:10) {
+                        Text(item.name).font(.system(size:16,weight:.semibold)).lineLimit(1).help(item.name)
+                        HStack(spacing:5) {
+                            Circle().fill(color).frame(width:6,height:6)
+                            Text(status).font(.callout.weight(.medium))
+                        }.foregroundStyle(color).padding(.horizontal,8).padding(.vertical,3)
+                            .background(color.opacity(0.09),in:Capsule()).fixedSize()
+                    }
+                    Text(item.method + (item.server.isEmpty ? "" : "  ·  " + item.server))
+                        .font(.callout).lineLimit(1).help(item.server).textSelection(.enabled)
+                }
+                Spacer()
+                HStack(spacing:10) {
+                    Button { editing = item } label: { Label("수정",systemImage:"pencil") }
+                    Button {
+                        checking = item.id
+                        Task { let result = await item.checked(); config.update(result); checking = nil }
+                    } label: { Label("연결 확인",systemImage:"arrow.clockwise") }
+            }.padding(.vertical,16)
+            Divider()
+            if item.api && !busy && editing == nil {
+                AccountUsage(item:item)
+                Divider()
+            }
+            Catalog(item:item,compact:true).padding(.vertical,12)
+        }.padding(.horizontal,20).foregroundStyle(ink).panel().padding(2).padding(.bottom,8)
+    }
+    private var table: some View {
+        VStack(spacing:0) {
+            HStack {
+                Text("V-model 단계").frame(width:136,alignment:.leading)
+                Text("계정 · 결제 방식").frame(width:204,alignment:.leading)
+                Text("CLI").frame(width:142,alignment:.leading)
+                Text("모델").frame(maxWidth:.infinity,alignment:.leading)
+                Text("추론 강도").frame(width:116,alignment:.leading)
+            }.font(.callout.bold()).padding(12).background(mist)
+            ForEach(config.rows.indices,id:\.self) { i in
+                Divider(); row(i).padding(.horizontal,12).frame(height:49)
+            }
+        }.panel().disabled(checking != nil)
+    }
+    private func row(_ i:Int) -> some View {
+        let r = config.rows[i], account = ready.first { $0.id == r.account }
+        return HStack {
+            HStack { Text("0\(i+1)").foregroundStyle(purple); Text(stages[i]).bold() }.frame(width:136,alignment:.leading)
+            StageSelect(title:"계정",value:r.account?.uuidString ?? "",options:[""] + ready.map { $0.id.uuidString },label:{ id in
+                guard let a = ready.first(where:{ $0.id.uuidString == id }) else { return "계정 선택" }
+                return "\(a.name) · \(a.method)"
+            }) { id in
+                config.rows[i] = Assignment(account:UUID(uuidString:id))
+            }.frame(width:204)
+            StageSelect(title:"CLI",value:r.cli,options:account?.available ?? []) { cli in
+                config.rows[i] = Assignment(account:r.account,cli:cli)
+            }.frame(width:142)
+                config.rows[i] = Assignment(account:r.account,cli:r.cli,model:$0)
+            }
+            StageSelect(title:"추론 강도",value:r.effort,options:r.model.isEmpty ? [] : efforts) {
+                config.rows[i].effort = $0
+            }.frame(width:116)
+        }
+    }
+}
+
+    let name = id.split(separator:"/").last.map(String.init) ?? id
+    let parts = name.split(separator:"-").map(String.init)
+    return parts.map { word in
+        switch word.lowercased() {
+        case "gpt": return "GPT"
+        case "claude","opus","haiku","sonnet","fable","codex","gemini": return word.capitalized
+        default: return word
+        }
+    }.joined(separator:" ")
+}
+private func family(_ id:String) -> String {
+    let words = modelLabel(id).split(separator:" ")
+    for name in ["Opus","Sonnet","Haiku","Fable","GPT","Codex","Gemini"] where words.contains(Substring(name)) { return name }
+    return "기타"
+}
+private func sortedModels(_ ids:[String]) -> [String] {
+    let order = ["Opus","Sonnet","Haiku","Fable","GPT","Codex","Gemini","기타"]
+    let entries = ids.map { id in
+        let label = modelLabel(id)
+        let version = label.split(whereSeparator:{ !$0.isNumber }).compactMap { Int($0) }
+        return (id:id, rank:order.firstIndex(of:family(id)) ?? order.count, version:version)
+    }
+    return entries.sorted { a,b in
+        if a.rank != b.rank { return a.rank < b.rank }
+        if a.version != b.version { return b.version.lexicographicallyPrecedes(a.version) }
+        return a.id < b.id
+    }.map(\.id)
+}
+private struct StageSelect: View {
+    let title: String
+    let value: String
+    let options: [String]
+    var label: (String) -> String = { $0 }
+    var grouped = false
+    let select: (String) -> Void
+    @State private var open = false
+    @State private var query = ""
+    @State private var cursor = 0
+    @FocusState private var focused: Bool
+    @FocusState private var listFocused: Bool
+    private var searchable: Bool { grouped || options.count > 8 }
+    private func display(_ id:String) -> String {
+        let text = label(id)
+        return grouped && options.contains(where:{ $0 != id && label($0) == text }) ? id : text
+    }
+    var body: some View {
+        Button {
+            query = ""; open = true
+        } label: {
+            HStack(spacing:6) {
+                Text(value.isEmpty ? (title == "계정" ? "계정 선택" : "선택") : display(value)).lineLimit(1)
+                Spacer(minLength:0)
+                Image(systemName:"chevron.down").font(.system(size:10,weight:.semibold))
+            }.padding(.horizontal,10).frame(maxWidth:.infinity,minHeight:32)
+                .foregroundStyle(options.isEmpty ? ink.opacity(0.48) : ink)
+                .background(options.isEmpty ? mist : Color.white,in:RoundedRectangle(cornerRadius:7))
+                .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(open ? purple : ink.opacity(0.23)))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).disabled(options.isEmpty).accessibilityLabel(title).accessibilityValue(display(value))
+            .help(grouped && !value.isEmpty ? value : title)
+            .popover(isPresented:$open) { menu }
+    }
+    private var menu: some View {
+        let sorted = grouped ? sortedModels(options) : options
+        let items = sorted.filter { query.isEmpty || label($0).localizedCaseInsensitiveContains(query) || (grouped && $0.localizedCaseInsensitiveContains(query)) }
+        let groups = grouped ? Set(items.map(family)).count : 0
+        return VStack(spacing:0) {
+            if searchable {
+                HStack {
+                    Image(systemName:"magnifyingglass")
+                    TextField("\(title) 검색",text:$query).textFieldStyle(.plain).focused($focused)
+                        .onSubmit { if items.indices.contains(cursor) { choose(items[cursor]) } }
+                }.padding(12)
+                Divider()
+            }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing:0) {
+                        if items.isEmpty { Text("검색 결과가 없습니다.").padding(14) }
+                        ForEach(items.indices,id:\.self) { i in
+                            let id = items[i]
+                            if grouped && (i == 0 || family(items[i-1]) != family(id)) {
+                                Text(family(id).uppercased()).font(.caption.bold()).foregroundStyle(purple)
+                                    .padding(.leading,10).frame(maxWidth:.infinity,minHeight:27,alignment:.leading)
+                            }
+                            Button { choose(id) } label: {
+                                HStack {
+                                    Text(display(id)).lineLimit(1); Spacer()
+                                    if id == value { Image(systemName:"checkmark").foregroundStyle(purple) }
+                                }.padding(.horizontal,10).frame(height:32).contentShape(Rectangle())
+                                    .background(id == value ? purple.opacity(0.12) : cursor == i ? mist : .clear,in:RoundedRectangle(cornerRadius:6))
+                            }.buttonStyle(.plain).id(i).help(grouped ? id : label(id))
+                                .onHover { if $0 { cursor = i } }
+                        }
+                    }.padding(6)
+                }.frame(height:CGFloat(min(360,max(56,items.count*32 + groups*27 + 12))))
+                    .onAppear { cursor = items.firstIndex(of:value) ?? 0; if searchable { focused = true } else { listFocused = true }; proxy.scrollTo(cursor) }
+                    .onChange(of:query) { _,_ in cursor = 0; proxy.scrollTo(0,anchor:.top) }
+                    .onChange(of:cursor) { _,i in proxy.scrollTo(i) }
+            }
+        }.frame(width:grouped ? 300 : title == "계정" ? 260 : 170).foregroundStyle(ink).background(.white)
+            .focusable(!searchable).focused($listFocused)
+            .onKeyPress(.downArrow) { cursor = max(0,min(items.count-1,cursor+1)); return .handled }
+            .onKeyPress(.upArrow) { cursor = max(0,cursor-1); return .handled }
+            .onKeyPress(.return) { if items.indices.contains(cursor) { choose(items[cursor]) }; return .handled }
+            .onKeyPress(.escape) { open = false; return .handled }
+    }
+    private func choose(_ id:String) {
+        open = false
+        if id != value { select(id) }
+    }
+}
+
+private struct AccountUsage: View {
+    let item: Account
+    @State private var usage: [AgentAPI.Usage] = []
+    @State private var error = ""
+    @State private var refresh = 0
+    @State private var loading = false
+    var body: some View {
+        HStack(spacing:16) {
+            if item.server.isEmpty {
+                Text("사용량은 해당 서비스의 결제 페이지에서 확인해 주세요.")
+            } else {
+                else if !error.isEmpty { Text(error) }
+                else {
+                    ForEach(usage,id:\.label) { value in
+                        Text(value.label).fontWeight(.medium)
+                        Text(String(format:"$%.2f",value.spent) + (value.limit.map { String(format:" / $%.2f",$0) } ?? "")).bold()
+                        if let limit = value.limit, limit > 0 {
+                            let ratio = value.spent / limit
+                            Text(String(format:"%.1f%%",ratio * 100)).bold().foregroundStyle(ratio >= 0.9 ? amber : purple)
+                        }
+                    }
+                }
+                Spacer()
+                Button { refresh += 1 } label: { Label("사용량 새로고침",systemImage:"arrow.clockwise") }
+                    .buttonStyle(.plain).foregroundStyle(purple).disabled(loading)
+            }
+        }.font(.callout).frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,12)
+        .task(id:refresh) {
+            guard !item.server.isEmpty else { return }
+            loading = true; error = ""
+            defer { loading = false }
+            do {
+                guard let saved = try await Login.loadDetached(origin:item.origin), saved.username == item.destination else {
+                    error = "저장한 API 키를 확인해 주세요."; return
+                }
+                usage = try await AgentAPI.usage(server:item.server,key:saved.password)
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+}
+
+private struct Catalog: View {
+    let item: Account
+    var compact = false
+    @State private var expanded = false
+    @State private var collapsed = Set<String>()
+    var body: some View {
+        VStack(alignment:.leading,spacing:16) {
+            if compact && !item.available.isEmpty {
+                Button { expanded.toggle() } label: {
+                    HStack(spacing:10) {
+                        Image(systemName:expanded ? "chevron.down" : "chevron.right").font(.caption.bold()).frame(width:12)
+                        Text("모델").bold()
+                        Text(item.available.map { "\($0) \(item.models[$0]?.count ?? 0)개" }.joined(separator:"  ·  ")).font(.callout)
+                        Spacer()
+                        Text(expanded ? "접기" : "펼치기").font(.callout).foregroundStyle(purple)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }
+            if !compact || expanded || item.available.isEmpty {
+                ForEach(item.allowed,id:\.self) { cli in
+                    let names = sortedModels(item.models[cli] ?? [])
+                    let hidden = collapsed.contains(cli)
+                    HStack(alignment:.top,spacing:12) {
+                        Button {
+                            if hidden { collapsed.remove(cli) } else { collapsed.insert(cli) }
+                        } label: {
+                            HStack(spacing:7) {
+                                Image(systemName:hidden ? "chevron.right" : "chevron.down")
+                                    .font(.system(size:10,weight:.semibold)).frame(width:11)
+                                Text(cli).font(.body.weight(.semibold))
+                                if !names.isEmpty {
+                                    Text("\(names.count)").font(.caption.bold()).foregroundStyle(purple)
+                                        .padding(.horizontal,6).padding(.vertical,2).background(purple.opacity(0.09),in:Capsule())
+                                }
+                            }.frame(width:134,height:26,alignment:.leading)
+                        }.buttonStyle(.plain).disabled(names.isEmpty).help(hidden ? "모델 펼치기" : "모델 접기")
+                        if !hidden && !names.isEmpty {
+                            LazyVGrid(columns:[GridItem(.adaptive(minimum:162),spacing:8)],spacing:7) {
+                                ForEach(names,id:\.self) { name in
+                                        .lineLimit(1).truncationMode(.middle).help(name).textSelection(.enabled)
+                                        .padding(.horizontal,9).frame(maxWidth:.infinity,minHeight:26,alignment:.leading)
+                                        .background(mist,in:RoundedRectangle(cornerRadius:6))
+                                }
+                            }
+                        } else { Spacer() }
+                    }
+                }
+            }
+            if !item.api && !item.available.isEmpty { Text(ClaudeSession.catalogNote).font(.caption) }
+            if !item.error.isEmpty { Text(item.error).foregroundStyle(.red) }
+            else if item.available.isEmpty { Text("연결을 확인하면 모델 목록이 여기에 표시됩니다.").font(.callout) }
+        }
+    }
+}
+private struct AccountEditor: View {
+    let original: Account
+    @Binding var config: Settings
+    let close: () -> Void
+    @State private var draft: Account
+    @State private var secret = ""
+    @State private var message = ""
+    @State private var busy = false
+    @State private var confirming = false
+    init(original: Account, config: Binding<Settings>, close: @escaping () -> Void) {
+        self.original = original; _config = config; self.close = close; _draft = State(initialValue:original)
+    }
+    private var existing: Bool { config.accounts.contains { $0.id == original.id } }
+    private var reuse: Bool { existing && original.api && draft.destination == original.destination }
+    private var affected: String {
+        config.rows.indices.filter { config.rows[$0].account == original.id }.map { stages[$0] }.joined(separator:", ")
+    }
+    private var valid: Bool {
+        !draft.allowed.isEmpty && (!draft.api || ((!secret.isEmpty || reuse) && (!draft.server.isEmpty || draft.allowed.count == 1)))
+    }
+    private func invalidate() { draft.models = [:]; draft.error = ""; message = "" }
+    var body: some View {
+        VStack(alignment:.leading,spacing:16) {
+            Text(existing ? "연결 수정" : "계정 추가").font(.title2.bold())
+            ScrollView {
+                VStack(alignment:.leading,spacing:12) {
+                        draft.allowed = [tools[0]]; draft.server = ""; secret = ""; invalidate()
+                    }
+                    if draft.api { apiFields } else {
+                        Text("이 Mac에서 Claude Code에 로그인한 구독 계정을 사용합니다.")
+                        Button("Claude 로그인") {
+                            busy = true; invalidate()
+                            Task {
+                                do { try await ClaudeSession.login(); message = "터미널에서 로그인을 마친 뒤 연결을 확인해 주세요." }
+                                catch { message = error.localizedDescription }
+                                busy = false
+                            }
+                        }
+                    }
+                    Divider()
+                    HStack {
+                        Button(busy ? "확인 중…" : "연결 확인") {
+                            busy = true; message = ""
+                            Task { draft = await draft.checked(secret); busy = false }
+                        }.disabled(!valid)
+                        if !draft.available.isEmpty { Text(draft.error.isEmpty ? "연결 확인 완료" : "일부 CLI만 연결됨").foregroundStyle(green) }
+                    }
+                    Catalog(item:draft)
+                }.padding(4).frame(maxWidth:.infinity,alignment:.leading)
+            }
+            if !message.isEmpty { Text(message).foregroundStyle(ink) }
+            Divider()
+            HStack {
+                Spacer(); Button("취소",action:close).keyboardShortcut(.cancelAction)
+            }
+        }
+    }
+    private var apiFields: some View {
+        Group {
+            Text("API 키").bold()
+            Text("서버 주소 (선택)").bold()
+            Text("사용할 CLI").bold()
+            if draft.server.isEmpty {
+            } else {
+                    Toggle(cli,isOn:Binding(get:{ draft.allowed.contains(cli) },set:{ on in
+                        if on { draft.allowed.append(cli) } else { draft.allowed.removeAll { $0 == cli } }; invalidate()
+                } }
+            }
+        }
+    }
+    private func save() {
+        draft.name = draft.name.trimmingCharacters(in:.whitespacesAndNewlines)
+        if config.accounts.contains(where:{ $0.id != draft.id && ($0.name == draft.name || (!$0.api && !draft.api)) }) {
+            message = "이미 등록한 계정 이름이거나 Claude 구독 계정이 연결되어 있습니다."; return
+        }
+        do {
+            if draft.api {
+                try AgentAPI.validate(server:draft.server)
+                if !secret.isEmpty { try Login(username:draft.destination,password:secret).save(origin:draft.origin) }
+            } else if existing && original.api { try Login.remove(origin:original.origin) }
+            config.update(draft); close()
+        } catch { message = error.localizedDescription }
+    }
+}
+#if AGENT_CHECK
+@main enum AgentCheck {
+    static func main() throws {
+        let models = ["gw/opus-5.9","gw/opus-5.10","gw/opus-5","gw/sonnet-6","gw/gpt-1.1-sample-model-small","gw/gpt-1.3-sample-model-large"]
+        precondition(sortedModels(models) == [models[1],models[0],models[2],models[3],models[5],models[4]])
+        precondition(modelLabel(models[0]) == "Opus 5.9")
+        var s = Settings(), a = Account(), b = Account()
+        a.models = [tools[0]:["test"]]; b.models = a.models
+        s.update(a); s.update(b)
+        s.rows[0] = Assignment(account:a.id)
+        s.presets = ["partial":s.rows]
+        s.update(a)
+        precondition(s.rows[0].account == a.id && s.applyPreset("partial").isEmpty)
+        s.presets = nil
+        s.move(b.id, onto:a.id); precondition(s.accounts.map(\.id) == [b.id,a.id])
+        s.move(b.id, onto:a.id); precondition(s.accounts.map(\.id) == [a.id,b.id])
+        s.move(a.id, onto:a.id); precondition(s.accounts.map(\.id) == [a.id,b.id])
+        s.rows[0] = Assignment(account:a.id,cli:tools[0],model:"test",effort:"High")
+        s.rows[1] = s.rows[0]; s.rows[1].account = b.id
+        let restored = try JSONDecoder().decode(Settings.self,from:JSONEncoder().encode(s))
+        precondition(restored == s)
+        s.presets = ["개발":s.rows]
+        s.rows[0] = Assignment()
+        var loaded = try JSONDecoder().decode(Settings.self,from:JSONEncoder().encode(s))
+        precondition(loaded.applyPreset("개발").isEmpty && loaded.rows == restored.rows)
+        loaded.accounts[0].models = [tools[0]:["other"]]
+        loaded.rows[1] = Assignment()
+        let before = loaded.rows
+        precondition(loaded.applyPreset("개발") == [stages[0]] && loaded.rows == before)
+        s.update(a,delete:true)
+        precondition(s.applyPreset("개발") == [stages[0]])
+        precondition(s.rows[0] == Assignment() && s.rows[1] == restored.rows[1] && s.accounts == [b])
+        b.models = [:]; s.update(b); precondition(s.rows[1] == Assignment())
+        let ev = AnalysisJob.events(cli:"Claude Code",raw:cc)
+        precondition(AnalysisJob.final(cc)?["result"] as? String == "안녕" && AnalysisJob.final(#"{"response":"ok"}"#)?["response"] as? String == "ok" && AnalysisJob.final("{\n\"response\":\"ok\"\n}")?["response"] as? String == "ok")
+        precondition(AnalysisJob.events(cli:"Codex",raw:cx).map(\.kind) == ["생각","응답"] && AnalysisJob.events(cli:"Gemini",raw:cc).isEmpty)
+        let long = String(repeating:"가",count:2000)
+        let tooling = [#"{"type":"system","subtype":"init","cwd":"/w"}"#,
+            #"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"Glob"}}}"#,
+            #"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"pa"}}}"#,
+            #"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Glob","input":{"pattern":"**/*.js"}}]}}"#,
+            #"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"/w/a.js\n/w/b.js"}]}}"#,
+            #"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"/w/src/a.js"}}]}}"#,
+            #"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t3","name":"Edit","input":{"file_path":"/w/src/a.js","old_string":"a - b","new_string":"a + b"}}]}}"#,
+            #"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":[{"type":"text","text":"1\tline"}]}]}}"#,
+            #"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t3","content":"updated"}]}}"#,
+            #"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t4","name":"Write","input":{"file_path":"/w/new.js","content":""# + long + #""}}]}}"#,
+            #"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t5","name":"Edit","input":{"file_path":"/etc/hosts","old_string":"x","new_string":"y"}}]}}"#,
+            #"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t5","is_error":true,"content":"denied"}]}}"#,
+            #"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t6","name":"Grep","input":{"pattern":"add","path":"/w/src"}}]}}"#,
+            #"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text"}}}"#,
+            #"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"{\"files\":{}}"}}}"#].joined(separator:"\n")
+        let tl = AnalysisJob.events(cli:"Claude Code",raw:tooling)
+        precondition(tl[0].title == "**/*.js" && tl[0].text == "/w/a.js\n/w/b.js" && tl[1].title == "src/a.js" && tl[1].text == "1\tline")
+        precondition(tl[2].title == "src/a.js" && tl[2].text == "a - b" && tl[2].detail == "a + b")
+        precondition(tl[3].title == "new.js" && tl[3].text.hasPrefix(String(long.prefix(1500))) && tl[3].text.hasSuffix("… (500자 생략)"))
+        precondition(tl[4].title == "/etc/hosts · 실패" && tl[4].text == "denied" && tl[4].detail.isEmpty)
+        precondition(tl[5].title == "add · src" && tl[5].text.isEmpty && tl[6].text == #"{"files":{}}"#)
+        precondition(AnalysisJob.events(cli:"Codex",raw:tooling).isEmpty && AnalysisJob.events(cli:"Gemini",raw:tooling).isEmpty)
+        var cj = AnalysisJob(agent:Analyst(account:UUID(),cli:"Claude Code",model:"m",effort:"High",server:"",api:false),stage:3)
+        let legacy = try JSONDecoder().decode(AnalysisJob.self,from:Data(#"{"id":"\#(UUID().uuidString)","agent":{"account":"\#(UUID().uuidString)","cli":"Claude Code","model":"m","effort":"High","server":"","api":false},"stage":3,"started":0,"owner":1}"#.utf8))
+    }
+}
+#endif
+
+struct Analyst: Codable, Equatable {
+    let account: UUID
+    let cli, model, effort, server: String
+    let api: Bool
+    var label: String { "\(cli) · \(modelLabel(model)) · \(effort)" }
+    static func current(_ stage:Int = 0) -> Analyst? {
+        guard let data = UserDefaults.standard.data(forKey:Settings.storage),
+              let config = try? JSONDecoder().decode(Settings.self,from:data), config.rows.indices.contains(stage) else { return nil }
+        let row = config.rows[stage]
+        guard
+              let a = config.accounts.first(where:{ $0.id == row.account }), a.available.contains(row.cli),
+              a.models[row.cli]?.contains(row.model) == true, efforts.contains(row.effort) else { return nil }
+        return Analyst(account:a.id,cli:row.cli,model:row.model,effort:row.effort,server:a.server,api:a.api)
+    }
+        guard Self.current(stage) == self else { throw PaneError("에이전트 설정이 바뀌었습니다. 다시 시작해 주세요.") }
+        var secret: String?
+        if api {
+            guard let login = try Login.load(origin:"agent:\(account)"), login.username == (server.isEmpty ? cli : server), !login.password.isEmpty else {
+                throw PaneError("계정 연결에서 API 키를 다시 확인해 주세요.")
+            }
+            secret = login.password
+        }
+    }
+}

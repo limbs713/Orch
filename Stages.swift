@@ -1,0 +1,246 @@
+import SwiftUI
+
+extension Workspace {
+    var pages: [String] {
+        switch selected {
+        case 1: return ["아키텍처","API 명세","이력"]
+        case 2: return ["호출 흐름","함수 설계","위험과 대응","이력"]
+        case 3: return ["구현 목록","이력"]
+        default: return ["검증 항목","실패 항목","이력"]
+        }
+    }
+    @ViewBuilder var stageContent: some View {
+        if tab == pages.count-1 { historyList }
+        else if f.requirements.isEmpty {
+            Text("요구사항을 정리하면 연결된 설계와 테스트 항목을 확인할 수 있습니다.").foregroundStyle(.secondary)
+        } else {
+            if selected > f.step { Label("미리 보기 · 현재 단계에서 승인하거나 결과를 기록할 수 있습니다.",systemImage:"eye").foregroundStyle(.secondary) }
+            if selected <= 2 {
+                design(selected,tab)
+            } else if selected == 3 { implementation }
+        }
+    }
+    var implementation: some View {
+        let plans = f.plans
+        return VStack(alignment:.leading,spacing:14) {
+            HStack {
+                Text("구현한 항목").font(.headline)
+                badge("\(f.completedTasks?.count ?? 0) / \(plans.count)",purple)
+            }
+            ForEach(plans.indices,id:\.self) { i in
+                let p = plans[i]
+                Divider()
+                Toggle(isOn:.constant(f.completedTasks?.contains(i) == true)) { HStack { badge(f.activeRequirementID(at:i),purple).fixedSize(); Text(p.name).bold() } }.toggleStyle(OrchToggle()).disabled(true)
+                Text(p.mitigation)
+            }
+            Divider()
+            Text("변경 내역").font(.headline)
+            Text(f.implementationNote ?? "아직 기록한 변경 내역이 없습니다.")
+        }
+    }
+    func checkList(_ level:Int,editable:Bool,failedOnly:Bool = false) -> some View {
+        let checks = f.checks(level).filter { !failedOnly || f.result($0.id) == "실패" }
+        let names = f.requirements.map(\.name)
+        return VStack(alignment:.leading,spacing:13) {
+            HStack {
+                Spacer(); badge(f.progress(level),purple)
+            }
+            if !failedOnly, let files = f.testFiles?[level], !files.isEmpty {
+                HStack {
+                    Text(files.joined(separator:"\n")).font(.callout)
+                }
+                if let log = f.executionLogs?[level] {
+                }
+            }
+            }
+            if level == 4 && !failedOnly { row("품질 검사",f.unitEvidence ?? "측정 기록 없음") }
+            ForEach(checks.indices,id:\.self) { i in
+                let check = checks[i]
+                if i == 0 || check.fr != checks[i-1].fr {
+                    Divider(); HStack { badge(f.activeRequirementID(at:check.fr),purple).fixedSize(); Text(names[check.fr]).bold() }
+                }
+                DisclosureGroup {
+                    VStack(alignment:.leading,spacing:8) {
+                        row("시작 조건",check.setup); row("수행 절차",check.action); row("확인할 내용",check.expected)
+                        if let observation = f.observations?[check.id] { row("실제 결과",observation) }
+                            ResultEntry { passed,text in
+                            }
+                        }
+                    }.padding(12).background(mist,in:RoundedRectangle(cornerRadius:8))
+                } label: {
+                    HStack {
+                        Text(check.id).font(.caption); badge(check.priority,purple)
+                    }
+            }
+        }
+    }
+    func resultBadge(_ id:String) -> some View {
+        let value = f.result(id)
+        return badge(value,value == "실패" ? .red : value == "통과" ? green : .gray)
+    }
+    @ViewBuilder var testControls: some View {
+        } else if f.testRoot == nil {
+            Spacer()
+        } else {
+            let passed = f.blocker == nil && f.testError == nil
+            Text(message).lineLimit(2).help(message)
+            Spacer()
+            if passed {
+            } else {
+            }
+        }
+    }
+    var stageFooter: some View {
+        HStack {
+            if f.failed {
+                Label("실패한 항목을 확인하고 원인을 분류하세요.",systemImage:"exclamationmark.triangle").foregroundStyle(.red)
+            } else if f.step == 7 {
+            } else {
+                Spacer()
+            }
+        }
+    }
+    var failureForm: some View {
+        let test = f.checks(f.step).first { f.result($0.id) == "실패" }
+        let log = f.executionLogs?[f.step].map { $0.split(whereSeparator:\.isNewline).suffix(8).joined(separator:"\n") }
+        return VStack(alignment:.leading,spacing:12) {
+            if let test { Text(test.id).font(.body); Text(test.title).bold() }
+            if let text = test.flatMap({ f.observations?[$0.id] }) ?? f.testError { Text(text) }
+            else if log?.isEmpty != false { Text("기록된 관찰 결과가 없습니다.") }
+            if let log, !log.isEmpty { Text(log).font(.caption).textSelection(.enabled) }
+            if let test {
+                if (f.retries?[test.id] ?? 0) >= 3 { Text("같은 항목이 세 번 이상 실패했습니다. 담당자와 원인을 검토한 뒤 조치 내용을 남겨 주세요.").foregroundStyle(amber) }
+            }
+        }
+    }
+    var retryTarget:Int { cause == 0 ? 3 : cause == 1 ? f.step : 6-f.step }
+}
+
+private struct ResultEntry: View {
+    let submit: (Bool,String) -> Void
+    @State private var observation = ""
+    var body: some View {
+        HStack {
+            HStack {
+            }.disabled(observation.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+        }
+    }
+}
+
+struct DraftReview: View {
+    @Environment(\.dismiss) private var dismiss
+    let feature: Feature
+    @State private var rows: [Requirement]
+    @State private var name = ""
+    @State private var detail = ""
+    @State private var setup = ""
+    @State private var action = ""
+    @State private var check = ""
+    }
+    var body: some View {
+        VStack(alignment:.leading,spacing:12) {
+            Text("요구사항과 사용자 시나리오 작성").font(.title2.bold())
+            HStack(alignment:.top,spacing:20) {
+                ScrollView {
+                    LazyVStack(alignment:.leading,spacing:10) {
+                        let lines = feature.spec.components(separatedBy:"\n").filter { !$0.trimmingCharacters(in:.whitespaces).isEmpty }
+                        ForEach(lines.indices,id:\.self) { i in
+                            Button { detail = lines[i]; if name.isEmpty { name = feature.title } } label: {
+                                Text(verbatim:lines[i]).frame(maxWidth:.infinity,alignment:.leading).padding(10).background(mist,in:RoundedRectangle(cornerRadius:8))
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                }.frame(width:330)
+                VStack(alignment:.leading,spacing:10) {
+                    Button("목록에 추가") {
+                        rows.append(Requirement(name,detail,Scenario(setup,action,check)))
+                        name = ""; detail = ""; setup = ""; action = ""; check = ""
+                    ScrollView {
+                        ForEach(rows.indices,id:\.self) { i in
+                        }
+                    }
+                }
+            }.frame(height:390)
+            if !kept {
+                let spun = feature.allRequirements.indices.filter { feature.spunOff?.contains(feature.requirementID(at:$0)) == true }.map { "\(feature.requirementID(at:$0)) · \(feature.allRequirements[$0].name)" }
+            }
+        }.padding(24).frame(width:800)
+    }
+}
+
+struct PlanEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @State var plan: Plan
+    let stage: Int
+    let save: (Plan) -> Void
+    @State private var detail: FunctionDetail
+    @State private var responses: [APIResponse]
+    init(plan:Plan,stage:Int,save:@escaping (Plan)->Void) {
+        _responses = State(initialValue:plan.responses)
+        self.stage = stage; self.save = save
+    }
+    func responseSection(_ success:Bool) -> some View {
+        let title = success ? "성공 응답" : "오류 응답"
+        let options = success ? APIResponse.successes : APIResponse.failures
+        return VStack(alignment:.leading,spacing:10) {
+            Divider()
+            HStack {
+                Text(title).font(.headline).foregroundStyle(success ? green : Color.red)
+                Spacer()
+                Button("+ " + title + " 추가") {
+                    let status = options.first { value in !responses.contains { $0.status == value } } ?? options[0]
+                    let entry = APIResponse(status:status,condition:"",body:success ? "{}" : #"{"code":"","message":""}"#)
+                    responses.insert(entry,at:success ? responses.firstIndex(where:{ !$0.success }) ?? responses.count : responses.count)
+            }
+            ForEach($responses) { $entry in
+                if entry.success == success {
+                    VStack(alignment:.leading,spacing:7) {
+                        HStack {
+                            Spacer()
+                                .disabled(success && responses.filter(\.success).count == 1)
+                        }
+                        if entry.noBody { Text("응답 본문 없음").font(.callout) }
+                        else {
+                            if APIResponse.pretty(entry.body) == nil { Text("응답 본문을 올바른 JSON 형식으로 입력해 주세요.").foregroundStyle(.red) }
+                        }
+                    }.padding(10).background(mist,in:RoundedRectangle(cornerRadius:8))
+                }
+            }
+        }
+    }
+    func submit() {
+        var updated = plan
+        if stage == 1 {
+            updated.customResponses = responses.map { item in
+                var entry = item
+                entry.body = item.noBody ? "" : APIResponse.pretty(item.body) ?? item.body
+                return entry
+            }
+        }
+        if stage == 2 { updated.customDetail = detail }
+        save(updated)
+    }
+    var body: some View {
+        VStack(alignment:.leading,spacing:12) {
+            Text(plan.name).font(.title2.bold())
+            Text("수정한 내용은 연결된 테스트 항목과 내보낼 문서에도 반영됩니다.")
+            ScrollView {
+                VStack(alignment:.leading,spacing:10) {
+                        field("요청",$plan.input); field("데이터 모델",$plan.model)
+                        responseSection(true); responseSection(false)
+                    } else {
+                        field("함수 이름 · 매개변수 · 반환 타입",$plan.function)
+                        field("정상 처리 결과",$detail.result)
+                        field("예외 조건",$plan.risk); field("예외 처리",$plan.mitigation)
+                    }
+                }.padding(4)
+            }.frame(height:415)
+        }.padding(24).frame(width:610)
+    }
+    var valid:Bool {
+        if stage == 1 && !responses.allSatisfy({ $0.noBody || APIResponse.pretty($0.body) != nil }) { return false }
+        return values.allSatisfy { !$0.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }
+    }
+    func field(_ label:String,_ value:Binding<String>) -> some View {
+    }
+}

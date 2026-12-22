@@ -1,0 +1,293 @@
+import SwiftUI
+
+extension Workspace {
+    @ViewBuilder func review(_ page:Int) -> some View {
+        let all = f.allRequirements
+        let active = f.activeRequirements
+        if active.count < all.count {
+            let spun = all.indices.filter { f.spunOff?.contains(f.requirementID(at:$0)) == true }
+            let heldCases = all.reduce(0) { $0 + $1.cases.count } - active.reduce(0) { $0 + $1.cases.count } - spun.reduce(0) { $0 + all[$1].cases.count }
+            if all.count - active.count > spun.count {
+                    .foregroundStyle(amber)
+            }
+        }
+        switch page {
+        case 0: overview
+        case 1: requirementRows
+        case 2: scenarios
+        case 3:
+            Text(f.title).font(.headline)
+            if let url = f.source { Link("원본 티켓 열기 ↗",destination:url) }
+            let lines = f.spec.components(separatedBy:"\n")
+            LazyVStack(alignment:.leading,spacing:5) {
+                ForEach(lines.indices,id:\.self) { i in Text(verbatim:lines[i]).lineSpacing(4) }
+            }
+        case 5:
+            if let rows = f.nonfunctional, !rows.isEmpty {
+                ForEach(rows.indices,id:\.self) { i in
+                    qualityRow(i,rows[i].name,rows[i].detail)
+                    Evidence(feature:f,references:rows[i].references)
+                    Divider()
+                }
+            } else { Text("아직 작성한 비기능 요구사항이 없습니다.") }
+        case 6:
+            if f.questions.isEmpty { Text("결정할 사항이 없습니다.") } else { decisions }
+        default:
+            historyList
+        }
+    }
+    var historyList: some View {
+        let rows = f.historyRows
+        return VStack(alignment:.leading,spacing:15) {
+            ForEach(rows,id:\.index) { item in
+                if item.index != rows.first?.index { Divider() }
+                if item.changes.isEmpty {
+                    HStack(spacing:10) {
+                        Image(systemName:"clock").foregroundStyle(purple)
+                        Text(item.title)
+                    }
+                } else {
+                    let held = f.deferred?.contains(item.title) == true
+                    let answer = f.answers?[item.title]
+                    VStack(alignment:.leading,spacing:10) {
+                        HStack(alignment:.top,spacing:10) {
+                            badge(answer != nil ? "결정 완료" : held ? "보류 중" : "검토 필요",answer == nil ? amber : green)
+                            Text(item.title).font(.headline)
+                        }
+                        if let answer { row("현재 답변",answer) }
+                        if item.changes.count > 1 {
+                            DisclosureGroup {
+                                VStack(alignment:.leading,spacing:8) {
+                                    ForEach(1..<item.changes.count,id:\.self) { i in
+                                        HStack(alignment:.top,spacing:12) {
+                                            Text("\(item.changes.count-i)차").font(.caption.bold()).foregroundStyle(purple)
+                                            Text(item.changes[i])
+                                        }
+                                    }
+                                }.padding(.top,6).frame(maxWidth:.infinity,alignment:.leading)
+                            } label: {
+                                Text("이전 기록 \(item.changes.count-1)건 · 최신순").font(.callout).foregroundStyle(purple)
+                        }
+                    }.padding(14).frame(maxWidth:.infinity,alignment:.leading).background(mist,in:RoundedRectangle(cornerRadius:9))
+                }
+            }
+        }
+    }
+    var overview: some View {
+        let rows = f.allRequirements
+        let summary = f.analysisSummary ?? rows.first?.detail
+        return VStack(alignment:.leading,spacing:16) {
+            HStack {
+                Text(summary ?? (busy ? "에이전트가 원문에서 요구사항과 사용자 시나리오를 정리하고 있습니다." : "분석을 시작하면 에이전트가 원문을 검토합니다.")).bold()
+                Spacer()
+                if let url = f.source { Link("원본 티켓 ↗",destination:url) }
+            }
+            HStack(spacing:10) {
+                metric("기능 요구사항",rows.count,purple,1)
+                metric("비기능 요구사항",f.nonfunctional?.count ?? 0,ink,5)
+                metric("사용자 시나리오",rows.reduce(0) { $0 + $1.cases.count },green,2)
+                metric("결정할 사항",f.openCount,amber,6)
+            }
+            Text(f.changeTitle).font(.headline)
+            if rows.isEmpty {
+                Text(f.title).bold()
+                Button("입력한 원문 보기") { tab = 3 }
+            } else {
+                requirementRows
+                if !f.questions.isEmpty {
+                    Text("결정할 사항").font(.headline)
+                    decisions
+                }
+            }
+        }
+    }
+    func metric(_ label:String,_ value:Int,_ color:Color,_ target:Int) -> some View {
+        Button { tab = target } label: {
+            HStack { Text(label).foregroundStyle(ink); Spacer(); Text("\(value)").font(.title2.bold()).foregroundStyle(color) }
+                .padding(13).background(color.opacity(0.055),in:RoundedRectangle(cornerRadius:9)).contentShape(Rectangle())
+        }.buttonStyle(.plain).textSelection(.disabled).help("\(label) 보기")
+    }
+    var decisions: some View {
+        ForEach(f.questions.indices,id:\.self) { i in
+            let (question,choices) = f.questions[i]
+            let unmapped = f.decisions?.first(where:{ $0.question == question })?.requirementIDs == nil
+            let held = f.deferred?.contains(question) == true, answer = f.answers?[question]
+            // A held question takes one answer (after review it splits the feature); other questions are fixed after review.
+                items[index].decide(question,answer:value,hold:hold)
+                save(); splitHeld(index)
+            }.id(question)
+        }
+    }
+    var amendmentReview: some View {
+        let rows = f.allRequirements
+        func text(_ cases:[Scenario]) -> String { cases.map { "\($0.setup) → \($0.action) → \($0.check)" }.joined(separator:"\n") }
+        let pending = Set(f.pendingHolds.map(\.question)), resolved = (f.proposal?.resolved ?? []).filter { pending.contains($0.question) }
+        return VStack(alignment:.leading,spacing:16) {
+            Text("요구사항 변경 검토").font(.title2.bold())
+            if let proposal = f.proposal, !proposal.added.isEmpty || !proposal.modified.isEmpty || !resolved.isEmpty {
+                ScrollView {
+                    VStack(alignment:.leading,spacing:12) {
+                        ForEach(proposal.added.indices,id:\.self) { i in
+                            let r = proposal.added[i]
+                            VStack(alignment:.leading,spacing:6) {
+                                Label("추가 · " + r.name,systemImage:"plus").bold()
+                                Text(r.detail); Text(text(r.cases)).font(.callout)
+                            }.foregroundStyle(green).padding(12).frame(maxWidth:.infinity,alignment:.leading).background(green.opacity(0.07),in:RoundedRectangle(cornerRadius:9))
+                        }
+                        ForEach(resolved,id:\.question) { r in
+                            VStack(alignment:.leading,spacing:6) {
+                                Label("보류 결정 · " + r.question,systemImage:"checkmark.circle").bold()
+                                Text("결정: " + r.answer); Text("근거: " + r.reference).font(.callout)
+                            }.foregroundStyle(purple).padding(12).frame(maxWidth:.infinity,alignment:.leading).background(purple.opacity(0.07),in:RoundedRectangle(cornerRadius:9))
+                        }
+                        ForEach(proposal.modified.keys.sorted(),id:\.self) { id in
+                            if let old = rows.indices.first(where:{ f.requirementID(at:$0) == id }).map({ rows[$0] }), let new = proposal.modified[id] {
+                                let fields = [("이름",old.name,new.name),("내용",old.detail,new.detail),("시나리오",text(old.cases),text(new.cases))].filter { $0.1 != $0.2 }
+                                VStack(alignment:.leading,spacing:8) {
+                                    HStack { Label("수정",systemImage:"pencil").bold().foregroundStyle(amber); badge(id,purple).fixedSize(); Text(old.name).bold().foregroundStyle(amber) }
+                                    ForEach(fields,id:\.0) { field in
+                                        Text(field.0).font(.caption.bold())
+                                        HStack(alignment:.top,spacing:10) {
+                                            Text(field.1).strikethrough().foregroundStyle(.red).frame(maxWidth:.infinity,alignment:.leading)
+                                            Text(field.2).foregroundStyle(green).frame(maxWidth:.infinity,alignment:.leading)
+                                        }
+                                    }
+                                }.padding(12).frame(maxWidth:.infinity,alignment:.leading).background(amber.opacity(0.07),in:RoundedRectangle(cornerRadius:9))
+                            }
+                        }
+                    }.textSelection(.enabled)
+                }.frame(height:380)
+                HStack { Spacer()
+                    Button("적용") {
+                }
+            } else {
+                Text("기존 요구사항에서 변경할 내용이 없습니다.")
+            }
+        }.padding(26).frame(width:640).controlSize(.large)
+    }
+    func qualityRow(_ i:Int,_ name:String,_ detail:String) -> some View {
+        VStack(alignment:.leading,spacing:9) {
+            HStack { badge(String(format:"QA-%02d",i+1),purple).fixedSize(); Text(name).bold() }
+            Text(detail).lineSpacing(3)
+        }.padding(.vertical,3)
+    }
+    func row(_ name:String,_ value:String) -> some View {
+        HStack(alignment:.top) { Text(name).foregroundStyle(ink).frame(width:135,alignment:.leading); jsonText(value).frame(maxWidth:.infinity,alignment:.leading) }.padding(.vertical,3)
+    }
+    var requirementRows: some View {
+        let rows = f.allRequirements
+        return VStack(alignment:.leading,spacing:13) {
+            if rows.isEmpty { Text("아직 작성한 기능 요구사항이 없습니다.") }
+            ForEach(rows.indices,id:\.self) { i in
+                let r = rows[i]
+                VStack(alignment:.leading,spacing:9) {
+                    requirementTitle(i,r.name)
+                    Text(r.detail).lineSpacing(3)
+                    ScenarioList(index:i,cases:r.cases)
+                }
+                Divider()
+            }
+        }
+    }
+    @ViewBuilder func requirementTitle(_ i:Int,_ name:String) -> some View {
+        let id = f.requirementID(at:i)
+        let reasons = f.holdReasons(for:id), spun = f.spunOff?.contains(id) == true
+        HStack {
+            badge(id,purple).fixedSize()
+            Text(name).bold()
+            if spun { badge("별도 진행",green) } else if !reasons.isEmpty { badge("보류",amber) }
+        }
+        else if !reasons.isEmpty {
+            Text("보류 사유: " + reasons.joined(separator:"\n")).foregroundStyle(amber)
+        }
+    }
+    var scenarios: some View {
+        return VStack(alignment:.leading,spacing:12) {
+            if rows.isEmpty { Text("아직 작성한 사용자 시나리오가 없습니다.") }
+            ForEach(rows.indices,id:\.self) { i in
+                let r = rows[i]
+                let held = !f.holdReasons(for:f.requirementID(at:i)).isEmpty
+                requirementTitle(i,r.name)
+                ForEach(r.cases.indices,id:\.self) { j in
+                    let s = r.cases[j]
+                    DisclosureGroup {
+                        VStack(alignment:.leading) { row("시작 조건",s.setup); row("사용자 행동",s.action); row("확인할 내용",s.check) }.padding(10).background(mist)
+                    } label: {
+                        HStack {
+                            if f.spunOff?.contains(f.requirementID(at:i)) == true { badge("별도 진행",green) } else if held { badge("보류",amber) } else { resultBadge(caseID(i,j)) }
+                        }
+                }
+                Divider()
+            }
+        }
+    }
+
+}
+
+private func caseID(_ i:Int,_ j:Int) -> String { String(format:"FR.%02d.STC.%03d",i+1,j+1) }
+
+private struct ScenarioList: View {
+    let index: Int
+    let cases: [Scenario]
+    @State private var expanded = false
+
+    var body: some View {
+        Button { expanded.toggle() } label: {
+            HStack {
+                Image(systemName:expanded ? "chevron.down" : "chevron.right").font(.caption.bold()).frame(width:12)
+                Text("사용자 시나리오 \(cases.count)개").foregroundStyle(green)
+            }.frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,4).contentShape(Rectangle())
+        }.buttonStyle(.plain).textSelection(.disabled).accessibilityValue(expanded ? "펼쳐짐" : "접힘")
+        if expanded {
+            VStack(alignment:.leading,spacing:8) {
+                ForEach(cases.indices,id:\.self) { j in Text("\(caseID(index,j))  ·  \(cases[j].action)") }
+            }.frame(maxWidth:.infinity,alignment:.leading).padding(10)
+        }
+    }
+}
+
+    let question: String
+    let unmapped: Bool
+    let choices: [String]
+    let answer: String?
+    let held, locked, holdable: Bool
+    let commit: (String?,Bool) -> Void
+    @State private var draft = ""
+    private var custom: String? { answer.flatMap { choices.contains($0) ? nil : $0 } }
+
+    var body: some View {
+                    }
+                }
+                HStack {
+                }
+        }.padding(13).frame(maxWidth:.infinity,alignment:.leading).background(mist,in:RoundedRectangle(cornerRadius:9))
+    }
+}
+
+private struct Evidence: View {
+    let feature: Feature
+    let references: [String]
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment:.leading,spacing:10) {
+            if expanded {
+                let quotes = feature.excerpts(for:references)
+                VStack(alignment:.leading,spacing:10) {
+                    HStack {
+                        Text("저장된 원문").bold()
+                        Spacer()
+                        if let url = feature.source { Link("원본 티켓 열기 ↗",destination:url) }
+                    }
+                    ForEach(quotes.indices,id:\.self) { i in
+                        Divider()
+                        Text("원문 \(quotes[i].line)행").font(.caption.bold()).foregroundStyle(purple)
+                        Text(verbatim:quotes[i].text).lineSpacing(4).textSelection(.enabled)
+                    }
+                    if quotes.count < references.count {
+                        Text("저장된 원문에서 찾지 못한 근거가 있습니다. 원문 탭에서 내용을 확인해 주세요.").foregroundStyle(amber)
+                    }
+                }.padding(14).frame(maxWidth:.infinity,alignment:.leading).background(mist,in:RoundedRectangle(cornerRadius:9))
+            }
+    }
+}
