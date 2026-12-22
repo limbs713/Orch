@@ -38,8 +38,18 @@ extension Feature {
     private static func isTestPath(_ parts:[String]) -> Bool {
         parts.contains { ["test","tests","__tests__","spec","specs"].contains($0) } || parts.last!.range(of:#"(^test|[._-](test|spec)|tests?\.|postman_collection\.)"#,options:.regularExpression) != nil
     }
+    private static let assertion = #"(?i)(assert|expect|should|require\.|t\.(error|fatal)|verify\()"#
     func existingTests(_ stage:Int, root:URL, changed:[String]? = nil) -> [String] {
+        let found = foundTests(stage,root:root,changed:changed), body = found.values.joined(separator:"\n").replacingOccurrences(of:"_",with:".")
+    }
+    /// 등록 목록이 비어 있을 때 작업 공간에 남아 있는 이 단계의 예전 테스트. 설계가 바뀌어 일부 항목이 없어도 포함한다.
+    func oldTests(_ stage:Int, root:URL, base:String?) -> [String:String] {
+        guard stage >= 4, testFiles?[stage]?.isEmpty != false else { return [:] }
+    }
+    private func foundTests(_ stage:Int, root:URL, changed:[String]?) -> [String:String] {
+        guard !ids.isEmpty else { return [:] }
         let names = [5:"orch.postman_collection.json",6:"orch.spec.ts"]
+        var found = [String:String]()
         // ponytail: 이 작업 공간에서 새로 생기거나 바뀐 파일만. 후보 2000개, 파일당 300KB까지만 메인 스레드에서 동기로 읽음. 더 큰 저장소는 테스트 생성 버튼이 남음
         let candidates = (changed ?? Worktree.changedFiles(root,base:baseCommit)).filter { path in
             let parts = path.lowercased().components(separatedBy:"/")
@@ -48,7 +58,9 @@ extension Feature {
             let url = root.appendingPathComponent(path)
             guard Worktree.present([path],root:root), (try? url.resourceValues(forKeys:[.fileSizeKey]).fileSize).map({ $0 <= 300_000 }) == true, let text = try? String(contentsOf:url,encoding:.utf8) else { continue }
             let normalized = text.replacingOccurrences(of:"_",with:".")
+            if names[stage] != nil || ids.contains(where:normalized.contains) { found[path] = text }
         }
+        return found
     }
     var testRoot:URL? {
         guard let workPath, let paths = testFiles?[step] else { return nil }
@@ -81,12 +93,15 @@ extension Feature {
         """
     }
 
+    /// existing: 이미 등록된 테스트 파일이나 oldTests로 찾은 예전 테스트. 일부만 고쳐도 나머지와 합쳐 요건을 판단하고 함께 등록한다.
         struct Output: Decodable { let files:[String:String]?; let designDefect,implementationDefect:String? }
         let invalid = AutomationError(errorDescription:"파일 형식이나 경로를 확인해 주세요. 이번 단계에서 수정할 파일만 받을 수 있습니다.")
         guard (3...6).contains(stage), text.utf8.count <= 4_000_000,
               let output = try? JSONDecoder().decode(Output.self,from:Data(text.utf8)) else { throw invalid }
         if let reason = output.designDefect, !reason.isEmpty { throw DesignDefect(errorDescription:reason) }
         if let reason = output.implementationDefect, !reason.isEmpty, stage > 3 { throw ImplementationDefect(errorDescription:reason) }
+        // 설계를 바꿔 등록 목록을 비운 경우에는 예전 테스트가 그대로 맞을 수 있다. 등록된 테스트나 고쳐야 할 결함(repairReason)이 있으면 변경이 있어야 한다.
+        if written?.isEmpty == true && (existing.isEmpty || testFiles?[stage]?.isEmpty == false || repairReason != nil) { throw AutomationError(errorDescription:"에이전트가 파일을 변경하지 않았습니다.") }
         for (name,body) in files {
             let parts = name.lowercased().components(separatedBy:"/")
             guard !parts.contains(where: { $0.isEmpty || $0.hasPrefix(".") || $0.hasPrefix("-") || ["node_modules","vendor"].contains($0) }),
@@ -423,6 +438,31 @@ enum Automation {
         let one = "def test_FR_01_UNIT_001(): assert True\n", two = "def test_FR_01_UNIT_002(): assert True\n"
         do { _ = try f.generatedFiles(#"{"files":{}}"#,stage:4,written:["test_two.py":two]); fatalError("missing id") } catch {}
         let merged = try f.generatedFiles(#"{"files":{}}"#,stage:4,written:["test_two.py":two],existing:["test_one.py":one,"test_two.py":"old"]); precondition(merged == ["test_one.py":one,"test_two.py":two])
+        // 설계를 바꾼 뒤 다시 생성할 때는 등록 목록이 비어 있어도 작업 공간에 남은 예전 테스트를 함께 검증하고 등록한다. 앱이 저장한 문서는 테스트로 보지 않는다.
+        var again = redesigned; again.repairReason = nil
+        let unchanged = #"{"files":{}}"#, base = again.baseCommit
+        func failure(_ story:Feature,_ written:[String:String],_ existing:[String:String]) -> String? { do { _ = try story.generatedFiles(unchanged,stage:4,written:written,existing:existing); return nil } catch { return error.localizedDescription } }
+        try fm.removeItem(at:path("test_new.py")); try write("test_one.py",one); try write("test_two.py",two); try write("tests/guide.md","FR.01.UNIT.001\n"); try again.syncDocs(root:root)
+        let old = again.oldTests(4,root:root,base:base); precondition(old == ["test_one.py":one,"test_two.py":two],"\(old.keys)")
+        let same = try again.generatedFiles(unchanged,stage:4,written:[:],existing:old); precondition(same == old)
+        let fixed = try again.generatedFiles(unchanged,stage:4,written:["test_two.py":two + "# fixed\n"],existing:old); precondition(fixed == ["test_one.py":one,"test_two.py":two + "# fixed\n"])
+        precondition(again.codePrompt(4,failure:nil,agentic:true,old:old.keys.sorted()).contains("test_one.py, test_two.py") && !again.codePrompt(4,failure:nil).contains("이전에 작성한"))
+        // 등록된 테스트가 있거나 테스트 결함을 고치는 중이면 변경 없이 끝낼 수 없다
+        var registered = again; registered.registerTests(same.keys.sorted(),stage:4); precondition(registered.testRoot != nil && registered.oldTests(4,root:root,base:base).isEmpty && failure(registered,[:],old) == "에이전트가 파일을 변경하지 않았습니다.")
+        var defect = again; defect.repairReason = "검증이 잘못됨"; precondition(failure(defect,[:],old) == "에이전트가 파일을 변경하지 않았습니다." && failure(again,[:],[:]) == "에이전트가 파일을 변경하지 않았습니다.")
+        // 설계 변경으로 늘어난 항목의 테스트가 없으면 예전 파일을 찾더라도 실패한다
+        try fm.removeItem(at:path("test_two.py")); let partial = again.oldTests(4,root:root,base:base)
+        precondition(partial == ["test_one.py":one] && failure(again,[:],partial) == "FR.01.UNIT.002 항목의 테스트가 누락됐습니다.")
+        // JSON 방식: 비밀 값으로 보이는 단어가 있어 보내지 않은 예전 테스트는 해시만 기억하고, 작업 중 바뀌지 않았을 때만 덮어쓴다
+        let hidden = one + two + "token = 'x'\n", rewritten = ["test_one.py":one + two]
+        try write("test_one.py",hidden)
+        let shown = try Worktree.context(root,base:base).originals, start = shown.merging(again.oldTests(4,root:root,base:base).mapValues { Worktree.digest(Data($0.utf8)) }) { full,_ in full }
+        precondition(shown["test_one.py"] == nil && start["test_one.py"]?.contains("token") == false)
+        do { try Worktree.apply(rewritten,root:root,originals:shown); fatalError("hidden file") } catch {}
+        try write("test_one.py",hidden + "# user\n")
+        do { try Worktree.apply(rewritten,root:root,originals:start); fatalError("changed during the job") } catch {}
+        precondition(read("test_one.py") == hidden + "# user\n")
+        try write("test_one.py",hidden); try Worktree.apply(rewritten,root:root,originals:start); precondition(read("test_one.py") == one + two)
         // .git, 무시 목록, 민감한 이름
         do { _ = try Worktree.written(root,since:job.snapshot!,touched:[path(".git").path]); fatalError("git file") } catch {}
         precondition(fm.fileExists(atPath:path(".git").path))

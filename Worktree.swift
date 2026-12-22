@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 struct ProjectDefaults: Codable {
@@ -162,6 +163,8 @@ enum Worktree {
             return info.isRegularFile == true && (info.fileSize ?? 0) > 0
         }
     }
+    /// 내용을 저장하지 않고 바뀌었는지만 확인할 때 apply의 originals에 내용 대신 넣는 값.
+    static func digest(_ data:Data) -> String { "sha256:" + SHA256.hash(data:data).map { String(format:"%02x",$0) }.joined() }
     static func apply(_ files:[String:String],root:URL, originals:[String:String] = [:]) throws {
         try validate(root)
         guard !files.isEmpty, files.count <= 100, files.values.reduce(0, { $0 + $1.utf8.count }) <= 4_000_000 else { throw Problem("적용할 파일이 없거나 변경 범위가 너무 큽니다.") }
@@ -177,6 +180,7 @@ enum Worktree {
             }
             if fm.fileExists(atPath:url.path) {
                 guard try url.resourceValues(forKeys:[.isRegularFileKey]).isRegularFile == true,
+                      let before = originals[path], case let now = try Data(contentsOf:url), now == Data(before.utf8) || digest(now) == before else {
                     throw Problem("전체 내용을 전달하지 않았거나 작업 중 변경된 파일입니다: \(path). 덮어쓰지 않았습니다.")
                 }
             } else if originals[path] != nil { throw Problem("작업 중 삭제된 파일입니다: \(path)") }
