@@ -80,6 +80,7 @@ struct FeatureDocuments {
     func files() -> [String: String] {
         var docs = [String: String]()
         let date = String(Date().ISO8601Format().prefix(10))
+        let notice = "> 내보낸 날짜: \(date) (UTC) · \(cell(f.project)) · \(f.historyTitle)"
         let reqs = f.requirements
         let indices = f.requirementIndices
         let units = f.managed && f.step < 2 ? [] : f.checks(4)
@@ -316,6 +317,7 @@ struct FeatureDocuments {
         // 완료로 옮기기 전에는 문서 머리말에 "완료"로 표시하지 않는다
         var story = Feature.samples[3]
         func headed(_ title:String) -> Bool { FeatureDocuments(f:story).files().values.allSatisfy { $0.contains("(UTC) · 날씨 · \(title)\n") } }
+        precondition(headed("테스트 완료")); story.complete(); precondition(headed("완료"))
         story.workID = UUID(); story.designLevel = 2; let log = story.history.count
         var list = [story]; list[0].history += ["요구사항 · 수정 요청: 관련 문서 2개 참조: 사용자 의견","구현 · 관련 문서/설계.md, src/A.swift"]
         list.refer(story.workID,VaultReferences(documents:["개인 노트 · 1.md","메모/개인 노트 2.md"].map { VaultDocument(path:"docs/" + $0,name:$0) },error:"읽지 못함: 개인 노트 3.md"),stage:1)

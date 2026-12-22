@@ -92,6 +92,7 @@ struct Feature: Codable {
     var running: Bool { step < 3 && !waiting && !failed }
     // 7단계는 리뷰이고, 완료는 completedAt으로 구분합니다.
     var stageTitle: String { step < 7 ? stages[step] : completedAt == nil ? "리뷰 중" : "완료" }
+    // 이력과 내보내는 문서에 쓰는 이름. 이미 저장된 이력과 문구를 같게 유지하고, 커밋한 문서에 "리뷰 중"이 남지 않게 합니다.
     var historyTitle: String { step == 7 && completedAt == nil ? "테스트 완료" : stageTitle }
     // 사이드바의 동그라미가 나타내는 상태. 위에서부터 먼저 맞는 것을 씁니다.
         if completedAt != nil { return .done }
