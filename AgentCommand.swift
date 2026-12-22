@@ -95,6 +95,7 @@ struct AgentCommand {
         let subscription = try AgentCommand.make(cli:"Claude Code",model:"opus",effort:"High",server:"",key:nil,directory:dir)
         precondition(subscription.arguments.contains("--safe-mode") && subscription.environment["ANTHROPIC_API_KEY"] == nil)
         func tools(_ c:AgentCommand) -> String? { c.arguments.firstIndex(of:"--tools").map { c.arguments[$0+1] } }
+        let keyed = try AgentCommand.make(cli:"Claude Code",model:"opus",effort:"High",server:"",key:key,directory:dir)
         precondition(tools(subscription) == "" && !subscription.arguments.contains("--permission-mode"))
         let reading = try AgentCommand.make(cli:"Claude Code",model:"opus",effort:"High",server:"",key:nil,directory:dir,tools:"Read,Grep,Glob,TaskCreate,TaskUpdate")
         precondition(tools(reading) == "Read,Grep,Glob,TaskCreate,TaskUpdate" && !reading.arguments.contains("--permission-mode"))

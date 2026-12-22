@@ -251,6 +251,10 @@ extension Feature {
     }
     func requirementID(at index:Int) -> String { String(format:"FR-%02d-01",index+1) }
     func activeRequirementID(at index:Int) -> String { requirementID(at:requirementIndices[index]) }
+    func agentWork(_ stage:Int) -> (title:String,ids:[String]) {
+        let ids = activeIndices.map { requirementID(at:$0) }
+        guard let name = activeRequirements.first?.name else { return (stages[stage],[]) }
+    }
     func relatedIDs(for question:String) -> [String] {
         guard let decision = reviewDecisions.first(where:{ $0.question == question }) else { return [] }
         // Older analyses have no links; keep the scope on hold until it is reanalyzed.
@@ -516,6 +520,10 @@ extension Feature {
         }
         assert(!f.waiting && f.blocker == nil)
         f.advance(); assert(f.step == 1)
+        do {
+            var g = f; g.drafted = ["검색","정렬","필터"].map { Requirement($0,"",references:[],f.requirements[0].cases[0]) }
+            g.spunOff = ["FR-01-01","FR-02-01","FR-03-01"]; assert(g.agentWork(3) == ("구현",[]))
+        }
         let two = #"{"summary":"검색 기능","requirements":[{"name":"검색","detail":"검색어를 입력합니다.","references":["검색합니다."],"cases":[{"setup":"로그인","action":"검색","check":"결과 표시"}]},{"name":"정렬","detail":"결과를 정렬합니다.","references":["2초 안에 표시합니다."],"cases":[{"setup":"결과","action":"정렬","check":"순서"}]}],"nonfunctional":[],"decisions":[{"question":"정렬 기준은?","choices":["이름","날짜"],"requirementIDs":["FR-02-01"]},{"question":"정렬 방향은?","choices":["오름차순","내림차순"],"requirementIDs":["FR-02-01"]}]}"#
         let api = #"{"architecture":{"components":[{"name":"화면","role":"요청"},{"name":"서비스","role":"처리"}],"links":[{"from":"화면","to":"서비스","action":"요청 전달"}]},"contracts":[{"fr":"FR-01-01","endpoint":"GET /items","input":"{}","auth":"사용자","model":"제약","responses":[{"status":200,"condition":"성공","body":"{}"},{"status":400,"condition":"오류","body":"{}"}]}]}"#
         // (3) step > 0: a question that is not held keeps its answer and cannot be held

@@ -664,6 +664,10 @@ private struct AccountEditor: View {
         precondition(AnalysisJob.minutes(0,tools:true) == 30 && AnalysisJob.minutes(0,tools:false) == 10 && AnalysisJob.minutes(45,tools:false) == 45 && AnalysisJob.minutes(3,tools:true) == 30 && AnalysisJob.minutes(999,tools:false) == 10)
         let ev = AnalysisJob.events(cli:"Claude Code",raw:cc)
         precondition(AnalysisJob.final(cc)?["result"] as? String == "안녕" && AnalysisJob.final(#"{"response":"ok"}"#)?["response"] as? String == "ok" && AnalysisJob.final("{\n\"response\":\"ok\"\n}")?["response"] as? String == "ok")
+        // 추론 요약: 끝나기 전에는 진행 중으로, 요약 없이 끝나면 제공되지 않았다고 표시한다. 토큰 수는 증가분의 합이다.
+        let quiet = [#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking"}}}"#] + ["150","250","null"].map { #"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"","estimated_tokens":\#($0)}}}"# }
+            let hidden = AnalysisJob.events(cli:"Claude Code",raw:lines.joined(separator:"\n"))
+        }
         precondition(AnalysisJob.events(cli:"Codex",raw:cx).map(\.kind) == ["생각","응답"] && AnalysisJob.events(cli:"Gemini",raw:cc).isEmpty)
         let long = String(repeating:"가",count:2000)
         let tooling = [#"{"type":"system","subtype":"init","cwd":"/w"}"#,
