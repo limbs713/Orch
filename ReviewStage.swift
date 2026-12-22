@@ -8,6 +8,8 @@ struct ReviewSource: Sendable {
     /// 스토리에서 만든 커밋(오래된 순서)과, amend나 rebase로 바뀌기 전의 커밋. 커밋이 많아 일부만 읽었으면 `cut`이 true이다.
     let commits: [Entry], cut: Bool, earlier: [String]
     let branches: [String], remote: Bool, integration: Integration?, project: String, target: String
+    /// 변경 번호가 같은 변경을 가리키는지. 확인할 때마다 바뀌는 연동의 상태는 비교하지 않는다.
+    func sameServer(_ other:Self?) -> Bool { project == other?.project && integration?.kind == other?.integration?.kind && integration?.base == other?.integration?.base && integration?.username == other?.integration?.username }
 }
 
 struct ReviewNote: Sendable { let id, who: String, date: Date?, text: String, mine: Bool }
@@ -573,6 +575,12 @@ extension Integration {
 
 // MARK: 화면의 상태
 
+/// 작성 중인 답글. `resolve`는 답글과 함께 바꾸려는 해결 여부이다.
+struct ReviewDraft: Equatable {
+    var text = "", resolve: Bool? = nil
+    /// 실제로 보낼 값. 작성하는 동안 서버의 상태가 이미 그렇게 바뀌었으면 답글만 보낸다.
+    func target(_ thread:ReviewThread) -> Bool? { thread.canResolve && thread.resolved != nil && thread.resolved != resolve ? resolve : nil }
+}
 
 /// 스토리별 리뷰 자료와 작성 중인 내용. 저장하지 않으며, 모든 값이 스토리의 `workID`로 구분된다.
 @MainActor @Observable final class ReviewStore {
@@ -586,6 +594,10 @@ extension Integration {
     /// 고른 변경과 해결된 코멘트를 펼친 스토리. 탭이나 스토리를 바꾸면 뷰가 새로 만들어지므로 여기에 둔다.
     var chosen = [UUID:String]()
     var expanded = Set<UUID>()
+    /// 전송하느라 멈추거나 미룬 확인이 있는지
+    private var postponed = false
+    /// 전송 뒤의 조회를 실행하고 있는 작업인지
+    @TaskLocal private static var settling = false
     private let secret: Repository.Secret, timeout: Double
     init(timeout:Double = 12,secret:@escaping Repository.Secret = { try await RepositorySecrets.read($0) }) { self.timeout = timeout; self.secret = secret }
 
@@ -600,19 +612,27 @@ extension Integration {
     }
     func check(_ story:Feature,config:ProjectConfig,integrations:[Integration]) async {
         guard let id = story.workID else { return }
+        // 다른 확인이 전송 뒤의 조회를 대신하면 이전 내용이 보이는 채로 전송 잠금이 풀린다.
+        guard Self.settling || sending?.hasPrefix("\(id)/") != true else { postponed = true; return }
         let ticket = UUID(); runs[id] = ticket
         let next = await Self.load(story,config:config,integrations:integrations,secret:secret)
         guard runs[id] == ticket else { return }
         runs[id] = nil
         if next.error != nil, var last = boards[id], last.date != nil, last.basis.sameServer(next.basis) { last.error = next.error; last.tried = next.tried; last.basis = next.basis; boards[id] = last; return }
+        // 예전에 같은 글을 남겼을 수 있으므로, 등록 여부는 새로 생긴 코멘트로만 확인한다.
         boards[id] = next
         guard next.error == nil else { return }
+        // 다시 조회할 때마다 새로 고르면 보고 있던 자리에 다른 변경이 나타나므로, 처음이거나 목록에서 없어졌을 때만 고른다.
+        let items = next.items
+        if !items.contains(where:{ $0.id == chosen[id] }) { chosen[id] = (items.first { $0.state == .open && $0.unresolved > 0 } ?? items.first { $0.state == .open } ?? items.first { $0.state == .local } ?? items.first)?.id }
         for (key,notice) in notices where key.hasPrefix("\(id)/") {
             // 새 커밋이 올라왔다는 안내처럼 다시 조회해야 의미가 없어지는 안내는, 전송 직후의 조회가 아니라 그다음 조회에서 지운다.
             guard notice.kind == .unknown || sending == nil && notice.kind != .refused else { continue }
             notices[key] = nil
             guard notice.kind == .unknown else { continue }
             // 확인하지 못했던 답글이 등록되어 있으면 작성란을 비워 두 번 보내지 않게 한다.
+            guard let seen, let sent = drafts[key].map({ ReviewText.clip($0.text.trimmingCharacters(in:.whitespacesAndNewlines)) }) else { continue }
+            if items.contains(where:{ item in item.threads.contains { Self.key(id,item,$0.id) == key && $0.notes.contains { $0.mine && !seen.contains($0.id) && $0.text == sent } } }) { drafts[key] = nil }
         }
     }
     nonisolated static func load(_ story:Feature,config:ProjectConfig,integrations:[Integration],secret:Repository.Secret) async -> ReviewBoard {
@@ -632,16 +652,25 @@ extension Integration {
         return board
     }
     /// 사용자가 누른 버튼 하나를 보낸다. 다시 시도하지 않으며, 성공하면 다시 조회할 때까지 다른 전송을 막는다.
+    /// `shown`은 버튼을 누른 화면의 자료이다. 그 뒤에 연동이 바뀌었으면 같은 번호의 다른 변경에 보내지 않도록 멈춘다.
+    func send(_ action:ReviewAction,key:String,item:ReviewItem,from shown:ReviewSource?,story id:UUID,recheck:() async -> Void) async {
+        guard sending == nil, notices[key]?.kind != .unknown, let board = boards[id] else { return }
+        guard let shown, shown.sameServer(board.source) else { notices["\(id)/"] = ReviewFailure(.stale,"화면을 확인한 뒤에 저장소 연동이 바뀌어 보내지 않았습니다. 바뀐 내용을 확인한 뒤 다시 보내 주세요."); return }
+        guard board.error == nil, let source = board.source, let integration = source.integration, !integration.ssh else { return }
+        sending = key; notices[key] = nil; notices["\(id)/"] = nil
         defer { sending = nil }
         // 진행 중이던 확인에는 지금 보낸 내용이 없을 수 있다.
+        postponed = runs.removeValue(forKey:id) != nil
         do {
             guard let token = try await secret(integration) else { throw ReviewFailure(.refused,"‘\(integration.name)’ 연동의 \(integration.kind.secret) 값을 다시 입력해 주세요.") }
             try await integration.send(action,to:item,project:source.project,token:token,timeout:timeout)
             drafts[key] = nil; if case .score = action { picks[Self.pick(id,item)] = nil }
+            await Self.$settling.withValue(true) { await recheck() }
         } catch {
             let failure = error as? ReviewFailure ?? ReviewFailure(.refused,error.localizedDescription)
             notices[key] = failure
             if failure.kind == .partial { drafts[key] = nil }
+            if postponed && failure.kind != .unknown || [.partial,.stale].contains(failure.kind) { await Self.$settling.withValue(true) { await recheck() } }
         }
     }
 }
@@ -662,6 +691,7 @@ struct ReviewPanel: View {
         VStack(alignment:.leading,spacing:18) {
             if let board {
                 if let error = board.error { failed(error,board) }
+                if store.notices["\(id)/"] != nil { ReviewNotice(key:"\(id)/",store:store,running:running,check:check) }
                 else if let kind = board.kind { if board.date == nil { commits(board) } else { linked(board,kind) } }
                 else { unlinked(board) }
             } else { ProgressView { Text("리뷰를 확인하고 있습니다.") }.progressViewStyle(OrchSpinner()) }
@@ -671,6 +701,7 @@ struct ReviewPanel: View {
         if story.completedAt != nil { finished } else { tiles(board,kind) }
         ForEach(board.limits,id:\.self) { Text($0).foregroundStyle(amber) }
         else {
+            let item = board.items.first { $0.id == store.chosen[id] } ?? board.items[0]
             HStack(alignment:.top,spacing:20) {
                 VStack(alignment:.leading,spacing:16) {
                     group("진행 중",.open,board,item.id); group("리뷰에 올리기 전",.local,board,item.id); group("\(board.source?.target ?? "")에 merge됨",.merged,board,item.id); group("닫힘",.closed,board,item.id)
@@ -679,6 +710,7 @@ struct ReviewPanel: View {
                         if let date = board.date { Text(running ? "확인하고 있습니다." : "마지막 확인 " + ReviewText.when(date)).fixedSize(horizontal:false,vertical:true) }
                     }.font(.system(size:12)).foregroundStyle(quiet).padding(.horizontal,10)
                 }.frame(width:212)
+                ReviewDetail(item:item,source:board.source,kind:kind,id:id,store:store,locked:board.error != nil,check:check).id(item.id)
                     .frame(maxWidth:.infinity,alignment:.leading).padding(.leading,20).overlay(alignment:.leading) { Rectangle().fill(ink.opacity(0.1)).frame(width:1) }
             }
         }
@@ -780,8 +812,10 @@ struct ReviewPanel: View {
 
 /// 고른 변경의 내용. 점수나 merge 조건, 코멘트, 커밋 순서로 보여 준다.
 private struct ReviewDetail: View {
+    let item: ReviewItem, source: ReviewSource?, kind: Integration.Kind, id: UUID, store: ReviewStore, locked: Bool, check: () async -> Void
     private var open: Bool { item.state == .open }
     private var blocked: Bool { locked || store.sending != nil }
+    private func send(_ action:ReviewAction,_ key:String) { Task { await store.send(action,key:key,item:item,from:source,story:id,recheck:check) } }
     private func waiting(_ key:String) -> Bool { store.notices[key]?.kind == .unknown }
     var body: some View {
         VStack(alignment:.leading,spacing:20) {
@@ -949,17 +983,22 @@ private struct ReviewCard: View {
         let busy = store.sending == key, unknown = store.notices[key]?.kind == .unknown, resolvable = thread.resolved != nil && thread.canResolve
         return VStack(alignment:.leading,spacing:10) {
             if let current = store.drafts[key] {
+                let message = current.text.trimmingCharacters(in:.whitespacesAndNewlines), target = current.target(thread)
+                OrchInput(hint:"답글을 입력하세요.",text:Binding(get:{ store.drafts[key]?.text ?? "" },set:{ store.drafts[key]?.text = $0 }),axis:.vertical,lineLimit:2...6).disabled(busy)
                 HStack(spacing:8) {
+                    if resolvable { Toggle(turn,isOn:Binding(get:{ target != nil },set:{ store.drafts[key]?.resolve = $0 ? thread.resolved != true : nil })).toggleStyle(OrchToggle()).fixedSize().disabled(busy) }
                     Spacer(minLength:0)
                     if busy { Sending() }
                     else {
                         Button("취소") { store.dismiss(key) }.buttonStyle(OrchButton(small:true))
+                        Button(target == nil ? "답글 보내기" : "답글 보내고 " + turn) { send(.reply(thread,message,resolve:target)) }.buttonStyle(OrchButton(.primary,small:true)).disabled(blocked || unknown || message.isEmpty)
                     }
                 }
             } else {
                 HStack(spacing:8) {
                     if thread.canReply { Button("답글") { store.drafts[key] = ReviewDraft() } }
                     // Gerrit은 글과 함께 해결 여부를 바꾼다. 해결 처리는 "Done"을 보내고, 미해결로 바꿀 때는 이유를 직접 적게 한다.
+                    if resolvable { Button(turn) { if gerrit && thread.resolved == true { store.drafts[key] = ReviewDraft(resolve:false) } else { send(.resolve(thread,thread.resolved != true)) } }.disabled(unknown) }
                     if busy { Sending() }
                 }.buttonStyle(OrchButton(small:true)).disabled(blocked)
             }
@@ -1017,6 +1056,8 @@ extension Workspace {
 }
 
 #if REVIEW_CHECK
+import Network
+
 @MainActor @main private enum ReviewCheck {
     nonisolated static func expect(_ ok:Bool,_ note:@autoclosure () -> String = "",line:UInt = #line) {
         guard !ok else { return }
@@ -1265,6 +1306,15 @@ extension Workspace {
         print("제한 시간, 연결 끊김, 권한 오류, redirect 차단, 재시도 없음 통과")
     }
 
+    /// 비밀 값을 읽는 곳에서 n번째 호출을 멈춰 둔다.
+    actor Gate {
+        var waiting: CheckedContinuation<Void,Never>?, count = 0
+        var held: Bool { waiting != nil }
+        func arm(_ n:Int = 1) { count = n }
+        func pass() async { guard count > 0 else { return }; count -= 1; if count == 0 { await withCheckedContinuation { waiting = $0 } } }
+        func open() { waiting?.resume(); waiting = nil }
+        nonisolated func wait() async { while !(await held) { await Task.yield() } }
+    }
     static func store() async throws {
         let fake = try Fake(), server = Integration(name:"GitLab",address:fake.address); var lab = try Lab(); lab.config.repository = RepositoryLink(integration:server.id,project:"lib/app")
         let tip = lab.commit(lab.folder,"a.txt","a\n","커밋"), path = "/api/v4/projects/lib%2Fapp/merge_requests/7", id = lab.story.workID!
@@ -1276,6 +1326,7 @@ extension Workspace {
         func check() async { await store.check(lab.story,config:lab.config,integrations:[server]) }
         func basis() -> ReviewBoard.Basis { .init(lab.story,lab.config,[server]) }
         expect(store.due(lab.story,basis())); await gate.arm(); let late = Task { await check() }
+        await gate.wait()
         expect(!store.due(lab.story,basis()) && store.runs[id] != nil)
         await check(); expect(store.boards[id]?.items.first?.title == "첫 제목" && store.runs[id] == nil && !store.due(lab.story,basis()))
         title("늦은 제목"); await gate.open(); await late.value; expect(store.boards[id]?.items.first?.title == "첫 제목" && store.boards.count == 1)
@@ -1284,6 +1335,7 @@ extension Workspace {
         // 고르거나 입력하기만 해서는 아무것도 보내지 않는다.
         var item = store.boards[id]!.items[0], key = ReviewStore.key(id,item,"d1"); let thread = item.threads[0]
         fake.mark(); store.drafts[key] = ReviewDraft(text:"답글"); store.picks[ReviewStore.pick(id,item)] = ["Code-Review":1]; expect(fake.lines.isEmpty)
+        func reply() async { await store.send(.reply(thread,"답글",resolve:nil),key:key,item:item,from:store.boards[id]?.source,story:id) { await check() } }
         // 실패하면 작성한 글이 남고, 거절된 경우에는 다시 보낼 수 있다.
         fake.on("POST \(path)/discussions/d1/notes",[:],403); await reply(); expect(store.notices[key]?.kind == .refused && store.drafts[key]?.text == "답글" && store.sending == nil && fake.lines.count == 1)
         // 같은 MR과 스레드라도 다른 스토리에는 작성 중인 글과 전송 결과가 표시되지 않는다.
@@ -1295,12 +1347,71 @@ extension Workspace {
         title("첫 제목"); await check(); expect(store.notices[key] == nil && store.drafts[key] != nil)
         fake.set("POST \(path)/discussions/d1/notes",.init(status:0)); await reply(); notes([(2,"질문"),(1,"답글")]); await check(); expect(store.notices[key] == nil && store.drafts[key] == nil && store.boards[id]?.items[0].threads[0].notes.count == 2)
         // 전송하면 진행 중이던 확인을 버리고 다시 조회한다. 전송하는 동안에는 다른 내용을 보내지 않는다.
+        fake.on("POST \(path)/discussions/d1/notes",["id":9],201); store.drafts[key] = ReviewDraft(text:"답글"); await gate.arm(); let old = Task { await check() }; await gate.wait()
         title("새 제목"); fake.mark(); await reply(); expect(store.drafts[key] == nil && store.notices.isEmpty && store.boards[id]?.items[0].title == "새 제목" && fake.writes.count == 1); title("늦은 제목"); await gate.open(); await old.value; expect(store.boards[id]?.items[0].title == "새 제목")
+        await gate.arm(); let first = Task { await reply() }; await gate.wait()
+        fake.mark(); expect(store.sending == key && !store.due(lab.story,basis())); await store.send(.approve(true),key:"x",item:item,from:store.boards[id]?.source,story:id) {}; expect(fake.lines.isEmpty); await gate.open(); await first.value; expect(store.sending == nil && fake.writes.count == 1)
         // 승인하기 전에 새 커밋이 올라오면 알리고 다시 조회한다. 전에 고른 점수는 새 커밋에 쓰지 않는다.
+        fake.on("POST \(path)/approve",[:],409); title("새 커밋","ffff"); key = ReviewStore.key(id,item,"approval"); await store.send(.approve(true),key:key,item:item,from:store.boards[id]?.source,story:id) { await check() }
         expect(store.notices[key]?.kind == .stale && store.boards[id]?.items[0].head == "ffff" && store.picks[ReviewStore.pick(id,item)] != nil); item = store.boards[id]!.items[0]; expect(store.picks[ReviewStore.pick(id,item)] == nil); await check(); expect(store.notices.isEmpty)
         // 연동이 바뀐 뒤 실패하면 다른 서버에서 받은 내용을 남기지 않는다.
         var next = server; next.address = "http://127.0.0.1:1"; await store.check(lab.story,config:lab.config,integrations:[next]); expect(store.boards[id]?.error != nil && store.boards[id]?.date == nil && store.boards[id]?.items.allSatisfy { $0.number == 0 } == true)
         print("늦게 도착한 응답, 전송 잠금, 실패한 글 유지, 다시 조회, 새 패치 세트 통과")
+    }
+
+    /// 검토에서 찾은 문제
+    static func regressions() async throws {
+        let fake = try Fake(), server = Integration(name:"GitLab",address:fake.address); var lab = try Lab(); lab.config.repository = RepositoryLink(integration:server.id,project:"lib/app")
+        let tip = lab.commit(lab.folder,"a.txt","a\n","커밋"), root = "/api/v4/projects/lib%2Fapp/merge_requests", path = root + "/7", id = lab.story.workID!
+        func notes(_ list:[(Int,String)],_ done:Bool = false,_ number:Int = 7) { fake.on("GET \(root)/\(number)/discussions",list.isEmpty ? [] : [["id":"d1","notes":list.enumerated().map { ["id":$0.offset,"author":["id":$0.element.0],"body":$0.element.1,"resolvable":true,"resolved":done] }]]) }
+        func requests(_ numbers:[Int]) { fake.on("GET \(root)?source_branch=",numbers.map { ["iid":$0,"state":"opened"] }); for n in numbers { fake.on("GET \(root)/\(n)",["iid":n,"title":"MR \(n)","state":"opened","target_branch":"main","sha":tip]); fake.on("GET \(root)/\(n)/commits",[["id":tip]]) } }
+        fake.on("GET /api/v4/user",["id":1]); requests([7]); notes([(2,"질문")])
+        let gate = Gate(), store = ReviewStore(timeout:0.6) { _ in await gate.pass(); return token }
+        func check() async { await store.check(lab.story,config:lab.config,integrations:[server]) }
+        var item: ReviewItem { store.boards[id]!.items.first { $0.id == "!7" }! }
+        var thread: ReviewThread { item.threads[0] }
+        await check(); let key = ReviewStore.key(id,item,"d1"), source = store.boards[id]!.source
+        func send(_ action:ReviewAction,_ recheck:() async -> Void) async { await store.send(action,key:key,item:item,from:source,story:id,recheck:recheck) }
+        fake.on("POST \(path)/discussions/d1/notes",["id":9],201); fake.on("PUT \(path)/discussions/d1",["id":"d1"])
+
+        // 1. 답글을 쓰는 동안 다른 사람이 먼저 해결했으면 답글만 보내고, 다시 미해결로 바꾸지 않는다.
+        store.drafts[key] = ReviewDraft(text:"고쳤습니다",resolve:true); expect(store.drafts[key]!.target(thread) == true)
+        notes([(2,"질문"),(2,"확인했어요")],true); await check(); expect(thread.resolved == true && store.drafts[key]!.target(thread) == nil)
+        fake.mark(); await send(.reply(thread,"고쳤습니다",resolve:store.drafts[key]!.target(thread))) {}; fake.wrote("POST \(path)/discussions/d1/notes",["body":"고쳤습니다"])
+        store.drafts[key] = ReviewDraft(text:"아직입니다",resolve:false); expect(store.drafts[key]!.target(thread) == false); notes([(2,"질문")]); await check(); expect(store.drafts[key]!.target(thread) == nil); store.dismiss(key)
+        var plain = thread; plain.resolved = nil; expect(ReviewDraft(resolve:true).target(plain) == nil); plain = thread; plain.canResolve = false; expect(ReviewDraft(resolve:true).target(plain) == nil)
+
+        // 2. 다시 조회했을 때 먼저 보여 줄 다른 MR이 생겨도 보고 있던 MR을 유지한다. 목록에서 없어졌을 때만 다시 고른다.
+        expect(store.chosen[id] == "!7"); notes([]); requests([7,8]); notes([(2,"새 질문")],false,8); await check(); expect(store.boards[id]!.items.count == 2 && store.chosen[id] == "!7")
+        fake.on("GET \(root)?source_branch=",[:],500); await check(); expect(store.boards[id]?.error != nil && store.chosen[id] == "!7")
+        requests([8]); fake.on("GET /api/v4/projects/lib%2Fapp/repository/commits/",[[String:Any]]()); await check(); expect(store.chosen[id] == "!8"); requests([7]); notes([(2,"질문")]); await check(); expect(store.chosen[id] == "!7")
+
+        // 3. 전송 뒤의 조회가 끝나기 전에는 다른 확인이 그 조회를 대신하지 않고, 같은 내용을 다시 보내지 않는다.
+        fake.mark(); await gate.arm(2); let one = Task { await send(.resolve(thread,true)) { await check() } }; await gate.wait(); notes([(2,"질문")],true)
+        let run = store.runs[id]; await check(); await send(.resolve(thread,true)) {}; expect(run != nil && store.runs[id] == run && store.sending == key && fake.writes.count == 1 && fake.lines.count == 1)
+        await gate.open(); await one.value; expect(store.sending == nil && store.runs[id] == nil && thread.resolved == true && fake.writes.count == 1)
+        // 거절된 전송 때문에 미룬 확인은 전송이 끝난 뒤에 실행한다. 스토리가 삭제돼 다시 조회하지 못해도 전송이 끝난다.
+        await gate.open(); await two.value; expect(store.notices[key]?.kind == .refused && thread.resolved == false && store.sending == nil)
+        fake.on("PUT \(path)/discussions/d1",["id":"d1"]); await send(.resolve(thread,true)) {}; expect(store.sending == nil && store.runs[id] == nil)
+
+        // 4. 예전에 남긴 같은 글은 새로 등록된 답글로 보지 않는다. 표시할 때 자르는 긴 답글도 등록된 것을 확인한다.
+        let long = String(repeating:"가",count:ReviewText.note + 100); fake.set("POST \(path)/discussions/d1/notes",.init(status:0))
+        notes([(2,"질문"),(1,"수정했습니다."),(2,"아직 남았어요")]); await check()
+        for (text,after,left) in [("수정했습니다.",[(2,"질문"),(1,"수정했습니다."),(2,"아직 남았어요")],true),("수정했습니다.",[(2,"질문"),(1,"수정했습니다."),(2,"아직 남았어요"),(1,"수정했습니다.")],false),(long,[(2,"질문"),(1,"수정했습니다."),(2,"아직 남았어요"),(1,"수정했습니다."),(1,long)],false)] {
+            store.drafts[key] = ReviewDraft(text:text); await send(.reply(thread,text,resolve:nil)) {}; expect(store.notices[key]?.kind == .unknown)
+            notes(after); await check(); expect(store.notices[key] == nil && (store.drafts[key] != nil) == left,"\(text.prefix(10)) \(after.count)")
+        }
+
+        // 5. 연결하는 중에 TLS가 실패하면 전송되지 않았다고 확정하지 않는다.
+        let settings = NWParameters.tcp; settings.requiredLocalEndpoint = .hostPort(host:"127.0.0.1",port:.any); let listener = try NWListener(using:settings)
+        listener.newConnectionHandler = { $0.start(queue:.global()); $0.send(content:Data("HTTP/1.1 400 X\r\n\r\n".utf8),completion:.contentProcessed { _ in }) }
+        listener.start(queue:.global()); while listener.port?.rawValue ?? 0 == 0 { await Task.yield() }
+        let broken = Integration(name:"GitLab",address:"https://127.0.0.1:\(listener.port!.rawValue)"), result = await failure { try await broken.send(.approve(true),to:item,project:"lib/app",token:token,timeout:3) }; expect(result?.kind == .unknown,"\(String(describing:result))"); listener.cancel()
+
+        // 6. 버튼을 누른 화면과 지금 자료의 서버가 다르면 어느 쪽에도 보내지 않고 이유를 알린다.
+        let other = try Fake(), next = Integration(name:"GitLab2",address:other.address), old = item; other.on("GET /api/v4/user",["id":1]); other.on("GET \(root)?source_branch=",[[String:Any]]()); other.on("GET /api/v4/projects/lib%2Fapp/repository/commits/",[[String:Any]]())
+        lab.config.repository = RepositoryLink(integration:next.id,project:"lib/app"); await store.check(lab.story,config:lab.config,integrations:[next]); expect(store.boards[id]?.error == nil); fake.mark(); other.mark()
+        await store.send(.approve(true),key:"k",item:old,from:source,story:id) {}; expect(fake.lines.isEmpty && other.lines.isEmpty && store.notices["\(id)/"]?.kind == .stale && store.sending == nil)
     }
 }
 #endif

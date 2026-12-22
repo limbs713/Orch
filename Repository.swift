@@ -82,6 +82,7 @@ struct Integration: Codable, Identifiable, Equatable, Sendable {
             return (status,data)
         } catch let error as URLError {
             // 서버에 연결하기 전에 실패한 요청만 전송되지 않았다고 볼 수 있다.
+            let unsent: [URLError.Code] = [.cannotConnectToHost,.cannotFindHost,.dnsLookupFailed,.serverCertificateUntrusted,.serverCertificateHasBadDate,.serverCertificateHasUnknownRoot,.serverCertificateNotYetValid]
             throw ServiceError(status:unsent.contains(error.code) ? -1 : 0,message:"\(kind.rawValue) 서버에 연결하지 못했습니다. 주소와 네트워크를 확인해 주세요.")
         }
     }
