@@ -447,6 +447,7 @@ struct ArchitectureMap: View {
 }
 
 extension Workspace {
+    func design(_ stage:Int, _ page:Int, lazy:Bool = true) -> some View {
         let plans = (f.designLevel ?? 0) < stage ? [] : f.plans
         return VStack(alignment:.leading,spacing:16) {
             if f.step > stage { badge("승인 완료",purple) }
@@ -473,9 +474,21 @@ extension Workspace {
                 } else {
                 }
             }
+            let rows = ForEach(plans.indices,id:\.self) { i in
                 let p = plans[i]
+                VStack(alignment:.leading,spacing:16) {
+                    if i > 0 || page == 0 { Divider() }
+                    VStack(alignment:.leading,spacing:12) {
+                            Spacer()
+                            }
                         }
+                    }.frame(maxWidth:.infinity,alignment:.leading)
+                }
             }
+            // API 명세의 글자는 천 개가 넘어 한 번에 만들면 1초 넘게 걸린다. 보이는 행만 만들고, 스크롤 높이 추정이 크게 어긋나지 않도록 행의 크기를 고르게 나눈다.
+            // 폭이 좁은 비교 시트는 행 높이의 차이가 커서 추정이 맞지 않으므로 lazy를 끈다.
+            let objects = objectList(stage == 1 && page == 1 && !plans.isEmpty ? f.commonObjects : [])
+            if lazy && stage == 1 && !plans.isEmpty { LazyVStack(alignment:.leading,spacing:16) { rows; objects } } else { rows; objects }
         }
     }
 
@@ -514,6 +527,8 @@ extension Workspace {
         }
     }
 
+    private func apiOverview(_ p:Plan) -> some View {
+        let notes = p.unwrapped.requestBlocks.filter { $0.0 == "참고" }
         return VStack(alignment:.leading,spacing:32) {
             if p.summary != nil || p.caution != nil {
                 VStack(alignment:.leading,spacing:16) {
@@ -526,6 +541,11 @@ extension Workspace {
                 designField("데이터와 제약 조건",p.model)
                 ForEach(notes.indices,id:\.self) { designField(notes[$0].0,notes[$0].1) }
             }
+        }.padding(.top,12)
+    }
+    /// LazyVStack의 행이 되도록 묶지 않고 나열한다.
+        let params = p.parameters, codes = p.unwrapped.requestBlocks.filter { $0.0 != "참고" && $0.1.filter { !$0.isWhitespace } != "{}" }
+        }.padding(.top,16)
     private func specTitle(_ text:String) -> some View { Text(text).font(.system(size:15,weight:.bold)) }
     private func specText(_ text:String) -> some View { Text(codeText(text)).lineSpacing(5).fixedSize(horizontal:false,vertical:true) }
     private func cautionBox(_ text:String) -> some View {
@@ -564,6 +584,12 @@ extension Workspace {
     }
     @ViewBuilder private func objectList(_ objects:[APIObject]) -> some View {
         if !objects.isEmpty {
+            ForEach(objects,id:\.name) { o in
+                VStack(alignment:.leading,spacing:14) {
+                    specTitle(o.name + " 객체")
+                    if let description = o.description { specText(description) }
+                }.padding(.top,16).padding(.bottom,o.name == objects.last?.name ? 24 : 0)
+            }
         }
     }
 

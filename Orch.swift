@@ -374,6 +374,7 @@ struct Workspace: View {
             if modal == "설계와 테스트 비교" {
                 ScrollView { HStack(alignment:.top,spacing:20) {
                     VStack(alignment:.leading,spacing:16) {
+                        Text(stages[pair]).font(.headline); if pair == 0 { requirementRows } else { design(pair,1,lazy:false) }
                     }.frame(width:350,alignment:.leading)
                     Divider()
                     VStack(alignment:.leading,spacing:16) {
