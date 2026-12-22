@@ -22,6 +22,7 @@ struct AnalysisJob: Codable, Identifiable {
         if let whole = object(raw), whole["type"] as? String ?? "result" == "result" { return whole }
         return raw.split(separator:"\n").reversed().lazy.compactMap { object(String($0)) }.first { $0["type"] as? String == "result" }
     }
+        }
     }
     func touched() -> [String] {
         var calls:[(id:String,path:String)] = [], failed = Set<String>()

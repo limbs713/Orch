@@ -96,6 +96,10 @@ struct AgentCommand {
         precondition(subscription.arguments.contains("--safe-mode") && subscription.environment["ANTHROPIC_API_KEY"] == nil)
         func tools(_ c:AgentCommand) -> String? { c.arguments.firstIndex(of:"--tools").map { c.arguments[$0+1] } }
         precondition(tools(subscription) == "" && !subscription.arguments.contains("--permission-mode"))
+        let reading = try AgentCommand.make(cli:"Claude Code",model:"opus",effort:"High",server:"",key:nil,directory:dir,tools:"Read,Grep,Glob,TaskCreate,TaskUpdate")
+        precondition(tools(reading) == "Read,Grep,Glob,TaskCreate,TaskUpdate" && !reading.arguments.contains("--permission-mode"))
+        let writing = try AgentCommand.make(cli:"Claude Code",model:"opus",effort:"High",server:"",key:nil,directory:dir,tools:"Read,Grep,Glob,Edit,Write,TaskCreate,TaskUpdate")
+        precondition(tools(writing) == "Read,Grep,Glob,Edit,Write,TaskCreate,TaskUpdate" && writing.arguments.joined(separator:" ").contains("--permission-mode acceptEdits"))
         precondition(!writing.arguments.contains(where:{ ["--add-dir","--dangerously-skip-permissions","bypassPermissions"].contains($0) || $0.contains("Bash") }))
         for command in [reading,writing] {
             guard let at = command.arguments.firstIndex(of:"--disallowedTools") else { preconditionFailure("deny rules") }
@@ -104,6 +108,7 @@ struct AgentCommand {
         precondition(!subscription.arguments.contains("--disallowedTools"))
         for (cli,model) in [("Codex","gpt"),("Gemini","gemini")] {
             let plain = try AgentCommand.make(cli:cli,model:model,effort:"High",server:"",key:key,directory:dir)
+            let asked = try AgentCommand.make(cli:cli,model:model,effort:"High",server:"",key:key,directory:dir,tools:"Read,Grep,Glob,Edit,Write,TaskCreate,TaskUpdate")
             precondition(plain.arguments == asked.arguments && !asked.arguments.contains(where:{ $0.contains("Edit") || $0 == "--permission-mode" }))
         }
         print("Agent command checks passed")

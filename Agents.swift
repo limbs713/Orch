@@ -687,6 +687,27 @@ private struct AccountEditor: View {
         precondition(tl[4].title == "/etc/hosts · 실패" && tl[4].text == "denied" && tl[4].detail.isEmpty)
         precondition(tl[5].title == "add · src" && tl[5].text.isEmpty && tl[6].text == #"{"files":{}}"#)
         precondition(AnalysisJob.events(cli:"Codex",raw:tooling).isEmpty && AnalysisJob.events(cli:"Gemini",raw:tooling).isEmpty)
+        // 할 일 목록: 만든 위치의 카드 하나를 갱신한다. 실패한 호출은 반영하지 않고 삭제한 항목은 뺀다.
+        var todo = [String]()
+        func task(_ name:String,_ input:String,_ result:String,error:Bool = false) -> [AnalysisJob.Event] {
+            let id = "k\(todo.count)"
+            todo += [#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"\#(id)","name":"\#(name)","input":\#(input)}]}}"#,
+                #"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"\#(id)","is_error":\#(error),"content":"r"}]},"tool_use_result":\#(result)}"#]
+            return AnalysisJob.events(cli:"Claude Code",raw:todo.joined(separator:"\n"))
+        }
+        precondition(task("TaskCreate",#"{"subject":"실패"}"#,#""Error: x""#,error:true).isEmpty)
+        var td = task("TaskCreate",#"{"subject":"파일 확인","activeForm":"확인 중"}"#,#"{"task":{"id":"1","subject":"파일 확인"}}"#)
+        _ = task("Glob",#"{"pattern":"*.js"}"#,"{}"); _ = task("TaskCreate",#"{"subject":"결과 정리"}"#,#"{"task":{"id":"2","subject":"결과 정리"}}"#)
+        td = task("TaskUpdate",#"{"taskId":"1","status":"in_progress"}"#,#"{"success":true,"taskId":"1"}"#)
+        precondition(td.map(\.kind) == ["할 일","파일 찾기"] && td[0].title == "0 / 2 완료" && td[0].text == "진행 중 · 파일 확인\n대기 · 결과 정리")
+        td = task("TaskUpdate",#"{"taskId":"1","status":"completed"}"#,#"{"success":true,"taskId":"1"}"#)
+        precondition(td[0].title == "1 / 2 완료" && td[0].text == "완료 · 파일 확인\n대기 · 결과 정리")
+        for (result,error) in [(#""Error: denied""#,true),(#"{"success":false,"taskId":"2","error":"Task not found"}"#,false)] {
+            precondition(task("TaskUpdate",#"{"taskId":"2","status":"completed"}"#,result,error:error)[0] == td[0])
+        }
+        td = task("TaskUpdate",#"{"taskId":"2","status":"deleted"}"#,#"{"success":true,"taskId":"2"}"#)
+        precondition(td[0].title == "1 / 1 완료" && td[0].text == "완료 · 파일 확인")
+        precondition(task("TaskUpdate",#"{"taskId":"1","status":"deleted"}"#,#"{"success":true,"taskId":"1"}"#).map(\.kind) == ["파일 찾기"])
         var cj = AnalysisJob(agent:Analyst(account:UUID(),cli:"Claude Code",model:"m",effort:"High",server:"",api:false),stage:3)
         let legacy = try JSONDecoder().decode(AnalysisJob.self,from:Data(#"{"id":"\#(UUID().uuidString)","agent":{"account":"\#(UUID().uuidString)","cli":"Claude Code","model":"m","effort":"High","server":"","api":false},"stage":3,"started":0,"owner":1}"#.utf8))
     }

@@ -324,6 +324,7 @@ enum Automation {
         try fm.createDirectory(at:job.directory,withIntermediateDirectories:false)
         defer { try? fm.removeItem(at:job.directory) }
         try JSONEncoder().encode(job).write(to:job.file("job"))
+        precondition(AnalysisJob.restore(job.id)?.snapshot == job.snapshot && AnalysisJob.restore(job.id)?.tools == "Read,Grep,Glob,Edit,Write,TaskCreate,TaskUpdate")
         func agent(_ calls:[(String,String)],denied:Set<Int> = []) throws {
             let lines = calls.enumerated().flatMap { n,call in
                 [["type":"assistant","message":["content":[["type":"tool_use","id":"t\(n)","name":call.0,"input":["file_path":call.1.hasPrefix("/") ? call.1 : root.path + "/" + call.1,"content":"x"]]]]],
@@ -332,6 +333,7 @@ enum Automation {
             try Data((["{\"type\":\"system\",\"subtype\":\"init\"}"] + lines).joined(separator:"\n").utf8).write(to:job.file("stdout"))
         }
         func written() throws -> [String:String] { try Worktree.written(root,since:job.snapshot!,touched:job.touched()) }
+        try agent([("Edit","app.py"),("Write","helper.py"),("Write","tests/test_extra.py"),("Read","test_new.py"),("TaskUpdate","test_new.py")])
         precondition(job.touched().count == 3)
         try write("app.py","def add(a,b): return a+b  # agent\n"); try write("helper.py","def helper(): pass\n"); try write("tests/test_extra.py","def test_x(): assert True\n")
         try write("test_new.py","# user edit during the job\n")
