@@ -13,6 +13,7 @@ extension Workspace {
         if tab == pages.count-1 { historyList }
         else if f.requirements.isEmpty {
             Text("요구사항을 정리하면 연결된 설계와 테스트 항목을 확인할 수 있습니다.").foregroundStyle(.secondary)
+            Button("요구사항 보기") { selected = 0; tab = 0 }.buttonStyle(OrchButton())
         } else {
             if selected > f.step { Label("미리 보기 · 현재 단계에서 승인하거나 결과를 기록할 수 있습니다.",systemImage:"eye").foregroundStyle(.secondary) }
             if selected <= 2 {
@@ -26,6 +27,7 @@ extension Workspace {
             HStack {
                 Text("구현한 항목").font(.headline)
                 badge("\(f.completedTasks?.count ?? 0) / \(plans.count)",purple)
+                Spacer(); Button("변경 파일 보기") { show("변경 내역") }.buttonStyle(OrchButton()).disabled(f.workPath == nil)
             }
             ForEach(plans.indices,id:\.self) { i in
                 let p = plans[i]
@@ -48,8 +50,10 @@ extension Workspace {
             if !failedOnly, let files = f.testFiles?[level], !files.isEmpty {
                 HStack {
                     Text(files.joined(separator:"\n")).font(.callout)
+                    Spacer(); Button("변경 파일 보기") { show("변경 내역") }.buttonStyle(OrchButton())
                 }
                 if let log = f.executionLogs?[level] {
+                    DisclosureGroup("실행 기록") { Text(verbatim:log).font(.callout).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading) }.disclosureGroupStyle(OrchDisclosure())
                 }
             }
             }
@@ -71,6 +75,7 @@ extension Workspace {
                     HStack {
                         Text(check.id).font(.caption); badge(check.priority,purple)
                     }
+                }.disclosureGroupStyle(OrchDisclosure())
             }
         }
     }
@@ -79,12 +84,15 @@ extension Workspace {
         return badge(value,value == "실패" ? .red : value == "통과" ? green : .gray)
     }
     @ViewBuilder var testControls: some View {
+            ProgressView().progressViewStyle(OrchSpinner())
         } else if f.testRoot == nil {
             Spacer()
+            if Analyst.current(f.step) == nil { Button("에이전트 설정") { show("설정") }.buttonStyle(OrchButton()) }
         } else {
             let passed = f.blocker == nil && f.testError == nil
             Text(message).lineLimit(2).help(message)
             Spacer()
+            Button("실행 설정") { settingsProject = f.project; show("프로젝트 설정") }.buttonStyle(OrchButton())
             if passed {
             } else {
             }
@@ -94,6 +102,8 @@ extension Workspace {
         HStack {
             if f.failed {
                 Label("실패한 항목을 확인하고 원인을 분류하세요.",systemImage:"exclamationmark.triangle").foregroundStyle(.red)
+                Spacer(); Button("실패 항목 보기") { tab = 1 }.buttonStyle(OrchButton())
+                Button("원인 분류 및 재검증") { cause = 0; show("실패 원인") }.buttonStyle(OrchButton(.primary))
             } else if f.step == 7 {
             } else {
                 Spacer()
@@ -111,6 +121,8 @@ extension Workspace {
             if let test {
                 if (f.retries?[test.id] ?? 0) >= 3 { Text("같은 항목이 세 번 이상 실패했습니다. 담당자와 원인을 검토한 뒤 조치 내용을 남겨 주세요.").foregroundStyle(amber) }
             }
+            OrchSegment(selection:$cause,options:[(0,"구현 결함"),(1,"테스트 결함"),(2,"설계 결함")]).accessibilityLabel("원인")
+            OrchInput(hint:"원인과 조치 내용을 입력하세요.",text:$note,axis:.vertical,lineLimit:2...5)
         }
     }
     var retryTarget:Int { cause == 0 ? 3 : cause == 1 ? f.step : 6-f.step }
@@ -121,7 +133,10 @@ private struct ResultEntry: View {
     @State private var observation = ""
     var body: some View {
         HStack {
+            OrchInput(hint:"실제 결과나 실행 로그 위치를 입력하세요.",text:$observation,axis:.vertical,lineLimit:1...5)
             HStack {
+                Button("실패") { submit(false,observation); observation = "" }.buttonStyle(OrchButton(.danger,small:true))
+                Button("통과") { submit(true,observation); observation = "" }.buttonStyle(OrchButton(.primary,small:true))
             }.disabled(observation.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
         }
     }
@@ -152,11 +167,17 @@ struct DraftReview: View {
                     }
                 }.frame(width:330)
                 VStack(alignment:.leading,spacing:10) {
+                    OrchInput(hint:"요구사항",text:$detail,axis:.vertical,lineLimit:2...4)
+                    OrchInput(hint:"시작 조건",text:$setup)
+                    OrchInput(hint:"사용자 행동",text:$action)
+                    OrchInput(hint:"확인할 내용",text:$check,axis:.vertical,lineLimit:2...3)
                     Button("목록에 추가") {
                         rows.append(Requirement(name,detail,Scenario(setup,action,check)))
                         name = ""; detail = ""; setup = ""; action = ""; check = ""
+                    }.buttonStyle(OrchButton()).disabled([name,detail,setup,action,check].contains { $0.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty })
                     ScrollView {
                         ForEach(rows.indices,id:\.self) { i in
+                            HStack { Text(rows[i].name); Spacer(); Button("삭제") { rows.remove(at:i) }.buttonStyle(OrchButton(.danger,small:true)) }
                         }
                     }
                 }
@@ -191,16 +212,21 @@ struct PlanEditor: View {
                     let status = options.first { value in !responses.contains { $0.status == value } } ?? options[0]
                     let entry = APIResponse(status:status,condition:"",body:success ? "{}" : #"{"code":"","message":""}"#)
                     responses.insert(entry,at:success ? responses.firstIndex(where:{ !$0.success }) ?? responses.count : responses.count)
+                }.buttonStyle(OrchButton(small:true))
             }
             ForEach($responses) { $entry in
                 if entry.success == success {
                     VStack(alignment:.leading,spacing:7) {
                         HStack {
+                            OrchSelect("HTTP 상태",selection:$entry.status,options:(options.contains(entry.status) ? options : options + [entry.status]).map { ($0,APIResponse.label($0)) }).frame(width:310)
                             Spacer()
+                            Button("삭제") { responses.removeAll { $0.id == entry.id } }.buttonStyle(OrchButton(.danger,small:true))
                                 .disabled(success && responses.filter(\.success).count == 1)
                         }
+                        OrchInput(hint:"이 응답을 반환하는 조건",text:$entry.condition,axis:.vertical)
                         if entry.noBody { Text("응답 본문 없음").font(.callout) }
                         else {
+                            OrchInput(hint:"응답 본문 (JSON)",text:$entry.body,axis:.vertical,lineLimit:2...10)
                             if APIResponse.pretty(entry.body) == nil { Text("응답 본문을 올바른 JSON 형식으로 입력해 주세요.").foregroundStyle(.red) }
                         }
                     }.padding(10).background(mist,in:RoundedRectangle(cornerRadius:8))
@@ -235,6 +261,7 @@ struct PlanEditor: View {
                     }
                 }.padding(4)
             }.frame(height:415)
+            HStack { Spacer(); Button("취소") { dismiss() }.buttonStyle(OrchButton()); Button("저장") { submit() }.buttonStyle(OrchButton(.primary)).disabled(!valid) }
         }.padding(24).frame(width:610)
     }
     var valid:Bool {
@@ -242,5 +269,6 @@ struct PlanEditor: View {
         return values.allSatisfy { !$0.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }
     }
     func field(_ label:String,_ value:Binding<String>) -> some View {
+        VStack(alignment:.leading) { Text(label).bold(); OrchInput(hint:label,text:value,axis:.vertical,lineLimit:1...4) }
     }
 }
