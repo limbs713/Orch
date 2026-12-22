@@ -159,6 +159,7 @@ struct FeatureDocuments {
                 return "##### HTTP \(r.status) · \(cell(r.condition))\n\n\(body)" + (p.templated && success && !r.noBody ? explanation(r) : "")
             }.joined(separator: "\n\n")
         }
+        let history = table("순서|변경 내용", f.sharedHistory.enumerated().map { [String($0.offset+1), $0.element] })
         let components = f.architectureData?.components ?? []
         let outside = components.filter { $0.kind == "외부 시스템" }
         let held = f.allRequirements.indices.filter { !indices.contains($0) }
@@ -315,6 +316,11 @@ struct FeatureDocuments {
         // 완료로 옮기기 전에는 문서 머리말에 "완료"로 표시하지 않는다
         var story = Feature.samples[3]
         func headed(_ title:String) -> Bool { FeatureDocuments(f:story).files().values.allSatisfy { $0.contains("(UTC) · 날씨 · \(title)\n") } }
+        story.workID = UUID(); story.designLevel = 2; let log = story.history.count
+        list.refer(story.workID,VaultReferences(documents:["개인 노트 · 1.md","메모/개인 노트 2.md"].map { VaultDocument(path:"docs/" + $0,name:$0) },error:"읽지 못함: 개인 노트 3.md"),stage:1)
+        list.refer(story.workID,VaultReferences(error:"읽지 못함: 개인 노트 4.md"),stage:2); list.refer(story.workID,VaultReferences(),stage:3); story = list[0]
+        let shared = FeatureDocuments(f:story).files().values; precondition(!shared.contains { $0.contains("개인 노트") } && shared.filter { $0.contains("관련 문서 2개 참조|") }.count == 2)
+        print("단계별 문서와 중복 저장, 참조한 문서의 이름 제외 확인 완료")
     }
 }
 #endif
