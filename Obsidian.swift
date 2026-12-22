@@ -83,6 +83,7 @@ actor VaultClient {
     @MainActor static var ready:Bool { login != nil && login?.username == VaultLink.saved?.server }   // 키체인을 조회하지 않고 요청할 수 있는지
         guard let link = VaultLink.saved else { throw VaultError(.other,"앱 설정의 Obsidian에서 먼저 연결해 주세요.") }
         if login?.username != link.server {
+            let task = loading ?? Task { try await load() }
             loading = task; defer { loading = nil }
         }
         guard let login, login.username == link.server else { throw VaultError(.token,"앱 설정의 Obsidian에서 토큰을 다시 입력해 주세요.") }
@@ -263,7 +264,11 @@ actor VaultClient {
     @MainActor private static var queue:Task<Date?,Error>?
     // 완료한 스토리의 설계 문서를 저장하고 그 완료 시각을 돌려줍니다. 차례가 되었을 때 next가 nil이면 쓰지 않습니다.
         let job = Task { @MainActor [before = queue] in
+            // 토큰은 기다리기 전에 조회해서, 함께 시작한 저장이 키체인 조회 한 번을 나눠 씁니다.
+            let first = await Task { @MainActor in try await client() }.result
+            _ = await before?.result   // 앞선 저장이 실패해도 이어서 실행합니다. 조회 오류를 이보다 먼저 던지면 대기열이 끊겨 저장이 다시 겹칩니다.
             guard let (story,folder) = next() else { return nil as Date? }
+            _ = try first.get()
             return story.completedAt
         }
         queue = job
@@ -813,6 +818,22 @@ final class MockVault: @unchecked Sendable {
             precondition(kept == pair.map { FeatureDocuments(f:$0).files().count },"겹치는 저장에서 문서가 사라짐: \(titles) → \(kept)")
             precondition(dates == [pair[0].completedAt,nil,nil,nil,pair[1].completedAt] && mock.with { $0.files.count } == kept.reduce(0,+) && mock.calls("create").count == kept.reduce(0,+) + 1)   // 실패한 쓰기 1건
         }
+        // 토큰 조회가 실패하면 함께 기다리던 저장은 조회 한 번을 나눠 쓰고 모두 실패합니다. 그 앞뒤의 저장은 여전히 겹치지 않습니다.
+        @MainActor final class Keychain {
+        }
+        UserDefaults.standard.register(defaults:[VaultLink.key:try JSONEncoder().encode(VaultLink(server:mock.url,name:"",version:""))])   // 메모리에만 두고 저장하지 않습니다.
+        mock.with { $0.files = [:]; $0.log = []; $0.failing = { _,_ in nil } }
+        let keychain = Keychain(), http = try client(), ends = [story("보고서"),story("보고서")], refusals = (0..<5).map { story("거부 \($0)") }
+        func enqueue(_ f:Feature,_ client:@escaping @MainActor () async throws -> VaultClient) -> Task<Date?,Error> { Task { @MainActor in try await VaultClient.archive(with:client) { (f,"docs") } } }
+        let jobs = [enqueue(ends[0]) { http }] + refusals.map { enqueue($0) { try await VaultClient.saved { try await keychain.load() } } } + [enqueue(ends[1]) { http }]
+        var dates = [Date?](); for job in jobs { dates.append(try? await job.value) }
+        precondition(keychain.count == 1,"토큰 조회 \(keychain.count)회")
+        let owners = mock.with { m in m.files.values.map(docOwner) }
+        precondition(dates == [ends[0].completedAt] + refusals.map { _ in nil } + [ends[1].completedAt] && owners.count == count * 2 && ends.allSatisfy { f in owners.filter { $0 == f.workID }.count == count },"\(dates) \(owners.count)")
+        keychain.login = Login(username:mock.url,password:mock.token)
+        let later = try await enqueue(refusals[0]) { try await VaultClient.saved { try await keychain.load() } }.value
+        precondition(later == refusals[0].completedAt && keychain.count == 2 && mock.with { $0.files.count } == count * 3); VaultClient.login = nil
+        mock.with { $0.delay = { _,_ in 0 } }
         // 같은 완료 시각은 한 번만 저장하고, 다시 완료하면 다시 저장합니다. 실행한 적이 없는 스토리는 저장하지 않습니다.
         var f = first; precondition(f.needsArchive); f.vaultSavedAt = f.completedAt; precondition(!f.needsArchive)
         f = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(f)); precondition(!f.needsArchive)

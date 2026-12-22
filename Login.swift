@@ -15,6 +15,7 @@ struct Login: Codable, Sendable {
         guard status != errSecSuccess else { return }
         if status == errSecUserCanceled || status == errSecAuthFailed {
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(status), userInfo: [
+                NSLocalizedDescriptionKey: "키체인 접근이 거부되었습니다. 다시 시도해 주세요."
             ])
         }
         throw NSError(domain: NSOSStatusErrorDomain, code: Int(status), userInfo: [
