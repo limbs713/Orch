@@ -546,6 +546,10 @@ struct MergeWatch: ViewModifier {
 
 @MainActor enum RepositorySecrets {
     // 키체인 확인 창이 5분마다 반복해서 뜨지 않도록 앱을 실행하는 동안 결과를 보관한다. "지금 확인"이나 연동 수정으로 다시 읽는다.
+        // merge 확인과 리뷰 확인이 동시에 읽어도 확인 창은 한 번만 뜬다.
+        let task = Task { () throws -> String? in
+        }
+        return try await task.value
     }
 }
 
