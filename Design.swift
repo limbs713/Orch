@@ -611,6 +611,8 @@ func jsonDisplay(_ text:String) -> String {
         return String(repeating:" ",count:(line.count - body.count)*3) + body.replacingOccurrences(of:#"^("(?:[^"\\]|\\.)*") : "#,with:"$1: ",options:.regularExpression)
     }.joined(separator:"\n")
 }
+func jsonBlock(_ raw:String, title:String? = nil) -> some View {
+    let text = raw.replacingOccurrences(of:#"(?<!\\)\\/"#,with:"/",options:.regularExpression) // JSONSerialization이 붙인 \/ 이스케이프를 뗀다.
     let copy = Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text,forType:.string) } label: {
         Image(systemName:"doc.on.doc").foregroundStyle(Color(white:0.7))
     }.buttonStyle(.plain)
