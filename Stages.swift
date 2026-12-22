@@ -110,6 +110,12 @@ extension Workspace {
                 Spacer(); Button("실패 항목 보기") { tab = 1 }.buttonStyle(OrchButton())
                 Button("원인 분류 및 재검증") { cause = 0; show("실패 원인") }.buttonStyle(OrchButton(.primary))
             } else if f.step == 7 {
+                VStack(alignment:.leading,spacing:8) {
+                    HStack {
+                        mergeActions
+                    }
+                    vaultStatus
+                }
             } else {
                 if let blocker = f.blocker { Text(blocker).lineLimit(2).help(blocker) }
                 Spacer()

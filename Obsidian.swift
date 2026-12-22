@@ -334,7 +334,15 @@ extension Workspace {
     }
     @ViewBuilder var vaultStatus:some View {
         if let id = f.workID, f.needsArchive {
+            if archiving.contains(id) { HStack { ProgressView().progressViewStyle(OrchSpinner()); Text("Obsidian에 저장 중").lineLimit(1) } }
             else if let error = f.vaultError {
+                HStack {
+                    VStack(alignment:.leading,spacing:2) {
+                        Text("Obsidian 저장 실패").bold().lineLimit(1)
+                        Text(verbatim:error).font(.callout).lineLimit(2)
+                    }.foregroundStyle(.red).help(error)
+                    Button("다시 저장") { archive(id) }.buttonStyle(OrchButton()).fixedSize()
+                }
             } else if vaultLink != nil && ProjectConfig.load(f.project).vaultFolder != nil {   // 폴더를 지정하기 전에 완료한 스토리
                 Button("Obsidian에 저장") { archive(id) }.buttonStyle(OrchButton()).fixedSize().disabled(locked)
             }
@@ -919,6 +927,7 @@ final class MockVault: @unchecked Sendable {
             precondition(dates == [pair[0].completedAt,nil,nil,nil,pair[1].completedAt] && mock.with { $0.files.count } == kept.reduce(0,+) && mock.calls("create").count == kept.reduce(0,+) + 1)   // 실패한 쓰기 1건
         }
         // 토큰 조회가 실패하면 함께 기다리던 저장은 조회 한 번을 나눠 쓰고 모두 실패합니다. 그 앞뒤의 저장은 여전히 겹치지 않습니다.
+        @MainActor final class Lab { var items:[Feature]; nonisolated init(_ items:[Feature]) { self.items = items } }
         @MainActor final class Keychain {
             var count = 0, login:Login?, wait = 0.05
             func load() async throws -> Login? { count += 1; try await Task.sleep(for:.seconds(wait)); guard let login else { throw VaultError(.token,"거부") }; return login }
@@ -936,6 +945,17 @@ final class MockVault: @unchecked Sendable {
         let later = try await enqueue(refusals[0]) { try await VaultClient.saved { try await keychain.load() } }.value
         precondition(later == refusals[0].completedAt && keychain.count == 2 && mock.with { $0.files.count } == count * 3); VaultClient.login = nil
         mock.with { $0.delay = { _,_ in 0 } }
+        // merge 확인 한 번으로 완료한 스토리를 모두 저장하고, 저장을 기다리는 동안 새 변경이 생겨 진행 중으로 돌아간 스토리는 저장하지 않습니다.
+        mock.with { $0.files = [:]; $0.delay = { tool,_ in tool == "list_vault_files" ? 0.2 : 0 } }
+        let earlier = await MainActor.run { completions(checked.items) }
+        await MainActor.run { for i in 0..<3 { checked.items[i].accept(outcome(.merged)) }; checked.items[3].accept(outcome(.failed)) }
+        let latest = await MainActor.run { completions(checked.items) }, queued = latest.keys.filter { earlier[$0] != latest[$0] }; let finished = await MainActor.run { checked.items.prefix(3).compactMap(\.workID) }; precondition(earlier.isEmpty && Set(queued) == Set(finished))
+        let saves = await MainActor.run { checked.items.prefix(3).map { f in Task { @MainActor in try await VaultClient.archive(with:{ http }) { checked.items.first { $0.workID == f.workID && $0.needsArchive }.map { ($0,"docs") } } } } }
+        try await Task.sleep(for:.milliseconds(50)); await MainActor.run { checked.items[2].accept(outcome(.unmerged)) }
+        dates = []; for save in saves { dates.append(try await save.value) }
+        let ended = await MainActor.run { checked.items }
+        precondition(dates == [ended[0].completedAt,ended[1].completedAt,nil] && dates[0] != nil && dates[1] != nil && ended[2].completedAt == nil,"\(dates)")
+        precondition(Set(mock.with { $0.files.values.compactMap(docOwner) }) == Set(ended.prefix(2).compactMap(\.workID))); mock.with { $0.delay = { _,_ in 0 } }
         // 같은 완료 시각은 한 번만 저장하고, 다시 완료하면 다시 저장합니다. 실행한 적이 없는 스토리는 저장하지 않습니다.
         var f = first; precondition(f.needsArchive); f.vaultSavedAt = f.completedAt; precondition(!f.needsArchive)
         f = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(f)); precondition(!f.needsArchive)

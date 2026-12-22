@@ -310,6 +310,7 @@ struct Workspace: View {
                         }
                     }.padding(26)
                 }
+                Divider(); footer.padding(.horizontal,26).padding(.vertical,8).frame(minHeight:66)
             }.background(Color.white)
             }
         }.foregroundStyle(ink).buttonStyle(OrchButton()).frame(minWidth:1000,minHeight:660)
