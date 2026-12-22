@@ -14,6 +14,170 @@ func startFolder(_ saved:String?, home:String) -> String {
 func pill(_ str:String,_ color:Color) -> some View {
     Text(str).font(.system(size:11,weight:.semibold)).foregroundStyle(color).padding(.horizontal,9).padding(.vertical,4).background(color.opacity(0.1),in:Capsule())
 }
+struct OrchButton: ButtonStyle {
+    enum Kind { case regular, primary, danger }
+    let kind:Kind, small:Bool
+    @Environment(\.isEnabled) private var enabled
+    init(_ kind:Kind = .regular,small:Bool = false) { self.kind = kind; self.small = small }
+    func makeBody(configuration:Configuration) -> some View {
+        configuration.label.font(.system(size:small ? 12 : 13,weight:.semibold))
+            .foregroundStyle(kind == .primary ? Color.white : kind == .danger ? Color.red : ink)
+            .padding(.horizontal,small ? 10 : 14).frame(minHeight:small ? 28 : 35)
+            .background(kind == .primary ? purple : kind == .regular ? .white : .clear,in:RoundedRectangle(cornerRadius:small ? 7 : 9))
+            .overlay(RoundedRectangle(cornerRadius:small ? 7 : 9).strokeBorder(kind == .regular ? ink.opacity(0.19) : .clear))
+            .contentShape(Rectangle()).opacity(!enabled ? 0.45 : configuration.isPressed ? 0.68 : 1)
+    }
+}
+struct OrchInput: View {
+    let hint:String
+    @Binding var text:String
+    @FocusState private var focused:Bool
+    @Environment(\.isEnabled) private var enabled
+    var body:some View {
+        Group { if secure { SecureField(hint,text:$text) } else { TextField(hint,text:$text,axis:axis).lineLimit(lineLimit) } }
+            .textFieldStyle(.plain).focused($focused).focusEffectDisabled()
+    }
+}
+struct OrchToggle: ToggleStyle {
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration:Configuration) -> some View {
+        Button { withAnimation(.easeOut(duration:0.15)) { configuration.isOn.toggle() } } label: {
+            HStack(spacing:12) {
+                configuration.label.font(.system(size:14)).foregroundStyle(ink); Spacer(minLength:0)
+                Capsule().fill(configuration.isOn ? purple : ink.opacity(0.2)).frame(width:34,height:20)
+                    .overlay(alignment:configuration.isOn ? .trailing : .leading) { Circle().fill(.white).shadow(color:ink.opacity(0.25),radius:1,y:0.5).padding(2) }
+            }.contentShape(Rectangle()).opacity(enabled ? 1 : 0.45)
+        }.buttonStyle(.plain).accessibilityElement(children:.combine).accessibilityAddTraits(.isToggle).accessibilityValue(configuration.isOn ? "켬" : "끔")
+    }
+}
+struct OrchSelect<T:Hashable>: View {
+    let title:String
+    @Binding var selection:T
+    let options:[(T,String)]
+    @State private var open = false
+    @State private var cursor = 0
+    @FocusState private var focused:Bool
+    @Environment(\.isEnabled) private var enabled
+    init(_ title:String,selection:Binding<T>,options:[(T,String)]) { self.title = title; _selection = selection; self.options = options }
+    var body:some View {
+        let current = options.first { $0.0 == selection }?.1 ?? title
+        Button { open = true } label: {
+            HStack(spacing:8) { Text(current).lineLimit(1); Spacer(minLength:0); Image(systemName:"chevron.down").font(.system(size:10,weight:.semibold)) }
+                .font(.system(size:14)).foregroundStyle(ink).padding(.horizontal,12).frame(maxWidth:.infinity,minHeight:38)
+                .background(.white,in:RoundedRectangle(cornerRadius:9))
+                .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(open ? purple : ink.opacity(0.22),lineWidth:open ? 1.5 : 1))
+                .contentShape(Rectangle()).opacity(enabled ? 1 : 0.45)
+        }.buttonStyle(.plain).accessibilityLabel(title).accessibilityValue(current)
+            .popover(isPresented:$open,arrowEdge:.bottom) { list }
+    }
+    private var list:some View {
+        VStack(spacing:0) {
+            ForEach(options.indices,id:\.self) { i in
+                let selected = options[i].0 == selection
+                Button { choose(i) } label: {
+                    HStack { Text(options[i].1).lineLimit(1); Spacer(); if selected { Image(systemName:"checkmark").foregroundStyle(purple) } }
+                        .padding(.horizontal,10).frame(height:32).contentShape(Rectangle())
+                        .background(selected ? purple.opacity(0.12) : cursor == i ? mist : .clear,in:RoundedRectangle(cornerRadius:6))
+                }.buttonStyle(.plain).onHover { if $0 { cursor = i } }
+            }
+        }.padding(6).frame(minWidth:170).fixedSize().foregroundStyle(ink).background(.white)
+            .focusable().focused($focused).focusEffectDisabled()
+            .onAppear { cursor = options.firstIndex { $0.0 == selection } ?? 0; focused = true }
+            .onKeyPress(.downArrow) { cursor = min(options.count-1,cursor+1); return .handled }
+            .onKeyPress(.upArrow) { cursor = max(0,cursor-1); return .handled }
+            .onKeyPress(.return) { if options.indices.contains(cursor) { choose(cursor) }; return .handled }
+            .onKeyPress(.escape) { open = false; return .handled }
+    }
+    private func choose(_ i:Int) { open = false; selection = options[i].0 }
+}
+struct OrchSegment<T:Hashable>: View {
+    @Binding var selection:T
+    let options:[(T,String)]
+    @Environment(\.isEnabled) private var enabled
+    var body:some View {
+        HStack(spacing:2) {
+            ForEach(options.indices,id:\.self) { i in
+                let selected = options[i].0 == selection
+                Button { selection = options[i].0 } label: {
+                    Text(options[i].1).font(.system(size:13,weight:.semibold)).foregroundStyle(selected ? purple : ink.opacity(0.7)).lineLimit(1)
+                        .frame(maxWidth:.infinity,minHeight:29).background(selected ? Color.white : .clear,in:RoundedRectangle(cornerRadius:7))
+                        .overlay(RoundedRectangle(cornerRadius:7).strokeBorder(selected ? ink.opacity(0.14) : .clear)).contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }.padding(3).background(mist,in:RoundedRectangle(cornerRadius:9))
+            .overlay(RoundedRectangle(cornerRadius:9).strokeBorder(ink.opacity(0.1))).opacity(enabled ? 1 : 0.45)
+    }
+}
+struct OrchDisclosure: DisclosureGroupStyle {
+        }
+    }
+}
+struct OrchSpinner: ProgressViewStyle {
+    func makeBody(configuration:Configuration) -> some View {
+        HStack(spacing:8) {
+            TimelineView(.animation) { context in
+                Circle().trim(from:0,to:0.7).stroke(purple,style:StrokeStyle(lineWidth:2,lineCap:.round))
+                    .background(Circle().stroke(purple.opacity(0.15),lineWidth:2))
+                    .rotationEffect(.degrees(context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy:0.9) / 0.9 * 360))
+            }.frame(width:14,height:14).padding(1).accessibilityLabel("진행 중")
+            configuration.label
+        }
+    }
+}
+struct OrchMenu<Content:View>: View {
+    let title:String
+    @ViewBuilder let content:() -> Content
+    @State private var open = false
+    init(_ title:String,@ViewBuilder content:@escaping () -> Content) { self.title = title; self.content = content }
+    var body:some View {
+        Button { open = true } label: { HStack(spacing:6) { Text(title); Image(systemName:"chevron.down").font(.system(size:10,weight:.semibold)) } }
+            .buttonStyle(OrchButton())
+            .popover(isPresented:$open,arrowEdge:.bottom) {
+                VStack(alignment:.leading,spacing:0) { content() }.buttonStyle(OrchMenuItem { open = false })
+                    .padding(6).frame(minWidth:180).fixedSize().foregroundStyle(ink).background(.white)
+            }
+    }
+}
+private struct OrchMenuItem: PrimitiveButtonStyle {
+    let close:() -> Void
+    func makeBody(configuration:Configuration) -> some View { OrchMenuRow(configuration:configuration,close:close) }
+}
+private struct OrchMenuRow: View {
+    let configuration:PrimitiveButtonStyleConfiguration, close:() -> Void
+    @State private var hover = false
+    @Environment(\.isEnabled) private var enabled
+    var body:some View {
+        Button { close(); configuration.trigger() } label: {
+            configuration.label.font(.system(size:14)).padding(.horizontal,10).frame(maxWidth:.infinity,minHeight:32,alignment:.leading).contentShape(Rectangle())
+                .background(hover && enabled ? mist : .clear,in:RoundedRectangle(cornerRadius:6)).opacity(enabled ? 1 : 0.45)
+        }.buttonStyle(.plain).onHover { hover = $0 }
+    }
+}
+private struct OrchConfirm: ViewModifier {
+    let title:String
+    @Binding var isPresented:Bool
+    func body(content:Content) -> some View {
+        content.disabled(isPresented).overlay {
+            if isPresented {
+                ZStack {
+                    ink.opacity(0.26).ignoresSafeArea()
+                    VStack(alignment:.leading,spacing:20) {
+                        Text(title).font(.title2.bold())
+                        if !message.isEmpty { Text(message).lineSpacing(4).fixedSize(horizontal:false,vertical:true) }
+                        HStack(spacing:10) {
+                            Spacer()
+                        }
+                    }.padding(28).frame(width:460).foregroundStyle(ink)
+                        .background { RoundedRectangle(cornerRadius:20).fill(.white).shadow(color:ink.opacity(0.16),radius:28,y:12) }
+                        .accessibilityAddTraits(.isModal)
+                }
+            }
+        }
+    }
+}
+extension View {
+    }
+}
 #if !CHECK
 @main enum OrchEntry {
     @MainActor static func main() {

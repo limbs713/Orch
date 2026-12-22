@@ -8,6 +8,28 @@ Orch 앱의 화면에는 macOS가 기본으로 그려 주는 컨트롤 모양을
 - 대신 사용할 것: 앱의 자체 컴포넌트(`OrchButton`, `OrchInput` 등 `Orch`로 시작하는 컴포넌트와 `pill`, `badge`, `.panel()`)와 색 상수(`ink`, `mist`, `purple`, `green`, `amber`). 필요한 컴포넌트가 없으면 같은 모양 규칙(흰 배경, 모서리 반경 9, `ink.opacity(0.19~0.22)` 테두리, 강조색 `purple`)으로 자체 컴포넌트를 추가한다.
 - 폴더 선택은 앱의 `FolderBrowser`를 사용한다.
 
+### 자체 컴포넌트 목록
+
+모두 `Orch.swift` 위쪽(색 상수와 `pill` 아래)에 있고, 모든 빌드(검사 빌드 포함)에서 보인다.
+
+| 기본 API | 대체 방법 |
+|---|---|
+| `Button("저장") {}` (스타일 없음, `.bordered`) | `Button("저장") {}.buttonStyle(OrchButton())`. 화면 최상위에 `.buttonStyle(OrchButton())`을 한 번 붙여도 된다(안쪽의 `.plain`은 유지됨). 시트 안은 시트 루트에 따로 붙인다. |
+| `.buttonStyle(.borderedProminent)` | `.buttonStyle(OrchButton(.primary))` |
+| `Button("삭제",role:.destructive)` | `Button("삭제") {}.buttonStyle(OrchButton(.danger))` |
+| `.controlSize(.small)` 버튼 | `.buttonStyle(OrchButton(small:true))` (`OrchButton(.primary,small:true)`도 가능) |
+| `TextField("힌트",text:$x)` | `OrchInput(hint:"힌트",text:$x)` (`.onSubmit`, `.disabled` 그대로 사용) |
+| `TextField("힌트",text:$x,axis:.vertical).lineLimit(3...6)` | `OrchInput(hint:"힌트",text:$x,axis:.vertical,lineLimit:3...6)` |
+| `SecureField("힌트",text:$x)` | `OrchInput(hint:"힌트",text:$x,secure:true)` |
+| `Toggle("이름",isOn:$x)` | `Toggle("이름",isOn:$x).toggleStyle(OrchToggle())` (라벨 왼쪽, 스위치 오른쪽 끝. 가로로 늘어놓을 때는 `.fixedSize()`) |
+| `Picker("시간",selection:$x) { Text("a").tag(1) }` | `OrchSelect("시간",selection:$x,options:[(1,"a"),(2,"b")])` (첫 인자는 접근성 이름이자 일치하는 값이 없을 때의 표시) |
+| `Picker(...).pickerStyle(.segmented)` | `OrchSegment(selection:$x,options:[(1,"a"),(2,"b")])` |
+| `DisclosureGroup("제목") { ... }` | `DisclosureGroup("제목") { ... }.disclosureGroupStyle(OrchDisclosure())` (`label:` 형태와 `isExpanded:`도 그대로) |
+| `ProgressView()`, `ProgressView("문구")` | `ProgressView().progressViewStyle(OrchSpinner())` (`.controlSize(...)`는 지운다) |
+| `Menu("작업 기록") { Button(...) }` | `OrchMenu("작업 기록") { Button(...) }` (항목을 누르면 목록이 닫힘, `.disabled` 그대로) |
+| `.alert(제목,isPresented:$x) { 취소, 삭제 } message: { Text(설명) }` | `.orchConfirm(제목,isPresented:$x,message:설명,confirm:"삭제",role:.danger) { 동작 }`. 확인 버튼만 있으면 `cancel:nil`. 작은 버튼이 아니라 화면(또는 시트) 루트에 붙인다(그 영역을 덮는다). |
+| `NSOpenPanel` | `FolderBrowser(path:시작경로,git:false,cancel:{ ... }) { path in ... }` (`git` 기본값 `true`는 Git 저장소 최상위만 선택 가능) |
+
 ## 글꼴
 
 - 고정폭 글꼴(`.monospaced()`, `design:.monospaced`)을 사용하지 않는다. 코드와 JSON도 앱의 기본 글꼴로 표시한다. 숫자 폭을 맞추는 `monospacedDigit()`만 허용한다.

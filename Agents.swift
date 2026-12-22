@@ -85,17 +85,20 @@ struct AgentSettings: View {
     @State private var savingPreset = false
     @State private var deletingPreset = false
     @State private var missing: [String] = []
+    @State private var browsing = false
     private var ready: [Account] { config.accounts.filter { !$0.available.isEmpty } }
     var body: some View {
         VStack(alignment:.leading, spacing:0) {
             HStack {
                 VStack(alignment:.leading,spacing:3) { Text("설정").font(.title2.bold()); Text("설정은 자동으로 저장되며 모든 프로젝트에 적용됩니다.").font(.callout) }; Spacer()
+                Button("닫기", action:close).keyboardShortcut(.cancelAction).disabled(checking != nil).buttonStyle(OrchButton())
             }.padding(.horizontal,24).padding(.vertical,18)
             Divider()
             HStack(spacing:0) {
                 VStack(alignment:.leading,spacing:4) {
                     ForEach(categories,id:\.0) { name,icon in
                         Button { category = name } label: {
+                            HStack(spacing:9) { Image(systemName:icon).frame(width:20); Text(name).lineLimit(1).fixedSize(); Spacer(minLength:0) }
                                 .frame(height:22).padding(9).background(category == name ? purple.opacity(0.11) : .clear,in:RoundedRectangle(cornerRadius:7)).contentShape(Rectangle())
                         }.buttonStyle(.plain)
                     }
@@ -115,25 +118,39 @@ struct AgentSettings: View {
         .sheet(item:$editing) { item in
             AccountEditor(original:item, config:$config) { editing = nil }
         }
+        .orchConfirm("프리셋을 적용할 수 없습니다",isPresented:Binding(get:{ !missing.isEmpty },set:{ if !$0 { missing = [] } }),message:"다음 단계에서 사용할 계정이나 모델을 찾지 못했습니다. 현재 설정은 그대로 유지됩니다.\n\n" + missing.joined(separator:", "),cancel:nil)
+        .orchConfirm("‘\(preset)’ 프리셋을 삭제할까요?",isPresented:$deletingPreset,message:"현재 단계별 설정은 그대로 유지됩니다.",confirm:"삭제",role:.danger) { config.presets?[preset] = nil; preset = "" }
     }
     private var approval: some View {
         VStack(alignment:.leading,spacing:14) {
             Text("승인 설정").font(.title3.bold())
             Text("직접 승인할 단계를 선택하세요. 선택하지 않은 단계는 Orch가 자동으로 승인합니다.")
+            VStack(spacing:0) { ForEach(0..<3,id:\.self) { i in
+                if i > 0 { Divider() }
+                Toggle(stages[i],isOn:$gates[i]).toggleStyle(OrchToggle()).padding(.horizontal,20).frame(height:52)
+            } }.panel().frame(maxWidth:520).disabled(featuresLocked)
         }
     }
     private var environment: some View {
         VStack(alignment:.leading,spacing:14) {
             Text("환경 변수").font(.title3.bold())
+            if browsing {
+                FolderBrowser(path:startFolder(sourceStart,home:""),git:false,cancel:{ browsing = false }) { sourceStart = $0; browsing = false }
+            } else { ScrollView { VStack(spacing:12) {
                 variable("소스 폴더 기본 시작 위치","프로젝트에 소스 폴더를 연결할 때 폴더 선택 창이 처음 열리는 위치입니다. 비워 두면 홈 폴더에서 시작합니다.") {
                     HStack {
+                        OrchInput(hint:"~/경로",text:$sourceStart)
+                        Button("폴더 선택") { browsing = true }
                         Button("기본값") { sourceStart = "" }.disabled(sourceStart.isEmpty)
+                    }.buttonStyle(OrchButton())
                     if !sourceStart.isEmpty && startFolder(sourceStart,home:"").isEmpty { Text("존재하는 폴더가 아닙니다. 폴더 선택 창은 홈 폴더에서 시작합니다.").foregroundStyle(.red) }
                 }
                     HStack {
+                        OrchSelect("시간 제한",selection:$agentMinutes,options:[(0,"기본값")] + [10,20,30,45,60,90,120].map { ($0,"\($0)분") }).frame(width:140)
                         Spacer()
                     }
                 }
+            } } }
         }
     }
     private func variable<Field: View>(_ name:String,_ detail:String,@ViewBuilder field:() -> Field) -> some View {
@@ -143,6 +160,7 @@ struct AgentSettings: View {
     @ViewBuilder private var agents: some View {
             HStack {
                 Text(accounts ? "계정 연결" : "단계별 설정").font(.title3.bold()); Spacer()
+                if accounts { Button("＋ 계정 추가") { editing = Account() }.buttonStyle(OrchButton(.primary)).disabled(checking != nil) }
                 else { presetBar.disabled(checking != nil) }
             }
             ScrollView {
@@ -159,30 +177,37 @@ struct AgentSettings: View {
                 } else if ready.isEmpty {
                     HStack(alignment:.center,spacing:16) {
                         Text("먼저 사용할 계정의 연결을 확인해 주세요.")
+                        Button("계정 연결로 이동") { category = "계정 연결" }.buttonStyle(OrchButton(.primary))
                     }.frame(maxWidth:.infinity).padding(24).panel()
                 } else { table }
             }
             if locked { HStack {
                 Text("저장된 에이전트 설정을 읽지 못해 원본을 백업했습니다. 지금 값은 기본값이며 저장되지 않습니다.").foregroundStyle(.red); Spacer()
+                Button("기본값으로 새로 시작") { locked = false; if let data = try? JSONEncoder().encode(config) { UserDefaults.standard.set(data,forKey:Settings.storage) } }.buttonStyle(OrchButton())
             } }
     }
     private var presetBar: some View {
         let names = (config.presets ?? [:]).keys.sorted()
         let matches = config.presets?[preset] == config.rows
         return HStack(spacing:8) {
+            OrchSelect("프리셋",selection:$preset,options:[("",names.isEmpty ? "저장된 프리셋 없음" : "프리셋 선택")] + names.map { ($0,$0) }).frame(width:190).disabled(names.isEmpty)
             if !names.isEmpty {
                 Button(matches ? "적용됨" : "적용") { missing = config.applyPreset(preset) }
                     .disabled(preset.isEmpty || matches)
                 Button { deletingPreset = true } label: { Image(systemName:"trash") }
                     .help("프리셋 삭제").accessibilityLabel("프리셋 삭제").disabled(preset.isEmpty)
             }
+            Button { draftName = matches ? "" : preset; savingPreset = true } label: { Label("프리셋 저장",systemImage:"bookmark") }
+                .disabled(!config.rows.contains { $0.account != nil })
                 .sheet(isPresented:$savingPreset) { presetEditor }
+        }.buttonStyle(OrchButton())
     }
     private var presetEditor: some View {
         let name = draftName.trimmingCharacters(in:.whitespacesAndNewlines)
         let exists = config.presets?[name] != nil
         return VStack(alignment:.leading,spacing:16) {
             Text("프리셋 저장").font(.title3.bold())
+            OrchInput(hint:"프리셋 이름",text:$draftName)
             Text(exists ? "‘\(name)’에 저장된 설정을 현재 설정으로 덮어씁니다." : "계정, CLI, 모델, 추론 강도를 7개 단계 모두 저장합니다.").foregroundStyle(exists ? amber : ink)
             HStack {
                 Spacer(); Button("취소") { savingPreset = false }.keyboardShortcut(.cancelAction)
@@ -190,7 +215,9 @@ struct AgentSettings: View {
                     if config.presets == nil { config.presets = [:] }
                     config.presets?[name] = config.rows
                     preset = name; savingPreset = false
+                }.buttonStyle(OrchButton(.primary)).disabled(name.isEmpty)
             }
+        }.padding(24).frame(width:420).buttonStyle(OrchButton()).foregroundStyle(ink)
     }
     private func card(_ item: Account) -> some View {
         let busy = checking == item.id
@@ -221,6 +248,7 @@ struct AgentSettings: View {
                         checking = item.id
                         Task { let result = await item.checked(); config.update(result); checking = nil }
                     } label: { Label("연결 확인",systemImage:"arrow.clockwise") }
+                }.buttonStyle(OrchButton(small:true)).disabled(checking != nil)
             }.padding(.vertical,16)
             Divider()
             if item.api && !busy && editing == nil {
@@ -390,6 +418,7 @@ private struct AccountUsage: View {
             if item.server.isEmpty {
                 Text("사용량은 해당 서비스의 결제 페이지에서 확인해 주세요.")
             } else {
+                if loading { ProgressView().progressViewStyle(OrchSpinner()); Text("사용량 조회 중…") }
                 else if !error.isEmpty { Text(error) }
                 else {
                     ForEach(usage,id:\.label) { value in
@@ -397,6 +426,7 @@ private struct AccountUsage: View {
                         Text(String(format:"$%.2f",value.spent) + (value.limit.map { String(format:" / $%.2f",$0) } ?? "")).bold()
                         if let limit = value.limit, limit > 0 {
                             let ratio = value.spent / limit
+                            Capsule().fill(ink.opacity(0.1)).frame(maxWidth:150).frame(height:6).overlay(alignment:.leading) { GeometryReader { g in Capsule().fill(ratio >= 0.9 ? amber : purple).frame(width:g.size.width * min(1,ratio)) } }.accessibilityLabel("사용률").accessibilityValue(String(format:"%.1f%%",ratio * 100))
                             Text(String(format:"%.1f%%",ratio * 100)).bold().foregroundStyle(ratio >= 0.9 ? amber : purple)
                         }
                     }
@@ -500,6 +530,8 @@ private struct AccountEditor: View {
             Text(existing ? "연결 수정" : "계정 추가").font(.title2.bold())
             ScrollView {
                 VStack(alignment:.leading,spacing:12) {
+                    Text("계정 이름").bold(); OrchInput(hint:"예: 개발용 계정",text:$draft.name)
+                    OrchSegment(selection:$draft.api,options:[(true,"API 키"),(false,"Claude 구독 계정")]).accessibilityLabel("연결 방식").onChange(of:draft.api) { _, _ in
                         draft.allowed = [tools[0]]; draft.server = ""; secret = ""; invalidate()
                     }
                     if draft.api { apiFields } else {
@@ -527,19 +559,33 @@ private struct AccountEditor: View {
             if !message.isEmpty { Text(message).foregroundStyle(ink) }
             Divider()
             HStack {
+                if existing { Button("계정 삭제") { confirming = true }.buttonStyle(OrchButton(.danger)) }
                 Spacer(); Button("취소",action:close).keyboardShortcut(.cancelAction)
+                Button("저장") { save() }.buttonStyle(OrchButton(.primary)).disabled(!valid || draft.name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
             }
+        }.padding(24).frame(width:610,height:570).buttonStyle(OrchButton()).foregroundStyle(ink).disabled(busy).interactiveDismissDisabled(busy)
+        .orchConfirm("‘\(original.name)’ 계정 연결을 삭제할까요?",isPresented:$confirming,
+            message:(original.api ? "키체인에 저장한 API 키도 삭제합니다." : "Claude Code의 로그인 상태는 유지됩니다.") + (affected.isEmpty ? "" : "\n다음 단계에서 계정 배정이 해제됩니다: \(affected)"),confirm:"삭제",role:.danger) {
+            do {
+                if original.api { try Login.remove(origin:original.origin) }
+                config.update(original,delete:true); close()
+            } catch { message = error.localizedDescription }
         }
     }
     private var apiFields: some View {
         Group {
             Text("API 키").bold()
+            OrchInput(hint:reuse ? "비워 두면 기존 키를 사용합니다." : "API 키를 입력해 주세요.",text:$secret,secure:true).onChange(of:secret) { _,_ in invalidate() }
             Text("서버 주소 (선택)").bold()
+            OrchInput(hint:"비워 두면 선택한 CLI의 공식 서버를 사용합니다.",text:$draft.server).onChange(of:draft.server) { _,_ in invalidate() }
             Text("사용할 CLI").bold()
             if draft.server.isEmpty {
+                OrchSegment(selection:Binding(get:{ draft.allowed.count == 1 ? draft.allowed[0] : "" },set:{ draft.allowed = [$0]; invalidate() }),options:tools.map { ($0,$0) }).accessibilityLabel("사용할 CLI")
             } else {
+                HStack(spacing:28) { ForEach(tools,id:\.self) { cli in
                     Toggle(cli,isOn:Binding(get:{ draft.allowed.contains(cli) },set:{ on in
                         if on { draft.allowed.append(cli) } else { draft.allowed.removeAll { $0 == cli } }; invalidate()
+                    })).toggleStyle(OrchToggle()).fixedSize()
                 } }
             }
         }

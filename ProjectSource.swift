@@ -1,6 +1,7 @@
 import SwiftUI
 
 #if !SOURCE_CHECK
+struct FolderBrowser: View {
     @State private var location:String
     @State private var folders:[URL] = []
     @State private var error = ""
@@ -16,6 +17,7 @@ import SwiftUI
         } catch { folders = []; ready = false; self.error = "폴더를 열 수 없습니다. 경로와 읽기 권한을 확인해 주세요." }
     }
         VStack(alignment:.leading,spacing:16) {
+            Text(git ? "소스 폴더 선택" : "폴더 선택").font(.title2.bold())
             HStack {
                 Button { load("~") } label: { Image(systemName:"house") }.accessibilityLabel("홈 폴더")
                 Button { load((location as NSString).deletingLastPathComponent) } label: { Image(systemName:"arrow.up") }.accessibilityLabel("상위 폴더").disabled(location == "/")
@@ -323,7 +325,9 @@ private struct ChangeSheet: View {
             Divider()
             ScrollView([.vertical,.horizontal]) {
                 if let text { Text(verbatim:text).font(.callout).textSelection(.enabled).fixedSize() }
+                else { ProgressView("변경 내역을 확인하고 있습니다.").progressViewStyle(OrchSpinner()) }
             }.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
+        }.padding(24).frame(width:850,height:560).buttonStyle(OrchButton()).task(id:refresh) {
             guard let path else { text = "아직 작업 폴더를 만들지 않았습니다."; return }
             text = nil
             do {
