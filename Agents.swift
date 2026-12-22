@@ -96,6 +96,7 @@ struct AgentSettings: View {
                 VStack(alignment:.leading,spacing:4) {
                     ForEach(categories,id:\.0) { name,icon in
                         Button { category = name } label: {
+                                .frame(height:22).padding(9).background(category == name ? purple.opacity(0.11) : .clear,in:RoundedRectangle(cornerRadius:7)).contentShape(Rectangle())
                         }.buttonStyle(.plain)
                     }
                     Spacer()
