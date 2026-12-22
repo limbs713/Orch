@@ -305,6 +305,9 @@ enum Automation {
         try body.write(to:root.appendingPathComponent("test_app.py"),atomically:true,encoding:.utf8)
         precondition(f.existingTests(4,root:root) == ["test_app.py"])
         }
+        // 스토리에서 만든 테스트는 중간에 커밋해도 감지하고, 스토리를 시작할 때 이미 있던 테스트는 감지하지 않음
+        precondition(f.existingTests(4,root:root) == ["test_app.py"])
+        f.baseCommit = try Worktree.git(root,["rev-parse","HEAD"]).trimmingCharacters(in:.newlines)
         precondition(f.existingTests(4,root:root).isEmpty)
         try body.write(to:root.appendingPathComponent("test_new.py"),atomically:true,encoding:.utf8)
         precondition(f.existingTests(4,root:root) == ["test_new.py"])

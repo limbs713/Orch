@@ -336,6 +336,7 @@ private struct ChangeSheet: View {
             guard let path else { text = "아직 작업 폴더를 만들지 않았습니다."; return }
             text = nil
             do {
+                let diff = try await Task.detached(priority:.utility) { try Worktree.diff(URL(fileURLWithPath:path),base:base) }.value
                 if !Task.isCancelled { text = diff.isEmpty ? "변경한 파일이 없습니다." : diff }
             } catch { if !Task.isCancelled { text = error.localizedDescription } }
         }

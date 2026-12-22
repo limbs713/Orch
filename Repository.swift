@@ -1,0 +1,997 @@
+import SwiftUI
+
+/// 저장소 서비스의 연결 정보. 토큰은 여기에 저장하지 않고 키체인에만 저장한다.
+struct Integration: Codable, Identifiable, Equatable, Sendable {
+    static let storage = "orch.repositories.v1"
+    var id = UUID()
+    var name = "", kind = Kind.gitlab, address = "", username = ""
+    /// 토큰 없이 SSH로 fetch만 한다. 이때 MR·PR의 상태는 조회하지 않는다.
+    var ssh = false
+    var account = "", error = ""
+    /// 키체인의 항목 이름
+    var origin: String { "repository:\(id)" }
+    var base: String { var text = address; while text.hasSuffix("/") { text.removeLast() }; return text }
+    var host: String { URLComponents(string:address)?.host?.lowercased() ?? "" }
+    private var api: String {
+        switch kind {
+        case .gerrit: return base + "/a"
+        case .gitlab: return base + "/api/v4"
+        case .github: return host == "github.com" ? "https://api.github.com" : base + "/api/v3"
+        }
+    }
+    func validate() throws {
+        guard !address.isEmpty else { throw PaneError("저장소 서비스의 주소를 입력해 주세요.") }
+        try AgentAPI.validate(server:address)
+        guard !username.utf8.contains(where:{ $0 <= 32 || $0 == 127 || $0 == UInt8(ascii:":") }) else { throw PaneError("사용자 이름을 확인해 주세요.") }
+        guard kind != .gerrit || ssh || !username.isEmpty else { throw PaneError("Gerrit의 사용자 이름을 입력해 주세요.") }
+    }
+    private func check(_ token:String) throws {
+    }
+    private func basic(_ token:String) -> String {
+        let user = username.isEmpty ? (kind == .github ? "x-access-token" : "oauth2") : username
+        return "Basic " + Data("\(user):\(token)".utf8).base64EncodedString()
+    }
+    /// 이 연동의 주소로 보내는 HTTPS fetch에만 적용되는 Git 설정. 프로세스 인자에 토큰이 보이지 않도록 환경 변수로 전달한다.
+    func gitConfig(_ token:String) throws -> [(String,String)] {
+        try validate(); try check(token)
+        guard let parts = URLComponents(string:address), let scheme = parts.scheme, let host = parts.host else { return [] }
+        let server = "\(scheme)://\(host)" + (parts.port.map { ":\($0)" } ?? "") + "/"
+        // redirect를 따라가면 Git이 새 주소에도 같은 헤더를 보내므로 막는다.
+    }
+        try validate(); try check(token)
+        guard let url = parts.url else { throw PaneError("저장소 서비스의 주소를 확인해 주세요.") }
+        request.setValue("application/json",forHTTPHeaderField:"Accept")
+        switch kind {
+        case .gerrit: request.setValue(basic(token),forHTTPHeaderField:"Authorization")
+        case .gitlab: request.setValue(token,forHTTPHeaderField:"PRIVATE-TOKEN")
+        case .github:
+            request.setValue("Bearer " + token,forHTTPHeaderField:"Authorization")
+            request.setValue("application/vnd.github+json",forHTTPHeaderField:"Accept"); request.setValue("2022-11-28",forHTTPHeaderField:"X-GitHub-Api-Version")
+        }
+        // redirect는 따라가지 않으므로 인증 헤더가 다른 호스트로 나가지 않는다.
+        defer { session.invalidateAndCancel() }
+        }
+        switch status {
+        case 200...299:
+            return json
+        case 404 where kind == .gitlab && String(decoding:data,as:UTF8.self).contains("Commit"): return nil
+        case 422 where kind == .github: return nil
+        }
+    }
+    /// 연결 확인. 로그인한 사용자의 이름을 읽는다.
+    func verify(_ token:String) async throws -> String {
+        guard let user = try await read(kind == .gerrit ? "/accounts/self" : "/user",token:token) as? [String:Any],
+              let name = ["username","login","name"].compactMap({ user[$0] as? String }).first ?? (user["_account_id"] as? Int).map(String.init) else {
+            throw PaneError("\(kind.rawValue)의 사용자 정보를 읽지 못했습니다. 연동의 종류와 주소를 확인해 주세요.")
+        }
+        return name
+    }
+    /// 대상 브랜치로 merge된 MR·PR·Change에 연결된 커밋
+    fileprivate func merged(_ commits:[Repository.Commit],project:String,target:String,token:String,root:URL) async throws -> Set<String> {
+        var found = Set<String>()
+        for commit in commits {
+            try Task.checkCancellation()
+            if kind == .gerrit {
+                continue
+            }
+            guard let rows = try await read(path,query:[URLQueryItem(name:"per_page",value:"100")],token:token) as? [[String:Any]] else { continue }
+            let matched = rows.contains { row in
+                let base = row["base"] as? [String:Any], head = row["head"] as? [String:Any]
+                let done = kind == .gitlab ? row["state"] as? String == "merged" && row["target_branch"] as? String == target : row["merged_at"] is String && base?["ref"] as? String == target
+                // merge한 뒤 같은 브랜치에 추가한 커밋은 MR·PR의 마지막 커밋보다 뒤에 있으므로 제외한다.
+                guard done, let tip = (kind == .gitlab ? row["sha"] : head?["sha"]) as? String, let last = Repository.commit(root,tip) else { return done }
+                return (try? Worktree.git(root,["rev-list","--max-count=1",commit.sha,"--not",last,"--"])) == ""
+            }
+            if matched { found.insert(commit.sha) }
+        }
+        return found
+    }
+        let format = DateFormatter(); format.locale = Locale(identifier:"en_US_POSIX"); format.timeZone = TimeZone(identifier:"UTC"); format.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return (value as? String).flatMap { format.date(from:String($0.prefix(19))) }.map { Int($0.timeIntervalSince1970) }
+    }
+    static func load() -> [Integration] { restore([Integration].self,key:storage).value ?? [] }
+}
+
+/// 프로젝트가 사용할 저장소. 값이 없는 항목은 소스 폴더의 Git 설정에서 읽은 값을 사용한다.
+struct RepositoryLink: Codable, Equatable, Sendable {
+    var integration: UUID?
+    var remote: String?
+    var project: String?
+    var target: String?
+    var valid: Bool { [remote,target].allSatisfy { $0.map(Repository.safe) ?? true } }
+}
+
+/// 스토리의 커밋이 대상 브랜치에 들어갔는지 확인한 결과
+struct MergeCheck: Codable, Equatable, Sendable {
+    /// 순서대로: 모두 merge됨, 일부만 merge됨, merge되지 않음, 커밋하지 않은 변경 있음, 스토리의 커밋 없음, 확인 실패
+    enum State: String, Codable, Sendable { case merged, partial, unmerged, dirty, empty, failed }
+    var state: State
+    var date = Date()
+    var target = ""
+    var merged = 0, total = 0
+    var note: String?
+    var tip: String?
+    var summary: String {
+        switch state {
+        case .merged: return "\(target)에 merge됨"
+        case .partial: return "커밋 \(total)개 중 \(merged)개만 \(target)에 merge됨"
+        case .unmerged: return "\(target)에 아직 merge되지 않음 · 커밋 \(total)개"
+        case .dirty: return "커밋하지 않은 변경 있음" + (note.map { " · " + $0 } ?? "")
+        case .empty: return note ?? "스토리에서 만든 커밋 없음"
+        case .failed: return "merge 확인 실패 · " + (note ?? "")
+        }
+    }
+    var checkedAt: String { "마지막 확인 " + date.formatted(date:Calendar.current.isDateInToday(date) ? .omitted : .numeric,time:.shortened) }
+}
+
+extension Feature {
+    func movable(connected:Bool) -> Bool {
+    }
+    mutating func accept(_ outcome:Repository.Outcome) {
+        mergeCheck = outcome.check
+        if baseCommit == nil { baseCommit = outcome.base }
+        switch outcome.check.state {
+        default: break
+        }
+    }
+}
+
+enum Repository {
+    typealias Secret = @Sendable (Integration) async throws -> String?
+    struct Outcome: Sendable { let check: MergeCheck, base: String? }
+    struct Commit: Equatable, Sendable {
+        let sha: String, date: Int, change: String?
+        /// merge한 뒤에 다시 만든 커밋이면 Change-Id가 같아도 내용이 들어갔다고 볼 수 없다. 서버와의 시각 차이는 1분까지 허용한다.
+        func precedes(_ merged:Int?) -> Bool { merged.map { $0 + 60 >= date } ?? false }
+    }
+    struct Info: Equatable, Sendable { var remotes = [String](), remote: String?, host = "", project = "", target = "" }
+
+    /// 원격과 브랜치의 이름으로 쓸 수 있는지. Git의 옵션이나 특수한 표현으로 해석될 수 있는 값은 거부한다.
+    static func safe(_ name:String) -> Bool {
+        !name.isEmpty && name.utf8.count <= 200 && name != "@" && !["-","/"].contains(where:name.hasPrefix) && !["/","."].contains(where:name.hasSuffix) &&
+            !["..","//","@{"].contains(where:name.contains) && !name.unicodeScalars.contains { $0.value <= 32 || $0.value == 127 || " ~^:?*[\\".unicodeScalars.contains($0) } &&
+            name.split(separator:"/").allSatisfy { !$0.hasPrefix(".") && !$0.hasSuffix(".lock") }
+    }
+    static func commit(_ root:URL,_ name:String) -> String? {
+        guard !name.hasPrefix("-") else { return nil }
+        let text = try? Worktree.git(root,["rev-parse","--verify","--quiet",name + "^{commit}"]).trimmingCharacters(in:.newlines)
+        return text?.isEmpty == false ? text : nil
+    }
+    private static func lines(_ root:URL,_ args:[String]) throws -> [String] { try Worktree.git(root,args,limit:50_000_000).split(separator:"\n").map(String.init) }
+    /// 원격 주소에서 호스트와 프로젝트 이름을 읽는다. 주소에 들어 있는 로그인 정보는 버린다.
+    static func parse(_ url:String) -> (host:String,project:String)? {
+        var host = "", path = ""
+        if url.contains("://") {
+            guard let parts = URLComponents(string:url), let name = parts.host, !name.isEmpty else { return nil }
+            host = name; path = parts.path
+        } else {
+            guard let colon = url.firstIndex(of:":"), !url[..<colon].contains("/") else { return nil }
+            host = String(url[..<colon].split(separator:"@").last ?? ""); path = String(url[url.index(after:colon)...])
+        }
+        path = path.trimmingCharacters(in:CharacterSet(charactersIn:"/"))
+        return (host.lowercased(),path.hasSuffix(".git") ? String(path.dropLast(4)) : path)
+    }
+        var info = Info(remotes:try lines(source,["remote"]).filter(safe))
+        if let name = link?.remote {
+            guard info.remotes.contains(name) else { throw PaneError("원격 저장소 ‘\(name)’을 찾지 못했습니다. 프로젝트 설정의 저장소 탭을 확인해 주세요.") }
+            info.remote = name
+        if let remote = info.remote {
+            if head.hasPrefix(prefix) { info.target = String(head.dropFirst(prefix.count)) }
+            if let parts = parse(line(["remote","get-url","--",remote])) { info.host = parts.host; info.project = parts.project }
+        }
+        if let target = link?.target { info.target = target }
+        return info
+    }
+    /// 직접 고른 연동이 없으면 원격 주소와 호스트가 같은 연동을 사용한다.
+    static func matched(_ all:[Integration],_ link:RepositoryLink?,_ info:Info) -> Integration? {
+        all.first { $0.id == link?.integration } ?? all.first { !info.host.isEmpty && $0.host == info.host }
+    }
+    static func project(_ info:Info,_ integration:Integration?) -> String {
+        guard let integration else { return info.project }
+        var name = info.project
+        if let path = URLComponents(string:integration.base)?.path.trimmingCharacters(in:CharacterSet(charactersIn:"/")), !path.isEmpty, name.hasPrefix(path + "/") { name = String(name.dropFirst(path.count + 1)) }
+        return integration.kind == .gerrit && name.hasPrefix("a/") ? String(name.dropFirst(2)) : name
+    }
+
+    // MARK: 원격 저장소
+
+    /// 네트워크를 사용하는 Git 명령. 시간 제한을 넘기면 Git이 실행한 ssh와 원격 도우미까지 종료한다.
+    private static func network(_ root:URL,_ args:[String],config:[(String,String)],timeout:Double) async throws -> String {
+        let user = ProcessInfo.processInfo.environment
+        var env = ["PATH":"/usr/bin:/bin","LC_ALL":"C","GIT_TERMINAL_PROMPT":"0","GIT_ASKPASS":"","HOME":FileManager.default.homeDirectoryForCurrentUser.path]
+        env["SSH_AUTH_SOCK"] = user["SSH_AUTH_SOCK"]
+        let ssh = try await launch(root,["config","--get","core.sshCommand"],env:env,timeout:10).output.trimmingCharacters(in:.whitespacesAndNewlines)
+        env["GIT_SSH_COMMAND"] = (ssh.isEmpty ? "ssh" : ssh) + " -o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=no"
+        env["GIT_CONFIG_COUNT"] = String(config.count)
+        for (i,item) in config.enumerated() { env["GIT_CONFIG_KEY_\(i)"] = item.0; env["GIT_CONFIG_VALUE_\(i)"] = item.1 }
+        let (status,output) = try await launch(root,args,env:env,timeout:timeout)
+        guard status == 0 else { throw PaneError(reason(output)) }
+        return output
+    }
+    private static func launch(_ root:URL,_ args:[String],env:[String:String],timeout:Double) async throws -> (status:Int32,output:String) {
+        let fm = FileManager.default, p = Process(), file = fm.temporaryDirectory.appendingPathComponent("orch-git-\(UUID().uuidString)")
+        guard fm.createFile(atPath:file.path,contents:nil,attributes:[.posixPermissions:0o600]) else { throw PaneError("임시 파일을 만들지 못했습니다.") }
+        defer { try? fm.removeItem(at:file) }
+        let writer = try FileHandle(forWritingTo:file)
+        defer { try? writer.close() }
+        p.executableURL = URL(fileURLWithPath:"/usr/bin/git")
+        p.arguments = ["-c","core.hooksPath=/dev/null","-c","core.fsmonitor=false","-c","gc.auto=0","-c","maintenance.auto=false","-c","credential.interactive=false","-C",root.path] + args
+        p.environment = env; p.standardInput = FileHandle.nullDevice; p.standardOutput = writer; p.standardError = writer
+        try p.run()
+        let pid = p.processIdentifier, group = getpgid(pid) == pid ? -pid : pid, start = Date()
+        while p.isRunning {
+            if Task.isCancelled || Date().timeIntervalSince(start) > timeout {
+                kill(group,SIGTERM)
+                await Task.detached { try? await Task.sleep(nanoseconds:300_000_000) }.value
+                kill(group,SIGKILL)
+                throw Task.isCancelled ? CancellationError() : PaneError("원격 저장소가 \(Int(timeout))초 안에 응답하지 않아 중단했습니다. 네트워크를 확인해 주세요.")
+            }
+            try? await Task.sleep(nanoseconds:30_000_000)
+        }
+        return (p.terminationStatus,String(decoding:try Data(contentsOf:file).prefix(1_000_000),as:UTF8.self))
+    }
+    /// Git의 출력에는 로그인 정보가 든 주소가 있을 수 있으므로 그대로 보여 주지 않고 원인만 분류한다.
+    static func reason(_ output:String) -> String {
+        func has(_ words:String...) -> Bool { words.contains { output.localizedCaseInsensitiveContains($0) } }
+        if has("couldn't find remote ref") { return "원격 저장소에서 대상 브랜치를 찾지 못했습니다. 프로젝트 설정의 저장소 탭을 확인해 주세요." }
+        if has("Host key verification failed") { return "SSH 서버의 호스트 키를 확인하지 못했습니다. 터미널에서 한 번 연결해 호스트 키를 등록해 주세요." }
+        if output.range(of:#"returned error: 30\d"#,options:.regularExpression) != nil { return "원격 저장소의 주소가 바뀌었습니다. 소스 폴더의 원격 주소를 최종 주소로 바꿔 주세요. (예: 끝에 .git 추가)" }
+        if has("Could not resolve host","Connection refused","timed out","Couldn't connect","Failed to connect","No route to host","Network is unreachable","Connection closed","Connection reset") { return "원격 저장소에 연결하지 못했습니다. 네트워크와 원격 주소를 확인해 주세요." }
+        if has("not found","does not appear to be a git repository","does not exist") { return "원격 저장소를 찾지 못했습니다. 소스 폴더의 원격 주소와 권한을 확인해 주세요." }
+        return "원격 저장소의 내용을 가져오지 못했습니다. 터미널에서 git fetch가 되는지 확인해 주세요."
+    }
+              let token = try await secret(integration) else { return [] }
+        return try integration.gitConfig(token)
+    }
+    /// 대상 브랜치만 refs/orch/ 아래의 전용 ref로 가져온다. 사용자의 브랜치, 원격 추적 브랜치, 태그, FETCH_HEAD는 바꾸지 않는다.
+    static func fetch(_ source:URL,remote:String,target:String,integration:Integration?,timeout:Double = 60,secret:Secret) async throws -> String {
+        guard safe(remote), safe(target) else { throw PaneError("원격 저장소와 대상 브랜치의 이름을 확인해 주세요.") }
+        let ref = tracking(remote,target)
+        _ = try await network(source,["fetch","--quiet","--refmap=","--no-tags","--no-write-fetch-head","--no-recurse-submodules","--no-auto-maintenance","--no-prune","--",remote,"+refs/heads/\(target):\(ref)"],
+            config:config(source,remote,integration,secret),timeout:timeout)
+        return ref
+    }
+    /// 대상 브랜치가 원격 저장소에 있는지만 조회한다.
+    static func probe(_ source:URL,remote:String,target:String,integration:Integration?,timeout:Double = 60,secret:Secret) async throws {
+        guard safe(remote), safe(target) else { throw PaneError("원격 저장소와 대상 브랜치의 이름을 확인해 주세요.") }
+        let list = try await network(source,["ls-remote","--","\(remote)","refs/heads/\(target)"],config:config(source,remote,integration,secret),timeout:timeout)
+        guard list.contains("\trefs/heads/\(target)") else { throw PaneError(reason("couldn't find remote ref")) }
+    }
+    static func tracking(_ remote:String,_ target:String) -> String {
+        // 이름에 /가 있으면 a와 a/b처럼 서로 만들 수 없는 ref가 생길 수 있어 한 단계로 바꾼다.
+        "refs/orch/target/" + (remote + "/" + target).replacingOccurrences(of:"%",with:"%25").replacingOccurrences(of:"/",with:"%2F")
+    }
+
+    // MARK: merge 판정
+
+    /// Git 명령이 출력한 patch를 `git patch-id`로 바로 넘긴다. 결과는 [커밋: patch-id]이고 커밋이 없는 diff의 키는 0이다.
+    private static func patches(_ root:URL,_ args:[String]) throws -> [String:String] {
+        func process(_ args:[String]) -> Process {
+            let p = Process(); p.executableURL = URL(fileURLWithPath:"/usr/bin/git"); p.arguments = ["-C",root.path] + args
+            p.environment = ["PATH":"/usr/bin:/bin","GIT_TERMINAL_PROMPT":"0","LC_ALL":"C"]; p.standardError = FileHandle.nullDevice; return p
+        }
+        first.standardInput = FileHandle.nullDevice; first.standardOutput = middle; second.standardInput = middle; second.standardOutput = result
+        try first.run()
+        do { try second.run() } catch { first.terminate(); throw error }
+        try? middle.fileHandleForWriting.close(); try? middle.fileHandleForReading.close()
+        let data = result.fileHandleForReading.readDataToEndOfFile()
+        first.waitUntilExit(); second.waitUntilExit()
+        guard first.terminationStatus == 0, second.terminationStatus == 0 else { throw PaneError("커밋의 변경 내용을 비교하지 못했습니다.") }
+        return Dictionary(String(decoding:data,as:UTF8.self).split(separator:"\n").compactMap { line in
+            let parts = line.split(separator:" ").map(String.init); return parts.count == 2 ? (parts[1],parts[0]) : nil
+        }) { $1 }
+    }
+    /// `tip`의 커밋 중 아직 대상 브랜치에서 찾지 못한 커밋(오래된 순서)과 스토리의 전체 커밋 수.
+    /// 대상 브랜치에서 가져온 커밋은 조상이므로 남지 않고, 스토리에서 만든 커밋이 없으면 전체 커밋 수가 0이다.
+        let from = try base ?? lines(root,["merge-base",tip,targets[0]]).first
+        let known = [from,settled].compactMap { $0 }
+        // 변경이 없는 커밋은 merge할 내용이 없으므로 제외한다.
+        func list(_ flags:[String],_ except:[String]) throws -> [String] {
+            var args: [String] = ["rev-list","--topo-order","--reverse","--full-history"]
+            args += flags; args += [tip,"--not"]; args += known; args += except; args += ["--","."]
+            return try lines(root,args)
+        }
+        let merges = Set(try list(["--merges"],targets))
+        var pending = try list([],targets).filter { sha in
+            // 자동으로 합쳐진 merge 커밋에는 고유한 내용이 없다. 충돌을 직접 고친 merge 커밋만 남긴다.
+            try !merges.contains(sha) || !Worktree.git(root,["diff-tree","--cc","-p","--no-commit-id",sha],limit:1_000_000).isEmpty
+        }
+        // ponytail: 커밋 200개, 대상 브랜치의 관련 커밋 500개까지만 내용을 비교한다. 넘으면 조상 여부와 연동 API로만 판정한다.
+        var range: [String] = targets; range.append("--not"); if let from { range.append(from) }
+        func commits(_ args:[String]) throws -> [Commit] {
+                let parts: [String] = line.split(separator:" ",maxSplits:2).map(String.init)
+                let last: String = parts.count > 2 ? String(parts[2].split(separator:",").last ?? "") : ""
+                let valid = last.range(of:"^I[0-9a-f]{40}$",options:.regularExpression) != nil
+            }
+        }
+        if details.values.contains(where:{ $0.change != nil }) {
+            }
+        }
+        if !pending.isEmpty {
+            }
+            // 여러 커밋을 squash한 경우: 대상 브랜치에서 갈라진 뒤 어느 커밋까지의 전체 변경이 커밋 하나로 들어갔으면 그 커밋까지 merge된 것이다.
+                break
+            }
+            if let first = pending.first, let last = pending.last, let parent = commit(root,first + "^") {
+            }
+        }
+    }
+
+    /// 작업 폴더와 브랜치만 보고 알 수 있는 상태. 작업 폴더와 브랜치가 모두 없으면 nil이다.
+    private static func inspect(_ story:Feature,_ id:UUID,source:URL) throws -> Local? {
+        let branch = "orch/\(id)", folder = story.workPath.map { URL(fileURLWithPath:$0) }.flatMap { FileManager.default.fileExists(atPath:$0.path) ? $0 : nil }
+        let root = folder ?? source
+        var files = [String]()
+        if let folder {
+            try Worktree.validate(folder)
+            // Orch가 만든 문서는 제외한다.
+            let status = try Worktree.git(folder,["--no-optional-locks","status","--porcelain","-z","--no-renames","--untracked-files=all","--",".",":(exclude,literal)docs/orch-" + id.uuidString.lowercased()],limit:50_000_000)
+            files = status.split(separator:"\u{0}").map { String($0.dropFirst(3)) }
+        } else { _ = try shared(source) }
+        guard let tip = commit(root,"refs/heads/" + branch) else {
+            return nil
+        }
+        let base = (story.baseCommit ?? Worktree.created(root,branch:branch)).flatMap { commit(root,$0) }
+    }
+    private static func shared(_ root:URL) throws -> String { try Worktree.git(root,["rev-parse","--path-format=absolute","--git-common-dir"]) }
+
+        var results = [UUID:Outcome](), fetched = [String:Result<String,Error>]()
+        for story in stories {
+            let source = URL(fileURLWithPath:config.path)
+            var base = story.baseCommit
+            do {
+                // 완료한 뒤 작업 폴더를 지운 스토리는 완료 상태를 유지한다.
+                guard let local = try inspect(story,id,source:source) else {
+                    results[id] = Outcome(check:MergeCheck(state:.empty,note:"작업 폴더와 브랜치가 없음"),base:base); continue
+                }
+                base = local.base
+                if let base = local.base, try lines(local.root,["rev-list","--max-count=1",local.tip,"--not",base,"--"]).isEmpty { finish(.empty); continue }
+                guard safe(info.target), info.target != "orch/\(id)" else { throw PaneError("대상 브랜치를 정하지 못했습니다. 프로젝트 설정의 저장소 탭에서 지정해 주세요.") }
+                    }
+                }
+                guard let first = targets.first, commit(local.root,first) != nil else { throw PaneError("대상 브랜치 ‘\(info.target)’을 찾지 못했습니다. 프로젝트 설정의 저장소 탭을 확인해 주세요.") }
+                    let found = try await integration.merged(Array(pending.suffix(50)),project:config.repository?.project ?? project(info,integration),target:info.target,token:token,root:local.root)
+                    pending.removeAll { found.contains($0.sha) }
+                }
+        }
+        return results
+    }
+}
+
+// MARK: 앱에서 확인하는 시점
+
+
+/// 앱을 시작할 때, 5분마다, 앱을 활성화할 때 확인한다.
+struct MergeWatch: ViewModifier {
+    let check: () -> Void
+    func body(content:Content) -> some View {
+        content.task { while !Task.isCancelled { check(); do { try await Task.sleep(for:.seconds(300)) } catch { return } } }
+            .onReceive(NotificationCenter.default.publisher(for:NSApplication.didBecomeActiveNotification)) { _ in check() }
+    }
+}
+
+@MainActor enum RepositorySecrets {
+    // 키체인 확인 창이 5분마다 반복해서 뜨지 않도록 앱을 실행하는 동안 결과를 보관한다. "지금 확인"이나 연동 수정으로 다시 읽는다.
+    }
+}
+
+extension Workspace {
+    /// 자동 확인은 앱을 자주 오갈 때 요청이 몰리지 않도록 30초에 한 번까지만 한다.
+        guard !stories.isEmpty else { return }
+        mergeRun.active = true
+        Task { @MainActor in
+            guard !locked, !results.isEmpty else { return }
+            for story in stories {
+                      items[i].project == story.project, items[i].step == story.step, items[i].history.count == story.history.count else { continue }
+                items[i].accept(outcome)
+            }
+            save()
+        }
+    }
+    /// 7단계의 merge 확인 결과
+    @ViewBuilder var mergeStatus: some View {
+            let check = f.mergeCheck, text = check?.summary ?? "merge 상태를 아직 확인하지 않았습니다."
+            VStack(alignment:.leading,spacing:3) {
+                if let check { Text(check.checkedAt).font(.caption).foregroundStyle(.secondary) }
+        }
+    }
+    @ViewBuilder var mergeActions: some View {
+        if f.workPath != nil && connected {
+        }
+        }
+    }
+}
+
+// MARK: 앱 설정의 저장소 연동
+
+struct IntegrationSettings: View {
+    @State private var items = Integration.load()
+    @State private var locked = restore([Integration].self,key:Integration.storage).failed
+    @State private var editing: Integration?
+    @State private var checking: UUID?
+    var body: some View {
+        VStack(alignment:.leading,spacing:18) {
+            HStack { Text("저장소 연동").font(.title3.bold()); Spacer(); Button("＋ 연동 추가") { editing = Integration() }.buttonStyle(OrchButton(.primary)).disabled(locked || checking != nil) }
+            if items.isEmpty {
+                VStack(spacing:12) {
+                    Image(systemName:"arrow.triangle.branch").font(.system(size:28,weight:.medium)).foregroundStyle(purple)
+                    Text("연결한 저장소 서비스가 없습니다.").font(.system(size:17,weight:.bold))
+                }.frame(maxWidth:.infinity).frame(height:240).background(mist,in:RoundedRectangle(cornerRadius:14))
+            } else { ScrollView { VStack(spacing:12) { ForEach(items) { card($0) } }.padding(2) } }
+            if locked { HStack {
+                Text("저장된 연동 설정을 읽지 못해 원본을 백업했습니다. 지금 값은 저장되지 않습니다.").foregroundStyle(.red); Spacer()
+                Button("새로 시작") { locked = false; save() }.buttonStyle(OrchButton())
+            } }
+        }.sheet(item:$editing) { item in
+            IntegrationEditor(original:item,existing:items.contains { $0.id == item.id },names:items.filter { $0.id != item.id }.map(\.name),close:{ editing = nil }) { value in
+                if let value { if let i = items.firstIndex(where:{ $0.id == value.id }) { items[i] = value } else { items.append(value) } }
+                else { items.removeAll { $0.id == item.id } }
+                save(); editing = nil
+            }
+        }
+    }
+    private func save() {
+        RepositorySecrets.reset()
+        if !locked, let data = try? JSONEncoder().encode(items) { UserDefaults.standard.set(data,forKey:Integration.storage) }
+    }
+    private func card(_ item:Integration) -> some View {
+        let busy = checking == item.id
+        let status = item.ssh ? "SSH만 사용" : busy ? "확인 중" : !item.error.isEmpty ? "연결 실패" : item.account.isEmpty ? "확인 전" : "연결됨"
+        let color = busy || item.ssh ? purple : !item.error.isEmpty ? amber : item.account.isEmpty ? ink : green
+        return HStack(spacing:12) {
+            Image(systemName:item.ssh ? "terminal" : "key.fill").font(.title3).foregroundStyle(purple).frame(width:40,height:40).background(purple.opacity(0.09),in:RoundedRectangle(cornerRadius:11))
+            VStack(alignment:.leading,spacing:4) {
+                HStack(spacing:10) { Text(item.name).font(.system(size:16,weight:.semibold)).lineLimit(1).help(item.name); pill(status,color).fixedSize() }
+                Text(verbatim:[item.kind.rawValue,item.address,item.account].filter { !$0.isEmpty }.joined(separator:"  ·  ")).font(.callout).lineLimit(1).help(item.address)
+                if !item.error.isEmpty { Text(item.error).font(.callout).foregroundStyle(.red).fixedSize(horizontal:false,vertical:true) }
+            }
+            Spacer()
+            HStack(spacing:10) {
+                Button { editing = item } label: { Label("수정",systemImage:"pencil") }
+                if !item.ssh { Button { verify(item) } label: { Label("연결 확인",systemImage:"arrow.clockwise") } }
+            }.buttonStyle(OrchButton(small:true)).disabled(checking != nil || locked)
+        }.padding(.horizontal,20).padding(.vertical,16).foregroundStyle(ink).panel()
+    }
+    private func verify(_ item:Integration) {
+        checking = item.id
+        Task { @MainActor in
+            RepositorySecrets.reset()
+            do {
+            checking = nil
+        }
+    }
+}
+
+private struct IntegrationEditor: View {
+    let original: Integration, existing: Bool, names: [String], close: () -> Void
+    /// nil이면 삭제한다.
+    let commit: (Integration?) -> Void
+    @State private var draft: Integration
+    @State private var secret = ""
+    @State private var message = ""
+    @State private var busy = false
+    @State private var confirming = false
+    init(original:Integration,existing:Bool,names:[String],close:@escaping () -> Void,commit:@escaping (Integration?) -> Void) {
+        self.original = original; self.existing = existing; self.names = names; self.close = close; self.commit = commit; _draft = State(initialValue:original)
+    }
+    private var reuse: Bool { existing && !original.ssh && draft.address == original.address }
+    private var valid: Bool { !draft.address.isEmpty && (draft.ssh || ((!secret.isEmpty || reuse) && (draft.kind != .gerrit || !draft.username.isEmpty))) }
+    private func changed() { draft.account = ""; draft.error = ""; message = "" }
+    var body: some View {
+        VStack(alignment:.leading,spacing:16) {
+            Text(existing ? "연동 수정" : "연동 추가").font(.title2.bold())
+            ScrollView {
+                    Text("종류").bold()
+                    OrchSegment(selection:$draft.kind,options:Integration.Kind.allCases.map { ($0,$0.rawValue) }).accessibilityLabel("종류").onChange(of:draft.kind) { _,kind in
+                        changed(); if kind == .github && draft.address.isEmpty { draft.address = "https://github.com" }
+                    }
+                    Text("이름").bold(); OrchInput(hint:"예: 팀 \(draft.kind.rawValue)",text:$draft.name)
+                    Text("주소").bold(); OrchInput(hint:draft.kind == .github ? "https://github.com" : "https://\(draft.kind.rawValue.lowercased()).example.com",text:$draft.address).onChange(of:draft.address) { _,_ in changed() }
+                    Text("인증").bold()
+                    OrchSegment(selection:$draft.ssh,options:[(false,draft.kind == .gerrit ? "HTTP 비밀번호" : "액세스 토큰"),(true,"SSH만 사용")]).accessibilityLabel("인증").onChange(of:draft.ssh) { _,_ in changed() }
+                    if draft.ssh {
+                    } else {
+                        if draft.kind == .gerrit { OrchInput(hint:"사용자 이름",text:$draft.username).onChange(of:draft.username) { _,_ in changed() } }
+                        OrchInput(hint:reuse ? "비워 두면 저장된 값을 사용합니다." : draft.kind == .gerrit ? "Gerrit 설정에서 만든 HTTP 비밀번호" : "액세스 토큰",text:$secret,secure:true).onChange(of:secret) { _,_ in changed() }
+                        HStack(spacing:12) {
+                            Button(busy ? "확인 중…" : "연결 확인") { verify() }.disabled(!valid)
+                            if !draft.account.isEmpty { Text("연결됨 · \(draft.account)").foregroundStyle(green) }
+                            else if !draft.error.isEmpty { Text(draft.error).foregroundStyle(.red).fixedSize(horizontal:false,vertical:true) }
+                        }
+                    }
+                }.padding(4).frame(maxWidth:.infinity,alignment:.leading)
+            }
+            if !message.isEmpty { Text(message).foregroundStyle(.red).fixedSize(horizontal:false,vertical:true) }
+            Divider()
+            HStack {
+                if existing { Button("연동 삭제") { confirming = true }.buttonStyle(OrchButton(.danger)) }
+                Spacer(); Button("취소",action:close).keyboardShortcut(.cancelAction)
+                Button("저장") { save() }.buttonStyle(OrchButton(.primary)).disabled(!valid || draft.name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+            }
+        }.padding(24).frame(width:610,height:636).buttonStyle(OrchButton()).foregroundStyle(ink).disabled(busy).interactiveDismissDisabled(busy)
+            do { try Login.remove(origin:original.origin); commit(nil) } catch { message = error.localizedDescription }
+        }
+    }
+    private func verify() {
+        busy = true; changed()
+        Task { @MainActor in
+            do {
+                try draft.validate()
+                draft.account = try await draft.verify(token)
+            } catch { draft.error = error.localizedDescription }
+            busy = false
+        }
+    }
+    private func save() {
+        draft.name = draft.name.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !names.contains(draft.name) else { message = "이미 등록한 연동 이름입니다."; return }
+        do {
+            try draft.validate()
+            if draft.ssh { if existing && !original.ssh { try Login.remove(origin:original.origin) } }
+            else if !secret.isEmpty { try Login(username:draft.address,password:secret).save(origin:draft.origin) }
+            commit(draft)
+        } catch { message = error.localizedDescription }
+    }
+}
+
+// MARK: 프로젝트 설정의 저장소 탭
+
+struct RepositoryTab: View {
+    let path: String
+    @Binding var link: RepositoryLink?
+    @State private var info: Repository.Info?
+    @State private var error = ""
+    @State private var result: (text:String,ok:Bool)?
+    @State private var checking = false
+    private let integrations = Integration.load()
+    private var matched: Integration? { info.flatMap { Repository.matched(integrations,link,$0) } }
+    /// 자동으로 찾은 값과 같으면 저장하지 않아서 나중에 원격의 설정이 바뀌면 따라간다.
+    private func value(_ key:WritableKeyPath<RepositoryLink,String?>,_ found:String) -> Binding<String> {
+        Binding(get:{ link?[keyPath:key] ?? found },set:{ text in
+            var next = link ?? RepositoryLink(); next[keyPath:key] = text == found ? nil : text.trimmingCharacters(in:.whitespaces)
+            link = next == RepositoryLink() ? nil : next; result = nil
+        })
+    }
+    var body: some View {
+        VStack(alignment:.leading,spacing:10) {
+            if path.isEmpty { Text("소스 폴더를 먼저 연결해 주세요.") }
+            else if !error.isEmpty { Text(error).foregroundStyle(.red) }
+            else if let info { fields(info) }
+            else { Text("소스 폴더의 Git 설정을 확인하고 있습니다.") }
+            Text("스토리의 커밋이 모두 대상 브랜치에 들어가고 커밋하지 않은 변경이 없으면 완료로 옮깁니다. Orch는 대상 브랜치를 읽기만 하며 커밋이나 푸시는 하지 않습니다.").font(.callout).lineSpacing(3).fixedSize(horizontal:false,vertical:true).padding(.top,4)
+        }.frame(maxWidth:.infinity,alignment:.leading).task(id:[path,link?.remote ?? ""]) {
+            guard !path.isEmpty else { return }
+            let source = URL(fileURLWithPath:path), chosen = link
+            do {
+                // 자동으로 찾은 기본값을 표시해야 하므로 직접 입력한 대상 브랜치와 관계없이 다시 읽는다.
+                let found = try await Task.detached { try Repository.detect(source,RepositoryLink(remote:chosen?.remote)) }.value
+                if !Task.isCancelled { info = found; error = "" }
+            } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+        }
+    }
+    private var chosen: Binding<UUID?> {
+        Binding(get:{ link?.integration },set:{ id in
+            var next = link ?? RepositoryLink(); next.integration = id
+            link = next == RepositoryLink() ? nil : next; result = nil
+        })
+    }
+    private func choices(_ info:Repository.Info) -> [(UUID?,String)] {
+        let auto = Repository.matched(integrations,nil,info)?.name ?? "일치하는 연동 없음"
+        var list: [(UUID?,String)] = [(nil,"자동 선택 · " + auto)]
+        for item in integrations { list.append((item.id,item.name + " · " + item.kind.rawValue)) }
+        return list
+    }
+    @ViewBuilder private func fields(_ info:Repository.Info) -> some View {
+        if let remote = info.remote {
+            row("원격") {
+                OrchSelect("원격",selection:value(\.remote,remote),options:info.remotes.map { ($0,$0) }).frame(width:170)
+                Text(info.host.isEmpty ? "이 Mac의 폴더" : info.host).lineLimit(1).truncationMode(.middle).help(info.host)
+                Spacer(minLength:0)
+            }
+            row("연동") { OrchSelect("연동",selection:chosen,options:choices(info)) }
+            let name = Repository.project(info,matched)
+            row("프로젝트 이름") { OrchInput(hint:"그룹/프로젝트",text:value(\.project,name)); reset(\.project,name) }
+        } else { Text("원격 저장소가 없습니다. 이 Mac에 있는 대상 브랜치와 비교합니다.") }
+        row("대상 브랜치") { OrchInput(hint:"예: main",text:value(\.target,info.target)); reset(\.target,info.target) }
+        HStack(spacing:12) {
+            if invalid { Text("원격과 브랜치의 이름을 확인해 주세요.").foregroundStyle(.red) }
+            else if let result { Text(result.text).foregroundStyle(result.ok ? green : .red).fixedSize(horizontal:false,vertical:true) }
+        }.padding(.leading,112)
+    }
+    @ViewBuilder private func reset(_ key:WritableKeyPath<RepositoryLink,String?>,_ found:String) -> some View {
+        if link?[keyPath:key] != nil { Button("기본값") { value(key,found).wrappedValue = found } }
+    }
+    private func row<Content:View>(_ label:String,@ViewBuilder content:() -> Content) -> some View {
+        HStack(spacing:12) { Text(label).bold().frame(width:100,alignment:.leading); content() }
+    }
+    private func probe(_ remote:String,_ target:String) {
+        checking = true; result = nil
+        let source = URL(fileURLWithPath:path), integration = matched
+        Task { @MainActor in
+            RepositorySecrets.reset()
+            do { try await Repository.probe(source,remote:remote,target:target,integration:integration,timeout:30) { try await RepositorySecrets.read($0) }; result = ("원격 저장소에서 \(target) 브랜치를 확인했습니다.",true) }
+            catch { result = (error.localizedDescription,false) }
+            checking = false
+        }
+    }
+}
+
+import Network
+
+/// 요청을 기록하고 정해진 응답을 돌려주는 로컬 서버. 응답이 nil이면 연결을 붙잡아 둔다.
+    struct Reply { var status = 200, headers = [String](), body = Data() }
+    private let listener: NWListener, queue = DispatchQueue(label:"mock"), lock = NSLock(), reply: (String,String) -> Reply?
+    private var log = [String](), held = [NWConnection]()
+    var requests: [String] { lock.withLock { log } }
+    var port: UInt16 { listener.port!.rawValue }
+    init(_ reply:@escaping (_ path:String,_ head:String) -> Reply?) throws {
+        self.reply = reply
+        let settings = NWParameters.tcp; settings.requiredLocalEndpoint = .hostPort(host:"127.0.0.1",port:.any)
+        listener = try NWListener(using:settings)
+        let ready = DispatchSemaphore(value:0)
+        listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+        listener.newConnectionHandler = { [weak self] in $0.start(queue:self!.queue); self!.receive($0,Data()) }
+        listener.start(queue:queue)
+        precondition(ready.wait(timeout:.now() + 5) == .success)
+    }
+    private func receive(_ connection:NWConnection,_ before:Data) {
+        connection.receive(minimumIncompleteLength:1,maximumLength:65536) { [self] data,_,_,_ in
+            let all = before + (data ?? Data())
+            guard let end = all.range(of:Data("\r\n\r\n".utf8)) else { if data != nil { receive(connection,all) }; return }
+            lock.withLock { log.append(head) }
+            guard let answer = reply(path,head) else { held.append(connection); return }
+        }
+    }
+    static func json(_ value:Any,prefix:String = "",status:Int = 200) -> Reply { Reply(status:status,headers:["Content-Type: application/json"],body:Data(prefix.utf8) + (try! JSONSerialization.data(withJSONObject:value))) }
+}
+
+/// 원격 저장소, 소스 폴더, 스토리의 worktree 한 벌
+    static let root = FileManager.default.temporaryDirectory.appendingPathComponent("orch-repository-check-\(UUID().uuidString)")
+    let remote: URL, source: URL, folder: URL
+    var story: Feature, config: ProjectConfig
+    var docs: String { "docs/orch-\(story.workID!.uuidString.lowercased())/LLD.md" }
+    @discardableResult static func git(_ root:URL,_ args:[String],date:Int? = nil) -> String {
+        let p = Process(), pipe = Pipe()
+        p.executableURL = URL(fileURLWithPath:"/usr/bin/git")
+        p.arguments = ["-C",root.path,"-c","user.name=T","-c","user.email=t@example.com","-c","core.hooksPath=/dev/null"] + args
+        p.environment = ["PATH":"/usr/bin:/bin","GIT_CONFIG_GLOBAL":"/dev/null","GIT_CONFIG_NOSYSTEM":"1","GIT_EDITOR":"true","LC_ALL":"C"]
+        if let date { p.environment!["GIT_COMMITTER_DATE"] = "\(date) +0000" }
+        p.standardOutput = pipe; p.standardError = FileHandle.nullDevice; try! p.run()
+        let text = String(decoding:pipe.fileHandleForReading.readDataToEndOfFile(),as:UTF8.self); p.waitUntilExit()
+        precondition(p.terminationStatus == 0,"git \(args) -> \(p.terminationStatus)")
+        return text.trimmingCharacters(in:.whitespacesAndNewlines)
+    }
+    init(remote connected:Bool = true) throws {
+        let fm = FileManager.default, place = Self.root.appendingPathComponent(UUID().uuidString)
+        remote = place.appendingPathComponent("server"); source = place.appendingPathComponent("source")
+        try fm.createDirectory(at:remote,withIntermediateDirectories:true)
+        Self.git(remote,["init","-q","-b","main"])
+        try "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n".write(to:remote.appendingPathComponent("base.txt"),atomically:true,encoding:.utf8)
+        Self.git(remote,["add","."]); Self.git(remote,["commit","-qm","initial"])
+        if connected { Self.git(place,["clone","-q",remote.path,source.path]) } else { try fm.moveItem(at:remote,to:source) }
+        let id = UUID()
+        folder = try Worktree.prepare(path:source.path,id:id)
+        story = Feature.samples[3]; story.project = "검사"; story.workID = id; story.workPath = folder.path; story.baseCommit = Worktree.created(folder,branch:"orch/\(id)")
+        precondition(story.baseCommit == Self.git(source,["rev-parse","HEAD"]))
+        config = ProjectConfig(path:source.path)
+    }
+    func write(_ root:URL,_ name:String,_ text:String) {
+        let url = root.appendingPathComponent(name)
+        try! FileManager.default.createDirectory(at:url.deletingLastPathComponent(),withIntermediateDirectories:true); try! text.write(to:url,atomically:true,encoding:.utf8)
+    }
+    @discardableResult func commit(_ root:URL,_ name:String,_ text:String,_ message:String? = nil,date:Int? = nil) -> String {
+        write(root,name,text); Self.git(root,["add","."]); Self.git(root,["commit","-qm",message ?? name],date:date); return Self.git(root,["rev-parse","HEAD"])
+    }
+    func binary(_ root:URL,_ values:[UInt8]) { try! Data(values).write(to:root.appendingPathComponent("logo.bin")); Self.git(root,["add","."]); Self.git(root,["commit","-qm","logo"]) }
+    /// 스토리의 커밋을 서버로 보낸다(사용자의 push에 해당).
+    func push() { Self.git(remote,["fetch","-q",source.path,"+refs/heads/orch/\(story.workID!):refs/heads/story"]) }
+    func squash() { Self.git(remote,["merge","-q","--squash","story"]); Self.git(remote,["commit","-qm","squash"]) }
+    func pull(_ mode:String = "--no-rebase") { Self.git(folder,["pull","-q",mode,"--no-edit","origin","main"].filter { mode != "--rebase" || $0 != "--no-edit" }) }
+    }
+    func check(_ integrations:[Integration] = [],timeout:Double = 20,secret:Repository.Secret = { _ in nil }) async -> MergeCheck? { await run(integrations,timeout,secret)?.check }
+}
+
+@main private enum RepositoryCheck {
+    static func expect(_ check:MergeCheck?,_ state:MergeCheck.State,_ merged:Int? = nil,_ total:Int? = nil,line:UInt = #line) {
+        precondition(check?.state == state && (merged == nil || check?.merged == merged) && (total == nil || check?.total == total),"\(line)행: \(String(describing:check))",line:line)
+    }
+    static func main() async throws {
+        setvbuf(stdout,nil,_IONBF,0)
+        defer { try? FileManager.default.removeItem(at:Lab.root); try? FileManager.default.removeItem(at:Worktree.home) }
+        names(); try decoding()
+        try await withThrowingTaskGroup(of:Void.self) { group in
+            group.addTask { try changes() }; group.addTask { try await merges() }; group.addTask { try await falsePositives() }; group.addTask { try await completion() }
+            group.addTask { try await fetching() }; group.addTask { try await network() }; group.addTask { try await services() }
+            try await group.waitForAll()
+        }
+        print("Repository checks passed")
+    }
+
+    static func names() {
+        precondition(["main","release/1.0","feature/한글","@a","v1.0-rc"].allSatisfy(Repository.safe))
+        let bad = ["","-x","--upload-pack=touch /tmp/x","a b","a..b","a:b","a^","a~1","@","@{-1}","/a","a/","a//b",".a","a/.b","a.lock","a.lock/b","a\nb","a*","a\\b","a."]
+        precondition(!bad.contains(where:Repository.safe))
+        let urls = ["https://gitlab.example.com/group/sub/app.git":"group/sub/app","git@gitlab.example.com:group/app.git":"group/app","ssh://me@gitlab.example.com:29418/lib/app":"lib/app","https://user:secret@gitlab.example.com/a/lib/app/":"a/lib/app"]
+        for (url,project) in urls { let parts = Repository.parse(url); precondition(parts?.host == "gitlab.example.com" && parts?.project == project,url) }
+        precondition(Repository.parse("/Users/me/repo.git") == nil && Repository.parse("file:///Users/me/repo.git") == nil && Repository.parse("../repo") == nil)
+        let gerrit = Integration(name:"G",kind:.gerrit,address:"https://gitlab.example.com/",username:"me"), other = Integration(name:"L",address:"https://other.example.com")
+        let info = Repository.Info(remotes:["origin"],remote:"origin",host:"gitlab.example.com",project:"a/lib/app",target:"main")
+        precondition(Repository.project(info,gerrit) == "lib/app" && Repository.project(info,nil) == "a/lib/app")
+        precondition(Repository.matched([other,gerrit],nil,info) == gerrit && Repository.matched([other],nil,info) == nil)
+        precondition(Repository.matched([other,gerrit],RepositoryLink(integration:other.id),info) == other)
+        precondition(!RepositoryLink(target:"--force").valid && RepositoryLink(remote:"origin",target:"main").valid)
+        for address in ["","http://example.com","https://user:pw@example.com","https://example.com?token=a","ftp://example.com"] { precondition((try? Integration(address:address).validate()) == nil,address) }
+        for token in ["","a b","a\r\nX-Evil: 1","한글"] { precondition((try? other.gitConfig(token)) == nil) }
+        print("이름, 주소, 토큰 입력 검증 통과")
+    }
+    static func decoding() throws {
+        var story = Feature.samples[3]; story.workID = UUID(); story.complete()
+        let fields = try JSONSerialization.jsonObject(with:JSONEncoder().encode(story)) as! [String:Any]
+        precondition(["baseCommit","mergeCheck","mergedTip"].allSatisfy { fields[$0] == nil })
+        let old = try JSONDecoder().decode(Feature.self,from:JSONSerialization.data(withJSONObject:fields))
+        precondition(old.completedAt == story.completedAt && old.mergeCheck == nil && old.baseCommit == nil && old.mergedTip == nil)
+        story.mergeCheck = MergeCheck(state:.partial,target:"main",merged:1,total:2); story.baseCommit = "abc"; story.mergedTip = "def"
+        let back = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(story))
+        precondition(back.mergeCheck == story.mergeCheck && back.baseCommit == "abc" && back.mergedTip == "def" && back.mergeCheck?.summary == "커밋 2개 중 1개만 main에 merge됨")
+        var config = try JSONDecoder().decode(ProjectConfig.self,from:Data(#"{"path":"/a","build":"make","unit":"make test","integration":"","system":"","baseURL":""}"#.utf8))
+        precondition(config.build == "make" && config.repository == nil)
+        config.repository = RepositoryLink(target:"develop")
+        let saved = try JSONDecoder().decode(ProjectConfig.self,from:JSONEncoder().encode(config)); precondition(saved.repository == config.repository)
+        print("새 값이 없는 기존 JSON 읽기 통과")
+    }
+
+    static func changes() throws {
+        func names(_ lab:Lab) -> Set<String> { Set(Worktree.changedFiles(lab.folder,base:lab.story.baseCommit)) }
+        func verify(_ lab:Lab,line:UInt = #line) throws {
+            let base = lab.story.baseCommit, text = try Worktree.diff(lab.folder,base:base), missing = try Worktree.verifyFunctions(["alpha()","beta()","gamma()"],root:lab.folder,base:base)
+            precondition(text.contains("+func alpha") && text.contains("+func beta") && !text.contains("theirs"),"\(line)행: \(text)"); precondition(missing == ["gamma"] && names(lab) == ["a.swift","b.swift"],"\(line)행: \(missing) \(names(lab))")
+        }
+        var lab = try Lab(); lab.commit(lab.folder,"a.swift","func alpha() {}\n"); lab.write(lab.folder,"b.swift","func beta() {}\n"); try verify(lab)
+        lab.story.baseCommit = nil; try verify(lab); lab.story.baseCommit = Worktree.created(lab.folder,branch:"orch/\(lab.story.workID!)")
+        Lab.git(lab.folder,["add","."]); Lab.git(lab.folder,["commit","-qm","b"]); try verify(lab)
+        // 대상 브랜치를 rebase나 merge로 가져와도 다른 사람의 변경은 섞이지 않는다
+        lab.commit(lab.remote,"theirs.swift","func gamma() {} // theirs\n"); lab.pull("--rebase"); try verify(lab)
+        lab.commit(lab.remote,"theirs2.swift","func gamma() {} // theirs\n"); lab.pull(); try verify(lab)
+        // 자기 커밋 없이 가져오기만 한 경우와 기준 커밋을 읽을 수 없는 경우
+        lab = try Lab(); lab.commit(lab.remote,"theirs.swift","theirs\n"); lab.pull(); let empty = try Worktree.diff(lab.folder,base:lab.story.baseCommit); precondition(names(lab).isEmpty && empty.isEmpty)
+        lab.write(lab.folder,"base.txt","edited\n"); precondition(names(lab) == ["base.txt"])
+        for base in ["--output=/tmp/x",String(repeating:"0",count:40)] { precondition(Set(Worktree.changedFiles(lab.folder,base:base)) == ["base.txt"]) }
+        print("중간에 커밋하거나 대상 브랜치를 가져온 뒤의 diff, verifyFunctions, changedFiles 통과")
+    }
+
+    static func merges() async throws {
+        var lab = try Lab()
+        expect(await lab.check(),.empty)
+        lab.write(lab.folder,lab.docs,"Orch 문서"); expect(await lab.check(),.empty)
+        lab.write(lab.folder,"new file.txt","x"); let dirty = await lab.check(); expect(dirty,.dirty); precondition(dirty?.note == "new file.txt")
+        try FileManager.default.removeItem(at:lab.folder.appendingPathComponent("new file.txt"))
+        lab.commit(lab.folder,"a.txt","a\n"); lab.write(lab.folder,lab.docs,"다시 만든 Orch 문서"); expect(await lab.check(),.unmerged,0,1)
+        lab.push(); Lab.git(lab.remote,["merge","-q","--no-ff","--no-edit","story"]); expect(await lab.check(),.merged,1,1)
+        // 기준 커밋을 저장하지 않은 기존 스토리는 reflog로 복원한다
+        lab.story.baseCommit = nil; await lab.apply(); precondition(lab.story.mergeCheck?.state == .merged && lab.story.baseCommit?.count == 40 && lab.story.folder == .done)
+
+        lab = try Lab(); lab.commit(lab.folder,"a.txt","a\n"); lab.push(); Lab.git(lab.remote,["merge","-q","--ff-only","story"]); expect(await lab.check(),.merged,1,1)
+        lab.commit(lab.folder,"b.txt","b\n"); expect(await lab.check(),.partial,1,2)
+
+        // 서버의 rebase: SHA가 바뀐다
+        lab = try Lab(); lab.commit(lab.folder,"a.txt","a\n"); lab.commit(lab.folder,"b.txt","b\n"); lab.push()
+        lab.commit(lab.remote,"other.txt","o\n"); Lab.git(lab.remote,["cherry-pick","main..story"]); expect(await lab.check(),.merged,2,2)
+        lab.commit(lab.folder,"c.txt","c\n"); expect(await lab.check(),.partial,2,3)
+
+        // 커밋 하나의 squash
+        lab = try Lab(); lab.binary(lab.folder,(0..<200).map { UInt8($0) }); lab.push(); lab.commit(lab.remote,"other.txt","o\n"); lab.squash(); expect(await lab.check(),.merged,1,1)
+
+        // 여러 커밋의 squash, 그 뒤 사용자가 대상 브랜치를 가져온 경우
+        lab = try Lab(); lab.commit(lab.folder,"a.txt","a\n"); lab.commit(lab.folder,"a.txt","a\nb\n"); lab.commit(lab.folder,"base.txt","ONE\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n"); lab.push()
+        expect(await lab.check(),.unmerged,0,3)
+        lab.commit(lab.remote,"other.txt","o\n"); lab.squash(); expect(await lab.check(),.merged,3,3)
+        lab.pull(); expect(await lab.check(),.merged,3,3)
+        lab.commit(lab.folder,"d.txt","d\n"); lab.commit(lab.folder,"d.txt","d\ne\n"); expect(await lab.check(),.partial,3,5)
+        lab.push(); lab.squash(); expect(await lab.check(),.merged,5,5)
+
+        // 중간에 대상 브랜치를 merge한 스토리의 squash
+        lab = try Lab(); lab.commit(lab.folder,"a.txt","a\n"); lab.commit(lab.remote,"other.txt","o\n"); lab.pull(); lab.commit(lab.folder,"b.txt","b\n")
+        expect(await lab.check(),.unmerged,0,2); lab.push(); lab.commit(lab.remote,"more.txt","m\n"); lab.squash(); expect(await lab.check(),.merged,2,2)
+
+        // Change-Id만 같은 커밋(Gerrit에서 내용이 수정된 경우), merge한 뒤 amend한 커밋
+        let change = "I" + String(repeating:"a1b2",count:10), message = "story\n\nChange-Id: " + change, now = Int(Date().timeIntervalSince1970)
+        lab = try Lab(); lab.commit(lab.folder,"a.txt","a\n",message,date:now-3600); expect(await lab.check(),.unmerged,0,1)
+        lab.commit(lab.remote,"a.txt","a, 리뷰에서 수정\n",message,date:now-1800); expect(await lab.check(),.merged,1,1)
+        lab.write(lab.folder,"a.txt","a, merge한 뒤 다시 수정\n"); Lab.git(lab.folder,["commit","-qa","--amend","--no-edit"],date:now); expect(await lab.check(),.unmerged,0,1)
+        // 본문 가운데에 적힌 Change-Id는 인정하지 않는다
+        lab = try Lab(); lab.commit(lab.folder,"a.txt","a\n",message,date:now-3600); lab.commit(lab.remote,"z.txt","z\n","z\n\nChange-Id: \(change)\n\n다른 변경에 대한 설명",date:now); expect(await lab.check(),.unmerged)
+
+        // 원격이 없는 저장소
+        lab = try Lab(remote:false); lab.commit(lab.folder,"a.txt","a\n"); expect(await lab.check(),.unmerged,0,1)
+        Lab.git(lab.source,["merge","-q","--no-ff","--no-edit","orch/\(lab.story.workID!)"]); let local = await lab.check(); expect(local,.merged,1,1); precondition(local?.target == "main")
+        for target in ["none","orch/\(lab.story.workID!)"] { lab.config.repository = RepositoryLink(target:target); expect(await lab.check(),.failed) }
+        print("merge, fast-forward, rebase, squash, Change-Id, 일부 merge, 미커밋 변경, 원격 없음 판정 통과")
+    }
+
+    static func falsePositives() async throws {
+        // 자기 커밋 없이 대상 브랜치만 가져온 경우
+        for args in [["pull","-q","--no-rebase","origin","main"],["pull","-q","--rebase","origin","main"],["rebase","-q","origin/main"],["reset","-q","--hard","origin/main"]] {
+            var lab = try Lab(); lab.commit(lab.remote,"t1.txt","1\n"); lab.commit(lab.remote,"t2.txt","2\n"); Lab.git(lab.source,["fetch","-q"])
+            Lab.git(lab.folder,args); precondition(Lab.git(lab.folder,["rev-parse","HEAD"]) == Lab.git(lab.remote,["rev-parse","main"]))
+            expect(await lab.check(),.empty); await lab.apply(); precondition(lab.story.folder == .active && lab.story.movable(connected:true))
+            lab.commit(lab.folder,"own.txt","own\n"); expect(await lab.check(),.unmerged,0,1)
+            lab.push(); Lab.git(lab.remote,["merge","-q","--ff-only","story"]); expect(await lab.check(),.merged,1,1)
+        }
+        // rebase로 다시 만든 자기 커밋은 인정한다
+        var lab = try Lab(); lab.commit(lab.folder,"own.txt","own\n"); lab.commit(lab.remote,"t.txt","t\n"); lab.pull("--rebase")
+        expect(await lab.check(),.unmerged,0,1); lab.push(); Lab.git(lab.remote,["merge","-q","--ff-only","story"]); expect(await lab.check(),.merged,1,1)
+        // 빈 커밋이나 서로 되돌린 커밋만 있으면 스토리의 커밋으로 보지 않는다
+        lab = try Lab(); Lab.git(lab.folder,["commit","-q","--allow-empty","-m","CI"]); expect(await lab.check(),.empty)
+        lab.commit(lab.folder,"a.txt","a\n"); Lab.git(lab.folder,["revert","--no-edit","HEAD"]); expect(await lab.check(),.empty)
+        // 이미 merge된 커밋을 되돌린 커밋은 아직 merge되지 않은 변경이다
+        lab = try Lab(); lab.commit(lab.folder,"a.txt","a\n"); lab.push(); lab.commit(lab.remote,"t.txt","t\n"); Lab.git(lab.remote,["cherry-pick","story"]); expect(await lab.check(),.merged,1,1)
+        Lab.git(lab.folder,["revert","--no-edit","HEAD"]); expect(await lab.check(),.partial,1,2)
+        // 같은 파일을 다르게 바꾼 바이너리 커밋
+        lab = try Lab(); lab.binary(lab.folder,(0..<200).map { UInt8($0) }); lab.binary(lab.remote,(0..<200).map { UInt8(255-$0) }); expect(await lab.check(),.unmerged)
+        // 다른 브랜치를 가져왔고 그 커밋은 merge되지 않은 경우
+        lab = try Lab(); lab.commit(lab.folder,"own.txt","own\n"); lab.push(); lab.commit(lab.remote,"t.txt","t\n"); Lab.git(lab.remote,["cherry-pick","story"])
+        Lab.git(lab.source,["checkout","-q","-b","side"]); lab.commit(lab.source,"side.txt","side\n"); Lab.git(lab.folder,["merge","-q","--no-edit","side"]); expect(await lab.check(),.partial,1,2)
+        print("대상 브랜치만 가져온 스토리, 빈 커밋, 되돌린 커밋, 다른 브랜치의 커밋을 완료로 판정하지 않음")
+    }
+
+    static func completion() async throws {
+        var lab = try Lab(); lab.commit(lab.folder,"a.txt","a\n"); let before = lab.story.history
+        await lab.apply(); precondition(lab.story.folder == .active && lab.story.history == before && !lab.story.movable(connected:true))
+        lab.push(); Lab.git(lab.remote,["merge","-q","--no-ff","--no-edit","story"])
+        // 7단계 전에는 merge된 사실만 남기고, 7단계에 도달하면 완료한다
+        lab.story.step = 6; await lab.apply(); precondition(lab.story.folder == .active && lab.story.mergeCheck?.state == .merged && lab.story.step == 6)
+        lab.story.step = 7; await lab.apply()
+        precondition(lab.story.folder == .done && lab.story.history.last == "테스트 완료 → 완료 · main에 merge됨" && !lab.story.movable(connected:true))
+        precondition(lab.story.mergedTip == Lab.git(lab.folder,["rev-parse","HEAD"]))
+        let finished = lab.story.completedAt; await lab.apply(); precondition(lab.story.completedAt == finished && lab.story.mergeCheck?.state == .merged && lab.story.mergeCheck?.target == "main")
+        // 완료된 스토리는 fetch하지 않고, 대상 브랜치를 가져오기만 하면 완료를 유지한다
+        let ref = Repository.tracking("origin","main"), seen = Lab.git(lab.source,["rev-parse",ref]); lab.commit(lab.remote,"later.txt","l\n"); lab.pull(); await lab.apply()
+        precondition(Lab.git(lab.source,["rev-parse",ref]) == seen && lab.story.folder == .done)
+        let done = lab.story
+        // 미커밋 변경, 새 커밋
+        lab.write(lab.folder,"a.txt","changed\n"); await lab.apply(); precondition(lab.story.folder == .active && lab.story.mergedTip == nil && lab.story.history.last == "완료 → 진행 중 · 커밋하지 않은 변경 있음 · a.txt")
+        Lab.git(lab.folder,["checkout","-q","--","a.txt"]); await lab.apply(); precondition(lab.story.folder == .done)
+        lab.commit(lab.folder,"next.txt","n\n"); await lab.apply(); precondition(lab.story.folder == .active && lab.story.history.last?.hasPrefix("완료 → 진행 중 · ") == true)
+        await lab.apply(); precondition(lab.story.mergeCheck?.state == .partial)
+        Lab.git(lab.folder,["reset","-q","--hard","HEAD~1"]); lab.story = done; await lab.apply(); precondition(lab.story.folder == .done)
+        // 작업 폴더를 지우면 완료를 유지하고, 완료 전이면 브랜치로 판정한다
+        Lab.git(lab.source,["worktree","remove","--force",lab.folder.path]); let kept = lab.story.mergeCheck; await lab.apply(); precondition(lab.story.folder == .done && lab.story.mergeCheck == kept)
+        lab.story.reactivate(); await lab.apply(); precondition(lab.story.folder == .done)
+        lab.story.reactivate(); Lab.git(lab.source,["branch","-D","orch/\(lab.story.workID!)"]); await lab.apply()
+        precondition(lab.story.folder == .active && lab.story.mergeCheck?.state == .empty && lab.story.movable(connected:true))
+
+        // 직접 완료로 옮긴 스토리
+        lab = try Lab(); await lab.apply(); precondition(lab.story.movable(connected:true)); lab.story.complete(); await lab.apply()
+        precondition(lab.story.folder == .done && lab.story.movable(connected:true) && lab.story.mergedTip == nil)
+        lab.story.reopen(3,reason:"수정"); precondition(lab.story.folder == .active && lab.story.mergedTip == nil)
+        // 확인에 실패하면 완료 여부를 바꾸지 않는다
+        let failure = Repository.Outcome(check:MergeCheck(state:.failed,note:"이유"),base:nil)
+        var story = done; story.accept(failure); precondition(story.folder == .done && story.mergeCheck?.state == .failed && story.history == done.history && story.mergedTip == done.mergedTip)
+        story.reactivate(); let log = story.history; story.accept(failure); precondition(story.folder == .active && story.history == log)
+    }
+
+    static func fetching() async throws {
+        var lab = try Lab(); Lab.git(lab.folder,["fetch","-q","origin"]); Lab.git(lab.source,["fetch","-q","origin"])
+        for (key,value) in ["fetch.prune":"true","remote.origin.tagOpt":"--tags","remote.origin.pruneTags":"true"] { Lab.git(lab.source,["config",key,value]) }
+        Lab.git(lab.source,["tag","mine"]); Lab.git(lab.source,["update-ref","refs/remotes/origin/gone","HEAD"])
+        lab.commit(lab.folder,"a.txt","a\n"); lab.commit(lab.remote,"t.txt","t\n"); Lab.git(lab.remote,["tag","theirs"]); Lab.git(lab.remote,["branch","dev"]); Lab.git(lab.remote,["branch","release/1"])
+        let source = lab.source
+        func refs() -> Set<String> { Set(Lab.git(source,["for-each-ref","--format=%(refname) %(objectname)"]).split(separator:"\n").map(String.init)) }
+        let heads = ["FETCH_HEAD","worktrees/\(lab.folder.lastPathComponent)/FETCH_HEAD","config"].map { source.appendingPathComponent(".git/" + $0) }
+        let before = refs(), marks = try heads.map { try Data(contentsOf:$0) }
+        expect(await lab.check(),.unmerged)
+        let added = refs().subtracting(before), after = try heads.map { try Data(contentsOf:$0) }
+        precondition(before.isSubset(of:refs()) && added == ["refs/orch/target/origin%2Fmain " + Lab.git(lab.remote,["rev-parse","main"])] && after == marks,"\(added)")
+        // 강제로 되돌린 대상 브랜치도 전용 ref에만 반영한다
+        Lab.git(lab.remote,["reset","-q","--hard","HEAD~1"]); expect(await lab.check(),.unmerged); precondition(before.isSubset(of:refs()) && refs().contains("refs/orch/target/origin%2Fmain " + Lab.git(lab.remote,["rev-parse","main"])))
+        try target("main"); Lab.git(source,["symbolic-ref","refs/remotes/origin/HEAD","refs/remotes/origin/release/1"]); try target("release/1"); expect(await lab.check(),.unmerged)
+        Lab.git(source,["checkout","-q","-b","work"]); Lab.git(source,["config","branch.work.remote","origin"]); Lab.git(source,["config","branch.work.merge","refs/heads/dev"])
+        // 직접 지정한 대상 브랜치
+        lab.config.repository = RepositoryLink(target:"dev"); let chosen = await lab.check(); expect(chosen,.unmerged); precondition(chosen?.target == "dev")
+        // 잘못된 이름, 없는 브랜치와 원격
+        for name in ["none","--upload-pack=touch x","-f"] { lab.config.repository = RepositoryLink(target:name); expect(await lab.check(),.failed) }
+        lab.config.repository = RepositoryLink(remote:"--all",target:"main"); expect(await lab.check(),.failed)
+        lab.config.repository = RepositoryLink(target:"main"); try FileManager.default.moveItem(at:lab.remote,to:lab.remote.appendingPathExtension("moved")); expect(await lab.check(),.failed)
+        // 같은 저장소의 스토리 두 개는 한 번만 fetch한다
+        lab = try Lab(); lab.commit(lab.folder,"a.txt","a\n"); let id = UUID(), folder = try Worktree.prepare(path:lab.source.path,id:id)
+        var second = lab.story; second.workID = id; second.workPath = folder.path; second.baseCommit = nil; lab.commit(folder,"b.txt","b\n")
+        let counter = Lab.root.appendingPathComponent("count"), wrapper = Lab.root.appendingPathComponent("upload")
+        try "#!/bin/sh\necho x >> '\(counter.path)'\nexec git-upload-pack \"$@\"\n".write(to:wrapper,atomically:true,encoding:.utf8); try FileManager.default.setAttributes([.posixPermissions:0o755],ofItemAtPath:wrapper.path)
+        Lab.git(lab.source,["config","remote.origin.uploadpack",wrapper.path])
+        precondition(both.count == 2 && both.values.allSatisfy { $0.check.state == .unmerged } && count == "x\n","\(both) \(count)")
+        print("fetch 전후의 브랜치, 원격 추적 브랜치, 태그, FETCH_HEAD, 설정 유지와 대상 브랜치 기본값 통과")
+    }
+
+    static func network() async throws {
+        let lab = try Lab(); lab.commit(lab.folder,"a.txt","a\n")
+        func remote(_ url:String) { Lab.git(lab.source,["remote","set-url","origin",url]) }
+        func failure(_ work:() async throws -> Void) async -> String { do { try await work(); return "성공" } catch { return error.localizedDescription } }
+        let record = Lab.root.appendingPathComponent("ssh"), script = Lab.root.appendingPathComponent("fake-ssh")
+        try "#!/bin/sh\nsleep 60 &\necho \"$$ $! $@\" > '\(record.path)'\nenv >> '\(record.path)'\nwait\n".write(to:script,atomically:true,encoding:.utf8); try FileManager.default.setAttributes([.posixPermissions:0o755],ofItemAtPath:script.path)
+        Lab.git(lab.source,["config","core.sshCommand",script.path]); remote("ssh://me@localhost:1/app.git")
+        setenv("ORCH_CHECK_MARKER","1",1); let start = Date(), slow = await lab.check(timeout:2); expect(slow,.failed); precondition(slow!.note!.contains("2초") && Date().timeIntervalSince(start) < 6)
+        let text = try String(contentsOf:record,encoding:.utf8), pids = text.split(separator:" ").prefix(2).compactMap { Int32($0) }
+        precondition(pids.count == 2 && text.contains("BatchMode=yes") && text.contains("ConnectTimeout=")); try await Task.sleep(nanoseconds:200_000_000)
+        precondition(pids.allSatisfy { kill($0,0) != 0 },"자식 프로세스가 남아 있습니다: \(pids)")
+        // 앱의 다른 환경 변수는 전달하지 않는다
+        precondition(text.contains("\nHOME=") && !text.contains("ORCH_CHECK_MARKER"))
+
+        // HTTPS: 정적 파일로 제공하는 저장소를 토큰으로 가져온다
+        let token = "tok-\(UUID().uuidString)", encoded = Data("oauth2:\(token)".utf8).base64EncodedString()
+        let bare = Lab.root.appendingPathComponent("web.git"); Lab.git(Lab.root,["clone","-q","--bare",lab.remote.path,bare.path]); Lab.git(bare,["update-server-info"])
+        final class Args: @unchecked Sendable { var text = "" }
+        let args = Args()
+        let web = try MockServer { path,head in
+            guard head.contains("Authorization: Basic " + encoded) else { return .init(status:401,headers:["WWW-Authenticate: Basic realm=\"x\""]) }
+            if args.text.isEmpty {
+                let p = Process(), pipe = Pipe(); p.executableURL = URL(fileURLWithPath:"/bin/ps"); p.arguments = ["-axww","-o","args"]; p.standardOutput = pipe
+                try! p.run(); args.text = String(decoding:pipe.fileHandleForReading.readDataToEndOfFile(),as:UTF8.self)
+            }
+            let name = String(path.split(separator:"?")[0].dropFirst("/app.git/".count))
+            return (try? Data(contentsOf:bare.appendingPathComponent(name))).map { .init(body:$0) } ?? .init(status:404)
+        }
+        let item = Integration(name:"로컬",address:"http://127.0.0.1:\(web.port)"); remote("http://127.0.0.1:\(web.port)/app.git")
+        let info = try Repository.detect(lab.source,nil); precondition(info.project == "app" && Repository.matched([item],nil,info) == item)
+        precondition(Lab.git(lab.source,["rev-parse",ref]) == Lab.git(lab.remote,["rev-parse","main"]))
+        precondition(args.text.contains("remote-http") && !args.text.contains(token) && !args.text.contains(encoded),"프로세스 인자에 토큰이 있습니다")
+        let denied = await failure { try await Repository.probe(lab.source,remote:"origin",target:"main",integration:item,timeout:20) { _ in "wrong-" + token } }
+        precondition(denied.contains("로그인하지 못했습니다") && !denied.contains(token),denied)
+        // 원격 주소에 든 비밀번호도 오류 문구에 나타나지 않는다
+        remote("http://me:\(token)@127.0.0.1:1/app.git"); let refused = await lab.check(); expect(refused,.failed); precondition(!refused!.note!.contains(token) && refused!.note!.contains("연결하지 못했습니다"),refused!.note!)
+        // redirect를 따라가지 않으므로 다른 호스트에는 헤더도 요청도 가지 않는다
+        let trap = try MockServer { _,_ in .init(status:404) }, moved = try MockServer { path,_ in .init(status:302,headers:["Location: http://127.0.0.1:\(trap.port)\(path)"]) }
+        let away = Integration(name:"이동",address:"http://127.0.0.1:\(moved.port)"); remote("http://127.0.0.1:\(moved.port)/app.git")
+        let first = await failure { _ = try await Repository.fetch(lab.source,remote:"origin",target:"main",integration:away,timeout:20) { _ in token } }, second = await failure { _ = try await away.verify(token) }
+        precondition(first.contains("주소가 바뀌었습니다") && second.contains("다른 주소") && !(first + second).contains(token),first + second)
+        precondition(moved.requests.count == 2 && moved.requests[0].contains(encoded) && moved.requests[1].contains(token) && trap.requests.isEmpty)
+        // 연동과 주소가 다른 원격에는 토큰을 보내지 않는다
+        let plain = try MockServer { _,_ in .init(status:404) }; remote("http://127.0.0.1:\(plain.port)/app.git")
+        _ = await failure { _ = try await Repository.fetch(lab.source,remote:"origin",target:"main",integration:item,timeout:20) { _ in token } }
+        precondition(!plain.requests.isEmpty && !plain.requests.contains { $0.localizedCaseInsensitiveContains("authorization") })
+        // 응답하지 않는 서버
+        let silent = try MockServer { _,_ in nil }; remote("http://127.0.0.1:\(silent.port)/app.git"); let quiet = await lab.check(timeout:1); expect(quiet,.failed); precondition(quiet!.note!.contains("1초"))
+        print("시간 초과와 자식 프로세스 종료, SSH 옵션, 토큰 비노출, redirect 통과")
+    }
+
+    static func services() async throws {
+        let token = "tok-\(UUID().uuidString)"
+        final class State: @unchecked Sendable { var reply = MockServer.Reply(status:500) }
+        let state = State(), server = try MockServer { _,_ in state.reply }, address = "http://127.0.0.1:\(server.port)"
+        let secret: Repository.Secret = { _ in token }
+        func rows(_ list:[[String:Any]],_ prefix:String = "") { state.reply = MockServer.json(list,prefix:prefix) }
+        // 리뷰에서 내용이 바뀌어 patch-id로 찾을 수 없는 squash
+        var lab = try Lab(); let one = lab.commit(lab.folder,"a.txt","a\n"), two = lab.commit(lab.folder,"b.txt","b\n"); lab.commit(lab.remote,"a.txt","a, 리뷰에서 수정\n","squash"); expect(await lab.check(),.unmerged,0,2)
+        let gitlab = Integration(name:"GitLab",address:address + "/"); lab.config.repository = RepositoryLink(integration:gitlab.id,project:"lib/app")
+        func request(_ values:[String:Any]) -> [String:Any] { let row: [String:Any] = ["state":"merged","target_branch":"main","sha":two]; return row.merging(values) { $1 } }
+        rows([request([:])]); expect(await lab.check([gitlab],secret:secret),.merged,2,2)
+        precondition(server.requests.allSatisfy { $0.hasPrefix("GET /api/v4/projects/lib%2Fapp/repository/commits/") && $0.localizedCaseInsensitiveContains("private-token: " + token) } && server.requests.contains { $0.contains(one) })
+        rows([request(["state":"opened"]),request(["target_branch":"develop"])]); expect(await lab.check([gitlab],secret:secret),.unmerged,0,2)
+        // MR이 merge된 뒤 같은 브랜치에 추가한 커밋
+        rows([request(["sha":one])]); expect(await lab.check([gitlab],secret:secret),.partial,1,2)
+        // 아직 올리지 않은 커밋은 merge되지 않은 상태이고, 프로젝트나 권한이 잘못됐으면 확인 실패이다
+        state.reply = MockServer.json(["message":"404 Commit Not Found"],status:404); expect(await lab.check([gitlab],secret:secret),.unmerged)
+        for (status,message) in [(404,"404 Project Not Found"),(401,"401 Unauthorized"),(500,token),(302,"")] {
+            state.reply = MockServer.json(["message":message],status:status); let failed = await lab.check([gitlab],secret:secret); expect(failed,.failed); precondition(!failed!.note!.contains(token))
+        }
+        expect(await lab.check([gitlab]),.failed)
+        var ssh = gitlab; ssh.ssh = true; let count = server.requests.count; expect(await lab.check([ssh],secret:secret),.unmerged); precondition(server.requests.count == count)
+        state.reply = MockServer.json(["username":"me"]); var name = try await gitlab.verify(token); precondition(name == "me")
+
+        let github = Integration(name:"GitHub",kind:.github,address:address); lab.config.repository = RepositoryLink(integration:github.id,project:"lib/app")
+        func pull(_ merged:Any,_ base:String) -> [String:Any] { ["state":"closed","merged_at":merged,"base":["ref":base],"head":["sha":two]] }
+        rows([pull("2026-12-01T00:00:00Z","main")]); expect(await lab.check([github],secret:secret),.merged,2,2)
+        precondition(server.requests.last!.hasPrefix("GET /api/v3/repos/lib/app/commits/") && server.requests.last!.localizedCaseInsensitiveContains("authorization: bearer " + token))
+        rows([pull(NSNull(),"main"),pull("2026-12-01T00:00:00Z","dev")]); expect(await lab.check([github],secret:secret),.unmerged)
+        state.reply = MockServer.json(["message":"No commit found for SHA"],status:422); expect(await lab.check([github],secret:secret),.unmerged)
+        state.reply = MockServer.json(["login":"me"]); name = try await github.verify(token); precondition(name == "me")
+
+        // Gerrit: 대상 브랜치에서 찾지 못한 Change-Id를 서버에서 확인한다
+        let change = "I" + String(repeating:"c3d4",count:10), magic = ")]}'\n", gerrit = Integration(name:"Gerrit",kind:.gerrit,address:address,username:"me")
+        rows([row([:])],magic); expect(await lab.check([gerrit],secret:secret),.merged,1,1)
+        for values in [["status":"NEW"],["branch":"dev"],["project":"other"],["submitted":"2023-11-01 00:00:00.000000000"]] { rows([row(values)],magic); expect(await lab.check([gerrit],secret:secret),.unmerged) }
+        state.reply = MockServer.json(["_account_id":7],prefix:magic); name = try await gerrit.verify(token); precondition(name == "7")
+        precondition(server.requests.allSatisfy { $0.hasPrefix("GET ") })
+        print("GitLab, GitHub, Gerrit의 merge 상태, 실패 이유, 읽기 요청만 전송 통과")
+    }
+}
+#endif

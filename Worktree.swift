@@ -7,6 +7,7 @@ struct ProjectDefaults: Codable {
 struct ProjectConfig: Codable {
     var path = "", build = "", unit = "", integration = "", system = "", baseURL = ""
     var detected: ProjectDefaults?
+    var repository: RepositoryLink?
 
     mutating func applyDefaults(_ next:ProjectDefaults?) {
         if build.isEmpty || build == detected?.build { build = next?.build ?? "" }
@@ -71,6 +72,38 @@ enum Worktree {
               root.resolvingSymlinksInPath().path == home.resolvingSymlinksInPath().appendingPathComponent(id.uuidString).path,
               try git(root,["rev-parse","--show-prefix"]) == "\n",
               try git(root,["branch","--show-current"]) == "orch/\(id)\n" else { throw Problem("Orch에서 만든 작업 폴더와 브랜치를 확인해 주세요.") }
+    }
+    private static func reflog(_ root:URL,_ ref:String) -> [(commit:String,action:String)] {
+            let parts = line.split(separator:"\u{0}",maxSplits:1,omittingEmptySubsequences:false).map(String.init)
+            return parts.count == 2 ? (parts[0],parts[1]) : nil
+        }
+    }
+    /// 스토리 브랜치를 만들 때의 커밋. 브랜치 reflog가 만료되어 생성 기록이 없으면 nil이다.
+    static func created(_ root:URL,branch:String) -> String? {
+        guard let first = reflog(root,"refs/heads/" + branch).last, first.action.hasPrefix("branch: Created from") else { return nil }
+        return first.commit
+    }
+    /// 이 브랜치에서 만든 커밋(commit, amend, cherry-pick, revert, rebase로 다시 만든 커밋). 기록이 없으면 nil이다.
+    /// pull, merge, rebase의 시작과 끝은 다른 브랜치의 커밋으로 옮겨 간 기록이므로 제외한다.
+    static func authored(_ root:URL,branch:String,worktree:Bool = true) -> Set<String>? {
+        let log = (worktree ? reflog(root,"HEAD") : []) + reflog(root,"refs/heads/" + branch)
+        guard !log.isEmpty else { return nil }
+        return Set(log.filter { entry in
+            let picked = entry.action.range(of:#"^(cherry-pick|revert|am|rebase): |\((pick|reword|edit|squash|fixup|continue)\): "#,options:.regularExpression) != nil
+            return entry.action.range(of:#"^commit( \([a-z -]+\))?: "#,options:.regularExpression) != nil || (picked && !entry.action.hasSuffix(": fast-forward"))
+        }.map(\.commit))
+    }
+    /// 변경 내역을 비교할 커밋. 중간에 커밋해도 스토리의 변경이 모두 보이고, 대상 브랜치에서 가져온 다른 사람의 변경은 빠지도록
+    /// 기준 커밋 이후의 커밋 중 스토리의 커밋을 아직 포함하지 않은 마지막 커밋을 고른다. 기준 커밋을 모르면 HEAD이다.
+    private static func reference(_ root:URL,_ base:String?) -> String {
+        // ponytail: 다른 브랜치를 merge로 가져온 커밋도 가져온 변경으로 본다. 구분하려면 대상 브랜치 설정을 함께 받아야 한다.
+              let list = try? git(root,["rev-list","--topo-order","--reverse","--parents","HEAD","^" + fork],limit:50_000_000) else { return fork }
+        var result = fork, story = Set<String>()
+        for line in list.split(separator:"\n") {
+            let ids = line.split(separator:" ").map(String.init)
+            if own.contains(ids[0]) || ids.dropFirst().contains(where:story.contains) { story.insert(ids[0]) } else { result = ids[0] }
+        }
+        return result
     }
         let parts = path.lowercased().components(separatedBy:"/")
         return path.utf8.count < 1024 && !path.contains("\\") && !path.unicodeScalars.contains(where:CharacterSet.controlCharacters.contains) &&
@@ -194,7 +227,9 @@ enum Worktree {
         if unit.isEmpty && gradleTests { unit = wrapper ? "./gradlew test" : "gradle test" }
         return (result + snippets, unit)
     }
+    static func changedFiles(_ root:URL,base:String? = nil) -> [String] {
     }
+    static func context(_ root:URL, hints:String = "", base:String? = nil) throws -> (text:String, originals:[String:String]) {
         let new = try git(root,["ls-files","-z","--others","--exclude-standard"]).split(separator:"\u{0}").map(String.init)
         let tracked = try git(root,["ls-files","-z","--cached"]).split(separator:"\u{0}").map(String.init)
         let extensions = Set("swift go java kt py js jsx ts tsx sql cs rb php prisma cpp h rs vue html css".split(separator:" ").map(String.init))
@@ -225,6 +260,7 @@ enum Worktree {
         }
         return missing.sorted()
     }
+    static func diff(_ root:URL,base:String? = nil) throws -> String {
         try validate(root)
         let args = ["diff","--no-ext-diff","--no-textconv","--no-color"]
         let files = try git(root,["ls-files","--others","--exclude-standard","-z"]).split(separator:"\u{0}")
@@ -274,6 +310,15 @@ enum Worktree {
         precondition(missing == ["absent"])
         let changes = try Worktree.diff(root), original = try String(contentsOf:source.appendingPathComponent("main.swift"),encoding:.utf8)
         precondition(changes.contains("+changed") && changes.contains("+added") && original.hasPrefix("sample"))
+        // 사용자가 중간에 커밋해도 기준 커밋부터의 변경을 본다
+        func commit(_ message:String) throws {
+            let p = Process(); p.executableURL = URL(fileURLWithPath:"/usr/bin/git"); p.arguments = ["-C",root.path,"-c","user.name=Test","-c","user.email=test@example.com","commit","-qam",message]
+            try p.run(); p.waitUntilExit(); precondition(p.terminationStatus == 0)
+        }
+        try commit("story")
+        let kept = try Worktree.diff(root), still = try Worktree.verifyFunctions(["changed()","absent(arg)"],root:root)
+        precondition(kept.contains("+changed"),"커밋한 뒤 변경 내역이 비었습니다")
+        precondition(still == ["absent"] && Worktree.changedFiles(root).contains("main.swift"),"커밋한 함수를 찾지 못했습니다")
         try fm.createSymbolicLink(at:root.appendingPathComponent("link"),withDestinationURL:source)
             do { try Worktree.apply([path:"invalid","safe.txt":"invalid"],root:root); fatalError(path) } catch {}
         }

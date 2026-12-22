@@ -109,9 +109,13 @@ extension Feature {
         return next.blocker == nil
     }
     var folder: StoryFolder { completedAt == nil ? .active : .done }
+    mutating func complete(_ reason:String? = nil) {
         guard step == 7, completedAt == nil else { return }
+        completedAt = Date(); history.append("테스트 완료 → 완료" + (reason.map { " · " + $0 } ?? ""))
     }
+    mutating func reactivate(_ reason:String? = nil) {
         guard completedAt != nil else { return }
+        completedAt = nil; mergedTip = nil; history.append("완료 → 진행 중" + (reason.map { " · " + $0 } ?? ""))
     }
     mutating func reopen(_ target:Int, reason:String) {
         guard target >= 0, target <= min(step,6), !reason.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return }

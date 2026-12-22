@@ -63,6 +63,11 @@ struct Feature: Codable {
     var repairReason: String?
     var docsError: String?
     var completedAt: Date?
+    /// 스토리의 worktree를 만들 때의 커밋
+    var baseCommit: String?
+    var mergeCheck: MergeCheck?
+    /// merge를 확인해서 자동으로 완료했을 때의 브랜치 커밋. 직접 완료로 옮긴 스토리에는 없다.
+    var mergedTip: String?
     var vaultSavedAt: Date?   // Obsidian에 저장한 완료 시각
     var vaultError: String?
     var managed: Bool { workID != nil || endpoint.hasPrefix("POST /demo/features/") || hasAnalysis }

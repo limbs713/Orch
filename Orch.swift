@@ -251,6 +251,7 @@ struct Workspace: View {
     @State var note = ""
     @State var stage = DiagramState()
     @State var pair = 0
+    @State var mergeRun = MergeRun()
     @State var folders = savedFolders(UserDefaults.standard.object(forKey:foldersKey))
     var body: some View {
         HStack(spacing:0) {
@@ -317,6 +318,7 @@ struct Workspace: View {
             }.buttonStyle(OrchButton())
         }
         .onChange(of:folders) { UserDefaults.standard.set(folders,forKey:foldersKey) }
+            // 자동으로 완료되거나 되돌아간 스토리는 지금 보고 있을 때만 펼칩니다. 직접 옮기는 스토리는 항상 선택된 스토리입니다.
         }
         .onChange(of:completions(items)) { old,new in for (id,date) in new where old[id] != date { archive(id) } }
         .onAppear {
@@ -328,6 +330,7 @@ struct Workspace: View {
             save()
             focus(index)
         }
+        .modifier(MergeWatch { checkMerges() })
         .task {
             do { try await AgentPanes.shared.prepare() } catch { paneError = error.localizedDescription }
             while !Task.isCancelled {
