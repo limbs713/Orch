@@ -56,6 +56,7 @@ struct Feature: Codable {
     var pendingJob: UUID?
     var agentUsage: [AgentUsage]?
     var jobInstructions: [Int:String]?
+    var vaultReferences: [Int:VaultReferences]?   // 단계별로 마지막 실행에서 참조한 Obsidian 문서
     var executionLogs: [Int:String]?
     var testFiles: [Int:[String]]?
     var testError: String?

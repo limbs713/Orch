@@ -306,6 +306,7 @@ struct Workspace: View {
                         }
                         VStack(alignment:.leading,spacing:14) {
                             if let error = f.docsError { Text("문서 갱신 실패 · " + error).foregroundStyle(.red) }
+                            if tab == 0, let found = f.vaultReferences?[selected] { ReferencedDocuments(references:found,project:f.project) }
                         }
                     }.padding(26)
                 }

@@ -185,6 +185,7 @@ enum Worktree {
         try validate(root)
         }
     }
+    static func redacted(_ text:String) -> String {
     }
     static func environmentContext(_ root:URL) throws -> (text:String, unit:String) {
         guard try git(root,["rev-parse","--show-prefix"]) == "\n" else { throw Problem("Git 저장소의 최상위 폴더를 선택해 주세요.") }
