@@ -518,6 +518,7 @@ extension String { var nonEmpty: String? { isEmpty ? nil : self } }
             precondition(saved.params?[0].name == "id" && saved.customResponses?[0].status == 200 && !saved.templated)
             let again = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(a))
             precondition(again.designFields == a.designFields && again.plans[0].params?[0].values?.count == 2 && again.apiObjects?[0].fields.count == 3)
+            for (text,shown,codes) in [("`a` b `c`","\u{a0}a\u{a0} b \u{a0}c\u{a0}",["\u{a0}a\u{a0}","\u{a0}c\u{a0}"]),("짝이 `없음","짝이 `없음",[]),("`a` `b","\u{a0}a\u{a0} `b",["\u{a0}a\u{a0}"]),("``빈``","``빈``",[]),("","",[]),("그냥 글","그냥 글",[])] {
                 let styled = codeText(text)
                 precondition(String(styled.characters) == shown && styled.runs[\.backgroundColor].filter { $0.0 != nil }.map { String(styled[$0.1].characters) } == codes,text)
             }

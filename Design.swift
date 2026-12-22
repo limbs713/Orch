@@ -634,6 +634,7 @@ extension Workspace {
 }
 
 /// 배경의 좌우 여백은 줄바꿈 없는 공백(U+00A0)입니다. U+202F는 더블 클릭에 함께 선택될 수 있고 U+2009는 그 자리에서 줄이 바뀔 수 있습니다.
+/// 주의: 글꼴을 직접 지정한 Text에서는 한국어 환경의 줄바꿈이 달라져 왼쪽 여백만 줄 끝에 남을 수 있습니다.
 func codeText(_ text:String) -> AttributedString {
     let parts = text.components(separatedBy:"`")
     return parts.indices.reduce(into:AttributedString()) { out, i in
