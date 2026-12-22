@@ -4,6 +4,8 @@ import SwiftUI
 
 /// 리뷰를 조회할 때 필요한 이 Mac의 정보
 struct ReviewSource: Sendable {
+    /// `differs`는 merge된 것으로 완료했지만 대상 브랜치에 있는 같은 Change-Id의 커밋과 내용이 다른 커밋이다.
+    struct Entry: Equatable, Sendable { let commit: Repository.Commit, title: String, merged: Bool, differs: Bool }
     let root: URL, tip: String
     /// 스토리에서 만든 커밋(오래된 순서)과, amend나 rebase로 바뀌기 전의 커밋. 커밋이 많아 일부만 읽었으면 `cut`이 true이다.
     let commits: [Entry], cut: Bool, earlier: [String]
@@ -164,6 +166,7 @@ extension ReviewItem {
             let sha = gerrit ? own.commit.sha : source.tip
             if item.state == .merged {
                 let late = !own.commit.precedes(item.when.map { Int($0.timeIntervalSince1970) })
+                if gerrit && (!own.merged || own.differs) && !item.shas.contains(sha) { list[i].drift = late ? "merge된 뒤에 수정한 커밋이 있음" : "merge되지 않은 수정이 있음" }
             } else if item.state == .open, sha != item.head {
                 if item.shas.contains(sha) { list[i].drift = gerrit ? "서버에 더 새로운 패치 세트가 있음" : "서버에 더 새로운 커밋이 있음" }
                 else if gerrit || !uploaded.contains(sha) { list[i].drift = "올리지 않은 수정이 있음" }
@@ -1189,6 +1192,18 @@ import Network
             fake.on("GET /a/changes/?q=",[row(103,2,before,["status":"MERGED","submitted":"2027-02-01 00:00:00.000000000","revisions":Dictionary(uniqueKeysWithValues:revisions.map { ($0,["_number":1]) })])])
             board = await load(lab,server); expect(item("103").state == .merged && item("103").drift == drift,"\(item("103").drift ?? "안내 없음")")
         }
+        // 내용을 비교하지 않고 완료된 스토리에서도 올리지 않은 수정을 알려 준다. 이미 올린 커밋, 설명만 고친 커밋, 내용까지 비교한 결과, merge된 커밋을 아직 가져오지 않은 경우에는 알리지 않는다.
+        var past = try Lab(); past.config = ProjectConfig(path:past.source.path); past.config.repository = lab.config.repository; let start = Lab.git(past.source,["rev-parse","HEAD"])
+        let first = past.commit(past.folder,"a.txt","a\n","변경\n\nChange-Id: \(ids[2])"); past.push(); past.commit(past.remote,"o.txt","o\n"); Lab.git(past.remote,["cherry-pick","story"]); Lab.git(past.source,["fetch","-q"]); past.story.complete()
+        func drift(_ exact:Bool?,_ revisions:[String],_ expected:String?,year:Int = 2020,line:UInt = #line) async {
+            let tip = Lab.git(past.folder,["rev-parse","HEAD"]); past.story.mergedTip = tip; past.story.mergeCheck = MergeCheck(state:.merged,target:"main",merged:1,total:1,tip:tip,exact:exact)
+            fake.on("GET /a/changes/?q=",[row(103,2,first,["status":"MERGED","submitted":"\(year)-01-01 00:00:00.000000000","revisions":Dictionary(uniqueKeysWithValues:revisions.map { ($0,["_number":1]) })])])
+            let found = await load(past,server); expect(found.error == nil && found.items.count == 1 && found.items[0].state == .merged && found.items[0].drift == expected && found.source?.commits.first?.merged == true,"\(found.error ?? found.items.first?.drift ?? "안내 없음")",line:line)
+        }
+        await drift(nil,[first],nil); Lab.git(past.folder,["commit","-q","--amend","-m","설명만 고침\n\nChange-Id: \(ids[2])"]); await drift(nil,[first],nil)
+        past.write(past.folder,"a.txt","a, 올리지 않은 수정\n"); Lab.git(past.folder,["commit","-qa","--amend","--no-edit"]); let fixed = Lab.git(past.folder,["rev-parse","HEAD"])
+        for exact in [nil,false] as [Bool?] { await drift(exact,[first],"merge되지 않은 수정이 있음",year:2099); await drift(exact,[first],"merge된 뒤에 수정한 커밋이 있음"); await drift(exact,[first,fixed],nil) }
+        await drift(true,[first],nil); Lab.git(past.source,["update-ref","refs/remotes/origin/main",start]); await drift(nil,[first],nil)
 
         // SUBMIT_REQUIREMENTS를 모르는 이전 버전
         fake.set("GET /a/changes/?q=",MockServer.Reply(status:400)); board = await load(lab,server); expect(board.error != nil && board.date == nil && board.items.count == 5 && board.unresolved == nil)
