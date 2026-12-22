@@ -37,6 +37,8 @@ struct AgentCommand {
                 env["ANTHROPIC_BASE_URL"] = endpoint
             } else { env["HOME"] = home }
             env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+            // 추론 요약은 구독 계정에만 요청한다. API 키 계정의 서버가 이 요청을 거부하면 모든 단계가 실패할 수 있다.
+            let start:[String] = account + ["--setting-sources", "", "--tools", tools]
                 + ["--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence",
                    "--model", model, "--effort", level, "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
         case "Codex":
@@ -96,6 +98,8 @@ struct AgentCommand {
         precondition(subscription.arguments.contains("--safe-mode") && subscription.environment["ANTHROPIC_API_KEY"] == nil)
         func tools(_ c:AgentCommand) -> String? { c.arguments.firstIndex(of:"--tools").map { c.arguments[$0+1] } }
         let keyed = try AgentCommand.make(cli:"Claude Code",model:"opus",effort:"High",server:"",key:key,directory:dir)
+        guard let at = subscription.arguments.firstIndex(of:"--settings"), let settings = AnalysisJob.object(subscription.arguments[at+1]) else { preconditionFailure("settings") }
+        precondition(settings.count == 1 && settings["showThinkingSummaries"] as? Bool == true)
         precondition(tools(subscription) == "" && !subscription.arguments.contains("--permission-mode"))
         let reading = try AgentCommand.make(cli:"Claude Code",model:"opus",effort:"High",server:"",key:nil,directory:dir,tools:"Read,Grep,Glob,TaskCreate,TaskUpdate")
         precondition(tools(reading) == "Read,Grep,Glob,TaskCreate,TaskUpdate" && !reading.arguments.contains("--permission-mode"))
