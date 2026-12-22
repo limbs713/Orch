@@ -634,6 +634,8 @@ struct ReviewDraft: Equatable {
             guard let seen, let sent = drafts[key].map({ ReviewText.clip($0.text.trimmingCharacters(in:.whitespacesAndNewlines)) }) else { continue }
             if items.contains(where:{ item in item.threads.contains { Self.key(id,item,$0.id) == key && $0.notes.contains { $0.mine && !seen.contains($0.id) && $0.text == sent } } }) { drafts[key] = nil }
         }
+        // 답글을 쓰는 동안 해결된 스레드는 접힌 묶음으로 옮겨지므로, 묶음을 펼쳐 작성란이 계속 보이게 한다.
+        if items.contains(where:{ item in item.state == .open && item.threads.contains { $0.resolved == true && drafts[Self.key(id,item,$0.id)] != nil } }) { expanded.insert(id) }
     }
     nonisolated static func load(_ story:Feature,config:ProjectConfig,integrations:[Integration],secret:Repository.Secret) async -> ReviewBoard {
         var board = ReviewBoard(.init(story,config,integrations))
@@ -1401,6 +1403,13 @@ import Network
             store.drafts[key] = ReviewDraft(text:text); await send(.reply(thread,text,resolve:nil)) {}; expect(store.notices[key]?.kind == .unknown)
             notes(after); await check(); expect(store.notices[key] == nil && (store.drafts[key] != nil) == left,"\(text.prefix(10)) \(after.count)")
         }
+
+        // 답글을 쓰는 동안 해결된 스레드가 있을 때만 해결된 코멘트를 펼친다. 등록이 확인됐거나 merge되어 작성란이 없으면 펼치지 않는다.
+        func opens(_ list:[(Int,String)]) async -> Bool { store.expanded = []; notes(list,true); await check(); expect(thread.resolved == true); return store.expanded.contains(id) }
+        let asked = [(2,"질문")]; expect(store.drafts[key] == nil); var shown = await opens(asked); expect(!shown)
+        notes(asked); await check(); store.drafts[key] = ReviewDraft(text:"고쳤습니다"); expect(!store.expanded.contains(id)); shown = await opens(asked); expect(shown && store.drafts[key]?.text == "고쳤습니다")
+        notes(asked); await check(); await send(.reply(thread,"고쳤습니다",resolve:nil)) {}; expect(store.notices[key]?.kind == .unknown); shown = await opens(asked + [(1,"고쳤습니다")]); expect(!shown && store.drafts[key] == nil)
+        store.drafts[key] = ReviewDraft(text:"고쳤습니다"); fake.on("GET \(path)",["iid":7,"title":"MR 7","state":"merged","target_branch":"main","sha":tip]); shown = await opens(asked); expect(!shown && item.state == .merged); store.dismiss(key); requests([7]); await check()
 
         // 5. 연결하는 중에 TLS가 실패하면 전송되지 않았다고 확정하지 않는다.
         let settings = NWParameters.tcp; settings.requiredLocalEndpoint = .hostPort(host:"127.0.0.1",port:.any); let listener = try NWListener(using:settings)
