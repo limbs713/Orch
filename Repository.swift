@@ -6,6 +6,9 @@ struct Integration: Codable, Identifiable, Equatable, Sendable {
         case gerrit = "Gerrit", gitlab = "GitLab", github = "GitHub"
         /// 화면과 오류 문구에서 부르는 인증 값의 이름
         var secret: String { self == .gerrit ? "HTTP 비밀번호" : "토큰" }
+            switch self {
+            }
+        }
     }
     static let storage = "orch.repositories.v1"
     var id = UUID()
@@ -44,9 +47,19 @@ struct Integration: Codable, Identifiable, Equatable, Sendable {
         let server = "\(scheme)://\(host)" + (parts.port.map { ":\($0)" } ?? "") + "/"
         // redirect를 따라가면 Git이 새 주소에도 같은 헤더를 보내므로 막는다.
     }
+    /// 요청 하나를 보낸다. 조회와 쓰기에 같은 인증 헤더, 제한 시간, redirect 차단, 응답 크기 제한을 적용하고 다시 시도하지 않는다.
+    func call(_ method:String,_ path:String,query:[URLQueryItem] = [],body:Data? = nil,token:String,timeout:Double = 12) async throws -> (status:Int,data:Data) {
         try validate(); try check(token)
+        // GraphQL의 주소는 REST의 버전 경로 아래에 있지 않다.
+        let root = path == "/graphql" && host != "github.com" ? base + "/api" : api
+        guard var parts = URLComponents(string:root + path) else { throw PaneError("저장소 서비스의 주소를 확인해 주세요.") }
+        // 서버는 주소의 +를 빈칸으로 읽는다.
+        if !query.isEmpty { parts.queryItems = query; parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of:"+",with:"%2B") }
         guard let url = parts.url else { throw PaneError("저장소 서비스의 주소를 확인해 주세요.") }
+        var request = URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:timeout)
+        request.httpMethod = method
         request.setValue("application/json",forHTTPHeaderField:"Accept")
+        if let body { request.httpBody = body; request.setValue("application/json; charset=UTF-8",forHTTPHeaderField:"Content-Type") }
         switch kind {
         case .gerrit: request.setValue(basic(token),forHTTPHeaderField:"Authorization")
         case .gitlab: request.setValue(token,forHTTPHeaderField:"PRIVATE-TOKEN")
@@ -54,14 +67,47 @@ struct Integration: Codable, Identifiable, Equatable, Sendable {
             request.setValue("Bearer " + token,forHTTPHeaderField:"Authorization")
             request.setValue("application/vnd.github+json",forHTTPHeaderField:"Accept"); request.setValue("2022-11-28",forHTTPHeaderField:"X-GitHub-Api-Version")
         }
+        let config = URLSessionConfiguration.ephemeral; config.timeoutIntervalForResource = timeout * 3
         // redirect는 따라가지 않으므로 인증 헤더가 다른 호스트로 나가지 않는다.
+        let session = URLSession(configuration:config,delegate:AgentAPI.NoRedirect(),delegateQueue:nil)
         defer { session.invalidateAndCancel() }
+        do {
+            let (bytes,response) = try await session.bytes(for:request)
+            guard let status = (response as? HTTPURLResponse)?.statusCode else { throw URLError(.badServerResponse) }
+            var data = Data()
+            for try await byte in bytes {
+                data.append(byte)
+                if data.count > Self.limit { throw ServiceError(status:status,message:"\(kind.rawValue)의 응답이 너무 커서 읽지 못했습니다.") }
+            }
+            return (status,data)
+        } catch let error as URLError {
+            // 서버에 연결하기 전에 실패한 요청만 전송되지 않았다고 볼 수 있다.
+            throw ServiceError(status:unsent.contains(error.code) ? -1 : 0,message:"\(kind.rawValue) 서버에 연결하지 못했습니다. 주소와 네트워크를 확인해 주세요.")
         }
+    }
+    static let limit = 10_000_000
+    static func json(_ data:Data) -> Any? {
+        // Gerrit은 JSON 앞에 )]}' 한 줄을 붙인다.
+        try? JSONSerialization.jsonObject(with:Data(data.starts(with:Data(")]}'".utf8)) ? data.dropFirst(4) : data))
+    }
+    static func encoded(_ text:String) -> String {
+        var allowed = CharacterSet.alphanumerics; allowed.insert(charactersIn:"-._~")
+        return text.addingPercentEncoding(withAllowedCharacters:allowed) ?? ""
+    }
+    /// 조회만 한다. 본문은 GraphQL 조회에만 쓴다. 서버에 없는 커밋이면 nil을 반환한다.
+    func read(_ path:String,query:[URLQueryItem] = [],body:Data? = nil,token:String) async throws -> Any? {
+        let (status,data) = try await call(body == nil ? "GET" : "POST",path,query:query,body:body,token:token)
+        func failure(_ message:String) -> ServiceError { ServiceError(status:status,message:message) }
         switch status {
         case 200...299:
+            guard let json = Self.json(data) else { throw failure("\(kind.rawValue)의 응답을 읽지 못했습니다. 연동의 종류와 주소를 확인해 주세요.") }
             return json
+        case 300...399: throw failure("\(kind.rawValue) 서버가 다른 주소로 연결을 요청했습니다. 연동의 주소와 저장소의 프로젝트 이름을 확인해 주세요.")
+        case 401,403: throw failure("\(kind.rawValue)의 \(kind.secret) 및 읽기 권한을 확인해 주세요.")
         case 404 where kind == .gitlab && String(decoding:data,as:UTF8.self).contains("Commit"): return nil
         case 422 where kind == .github: return nil
+        case 404: throw failure("\(kind.rawValue)에서 프로젝트를 찾지 못했습니다. 프로젝트 이름과 권한을 확인해 주세요.")
+        default: throw failure("\(kind.rawValue)에서 정보를 가져오지 못했습니다. (HTTP \(status))")
         }
     }
     /// 연결 확인. 로그인한 사용자의 이름을 읽는다.
@@ -80,6 +126,8 @@ struct Integration: Codable, Identifiable, Equatable, Sendable {
             if kind == .gerrit {
                 continue
             }
+            let path = kind == .gitlab ? "/projects/\(Self.encoded(project))/repository/commits/\(commit.sha)/merge_requests"
+                : "/repos/\(project.split(separator:"/").map { Self.encoded(String($0)) }.joined(separator:"/"))/commits/\(commit.sha)/pulls"
             guard let rows = try await read(path,query:[URLQueryItem(name:"per_page",value:"100")],token:token) as? [[String:Any]] else { continue }
             let matched = rows.contains { row in
                 let base = row["base"] as? [String:Any], head = row["head"] as? [String:Any]
@@ -92,11 +140,15 @@ struct Integration: Codable, Identifiable, Equatable, Sendable {
         }
         return found
     }
+    static func date(_ value:Any?) -> Int? {
         let format = DateFormatter(); format.locale = Locale(identifier:"en_US_POSIX"); format.timeZone = TimeZone(identifier:"UTC"); format.dateFormat = "yyyy-MM-dd HH:mm:ss"
         return (value as? String).flatMap { format.date(from:String($0.prefix(19))) }.map { Int($0.timeIntervalSince1970) }
     }
     static func load() -> [Integration] { restore([Integration].self,key:storage).value ?? [] }
 }
+
+/// 저장소 서비스가 요청을 거절했거나 응답하지 않은 이유. `status`는 HTTP 상태이고, 연결하지 못했으면 -1, 요청을 보낸 뒤 응답을 받지 못했으면 0이다.
+struct ServiceError: LocalizedError { let status: Int, message: String; var errorDescription: String? { message } }
 
 /// 프로젝트가 사용할 저장소. 값이 없는 항목은 소스 폴더의 Git 설정에서 읽은 값을 사용한다.
 struct RepositoryLink: Codable, Equatable, Sendable {
@@ -410,6 +462,26 @@ enum Repository {
         let base = (story.baseCommit ?? Worktree.created(root,branch:branch)).flatMap { commit(root,$0) }
         return Local(root:root,tip:tip,base:base,files:files) { (Worktree.authored(root,branch:branch,worktree:folder != nil) ?? [],folder != nil && Worktree.created(root,branch:branch) != nil) }
     }
+    /// 리뷰를 조회할 때 필요한 이 Mac의 정보. 작업 폴더와 브랜치가 모두 없으면 nil이다. 대상 브랜치는 merge를 확인할 때 가져온 것을 쓰고 fetch하지 않는다.
+    static func reviewSource(_ story:Feature,config:ProjectConfig,integrations:[Integration]) throws -> ReviewSource? {
+        guard let id = story.workID, story.workPath != nil, !config.path.isEmpty, let local = try inspect(story,id,source:URL(fileURLWithPath:config.path)) else { return nil }
+        let source = URL(fileURLWithPath:config.path), root = local.root, branch = "orch/\(id)"
+        let own = local.history().own, base = try local.base ?? targets.first.flatMap { try lines(root,["merge-base",local.tip,$0]).first }
+        let done = story.mergeCheck?.state == .merged && story.mergeCheck?.tip == local.tip
+        // 스토리에서 만들지 않은 커밋은 다른 사람이 merge한 커밋이므로 제외한다.
+        let all = try base.map { try lines(root,["rev-list","--no-merges","--topo-order",local.tip,"--not",$0,"--"]) } ?? []
+        let mine = all.filter { own.contains($0) || pending.contains($0) }, shas = Array(mine.prefix(100).reversed()), format = "--format=%H%x00%ct%x00%s%x00%(trailers:key=Change-Id,valueonly,unfold,separator=%x2C)"
+        let commits = shas.isEmpty ? [] : try lines(root,["log","--no-show-signature","--no-patch","--no-walk=unsorted",format] + shas + ["--"]).compactMap { line -> ReviewSource.Entry? in
+            let parts = line.split(separator:"\u{0}",omittingEmptySubsequences:false).map(String.init)
+            guard parts.count == 4 else { return nil }
+            let change = parts[3].split(separator:",").last.map(String.init), valid = change?.range(of:"^I[0-9a-f]{40}$",options:.regularExpression) != nil
+        }
+        // amend나 rebase로 바뀌기 전의 커밋. 서버의 MR·PR이 아직 이 커밋을 가리킬 수 있다.
+        let old = own.subtracting(all), earlier = old.isEmpty ? [] : try lines(root,["log","--no-show-signature","--no-patch","--no-walk","--ignore-missing","--max-count=10","--format=%H"] + old + ["--"])
+        let merge = line(root,["config","--get","branch.\(branch).merge"]), pushed = merge.hasPrefix("refs/heads/") ? String(merge.dropFirst(11)) : branch
+        return ReviewSource(root:root,tip:local.tip,commits:commits,cut:mine.count > shas.count,earlier:earlier,branches:Array(Set([branch,pushed])).filter { $0 != info.target }.sorted(),remote:info.remote != nil,
+            integration:integration,project:config.repository?.project ?? project(info,integration),target:info.target)
+    }
     private static func shared(_ root:URL) throws -> String { try Worktree.git(root,["rev-parse","--path-format=absolute","--git-common-dir"]) }
 
         var results = [UUID:Outcome](), fetched = [String:Result<String,Error>]()
@@ -602,6 +674,7 @@ private struct IntegrationEditor: View {
         VStack(alignment:.leading,spacing:16) {
             Text(existing ? "연동 수정" : "연동 추가").font(.title2.bold())
             ScrollView {
+                VStack(alignment:.leading,spacing:8) {
                     Text("종류").bold()
                     OrchSegment(selection:$draft.kind,options:Integration.Kind.allCases.map { ($0,$0.rawValue) }).accessibilityLabel("종류").onChange(of:draft.kind) { _,kind in
                         changed(); if kind == .github && draft.address.isEmpty { draft.address = "https://github.com" }
@@ -752,6 +825,7 @@ private func precondition(_ ok:@autoclosure () -> Bool,_ note:@autoclosure () ->
 private func preconditionFailure(line:UInt = #line) -> Never { precondition(false,line:line); exit(1) }
 
 /// 요청을 기록하고 정해진 응답을 돌려주는 로컬 서버. 응답이 nil이면 연결을 붙잡아 둔다.
+final class MockServer: @unchecked Sendable {
     struct Reply { var status = 200, headers = [String](), body = Data() }
     private let listener: NWListener, queue = DispatchQueue(label:"mock"), lock = NSLock(), reply: (String,String) -> Reply?
     private var log = [String](), held = [NWConnection]()
@@ -771,14 +845,22 @@ private func preconditionFailure(line:UInt = #line) -> Never { precondition(fals
         connection.receive(minimumIncompleteLength:1,maximumLength:65536) { [self] data,_,_,_ in
             let all = before + (data ?? Data())
             guard let end = all.range(of:Data("\r\n\r\n".utf8)) else { if data != nil { receive(connection,all) }; return }
+            let top = String(decoding:all[..<end.lowerBound],as:UTF8.self), size = top.range(of:#"(?i)content-length: *\d+"#,options:.regularExpression).flatMap { Int(top[$0].filter(\.isNumber)) } ?? 0
+            if all.count - end.upperBound < size, data != nil { receive(connection,all); return }
+            // 본문이 있는 요청은 헤더 뒤에 빈 줄과 본문을 붙여서 기록한다.
+            let head = top + (size == 0 ? "" : "\r\n\r\n" + String(decoding:all[end.upperBound...],as:UTF8.self)), path = head.split(separator:" ").dropFirst().first.map(String.init) ?? ""
             lock.withLock { log.append(head) }
             guard let answer = reply(path,head) else { held.append(connection); return }
+            if answer.status == 0 { connection.cancel(); return }   // 응답 없이 연결을 끊는다.
+            var lines = ["HTTP/1.1 \(answer.status) X","Content-Length: \(answer.body.count)","Connection: close"]; lines += answer.headers
+            connection.send(content:Data((lines.joined(separator:"\r\n") + "\r\n\r\n").utf8) + answer.body,isComplete:true,completion:.contentProcessed { _ in connection.cancel() })
         }
     }
     static func json(_ value:Any,prefix:String = "",status:Int = 200) -> Reply { Reply(status:status,headers:["Content-Type: application/json"],body:Data(prefix.utf8) + (try! JSONSerialization.data(withJSONObject:value))) }
 }
 
 /// 원격 저장소, 소스 폴더, 스토리의 worktree 한 벌
+struct Lab {
     static let root = FileManager.default.temporaryDirectory.appendingPathComponent("orch-repository-check-\(UUID().uuidString)")
     let remote: URL, source: URL, folder: URL
     var story: Feature, config: ProjectConfig
@@ -825,6 +907,7 @@ private func preconditionFailure(line:UInt = #line) -> Never { precondition(fals
     func check(_ integrations:[Integration] = [],timeout:Double = 20,secret:Repository.Secret = { _ in nil }) async -> MergeCheck? { await run(integrations,timeout,secret)?.check }
 }
 
+#if REPOSITORY_CHECK
 @main private enum RepositoryCheck {
     static func expect(_ check:MergeCheck?,_ state:MergeCheck.State,_ merged:Int? = nil,_ total:Int? = nil,line:UInt = #line) {
         precondition(check?.state == state && (merged == nil || check?.merged == merged) && (total == nil || check?.total == total),"\(line)행: \(String(describing:check))",line:line)
@@ -1007,6 +1090,7 @@ private func preconditionFailure(line:UInt = #line) -> Never { precondition(fals
         let failure = Repository.Outcome(check:MergeCheck(state:.failed,note:"이유"),base:nil)
         var story = done; story.accept(failure); precondition(story.folder == .done && story.mergeCheck?.state == .failed && story.history == done.history && story.mergedTip == done.mergedTip)
         story.reactivate(); let log = story.history; story.accept(failure); precondition(story.folder == .active && story.history == log)
+        precondition(!done.movable(connected:false) && story.movable(connected:false) && !story.movable(connected:true)); story.workPath = nil; precondition(story.movable(connected:true))
     }
 
     static func fetching() async throws {
@@ -1312,4 +1396,5 @@ private func preconditionFailure(line:UInt = #line) -> Never { precondition(fals
         print("GitLab, GitHub, Gerrit의 merge 상태, 실패 이유, 읽기 요청만 전송 통과")
     }
 }
+#endif
 #endif

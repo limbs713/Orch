@@ -1,0 +1,1297 @@
+import SwiftUI
+
+// MARK: 자료
+
+/// 리뷰를 조회할 때 필요한 이 Mac의 정보
+struct ReviewSource: Sendable {
+    let root: URL, tip: String
+    /// 스토리에서 만든 커밋(오래된 순서)과, amend나 rebase로 바뀌기 전의 커밋. 커밋이 많아 일부만 읽었으면 `cut`이 true이다.
+    let commits: [Entry], cut: Bool, earlier: [String]
+    let branches: [String], remote: Bool, integration: Integration?, project: String, target: String
+}
+
+struct ReviewNote: Sendable { let id, who: String, date: Date?, text: String, mine: Bool }
+struct ReviewThread: Identifiable, Sendable {
+    struct Line: Equatable, Sendable { let number: Int, text: String }
+    /// Gerrit의 답글은 마지막 코멘트와 같은 패치 세트, 파일, 줄에 등록한다.
+    struct Anchor: Sendable { var path = "", patch: Int? = nil, line: Int? = nil, side: String? = nil, parent: Int? = nil, range: [String:Int]? = nil }
+    /// GitLab은 토론, GitHub는 스레드, Gerrit은 첫 코멘트의 번호
+    let id: String
+    var place = "", patch = "", lines = [Line](), mark: Int? = nil, notes: [ReviewNote]
+    /// nil이면 해결 여부가 없는 일반 코멘트이다.
+    var resolved: Bool?
+    var canReply = true, canResolve = true, anchor = Anchor()
+}
+/// 점수나 merge 조건 한 줄
+struct ReviewRow: Identifiable, Sendable {
+    let name: String
+    var state = "", tone = Color.gray, detail = "", met = true, votes = [(who:String,value:Int)]()
+    /// 줄 수 있는 점수. 점수를 주는 항목이 아니면 nil이고, 권한이 없으면 비어 있다.
+    var allowed: [Int]?
+    var mine = 0
+    var id: String { name }
+}
+/// Gerrit의 변경, GitLab의 MR, GitHub의 PR, 아직 올리지 않은 커밋을 같은 형태로 다룬다.
+struct ReviewItem: Identifiable, Sendable {
+    enum State: Sendable { case open, local, merged, closed }
+    let id: String, title: String, state: State
+    var number = 0, change = "", badge = ""
+    /// 서버의 현재 커밋과, 서버에 올라간 적이 있는 커밋
+    var head = "", shas = Set<String>()
+    var meta = [String](), when: Date?, note = "", web: URL?
+    var rows = [ReviewRow](), threads = [ReviewThread](), commits = [(sha:String,title:String)]()
+    /// 부족한 승인 수나 점수. 서버가 알려 주지 않으면 nil이다.
+    var short: Int?
+    /// 내가 승인했는지. 승인할 수 없으면 nil이다.
+    var approved: Bool?
+    /// GitHub에서 승인을 취소할 때 쓰는 내 리뷰의 번호
+    var review = ""
+    var unresolved = 0
+    /// 이 Mac의 커밋과 서버의 내용이 다른 이유
+    var drift: String?
+    var limits = [String]()
+    init(id:String,title:String,state:State) { self.id = id; self.title = title; self.state = state }
+    init(_ entry:ReviewSource.Entry,note:String = "") {
+        self.init(id:String(entry.commit.sha.prefix(7)),title:entry.title,state:entry.merged ? .merged : .local); self.note = entry.merged ? "" : note
+    }
+}
+
+struct ReviewBoard: Sendable {
+    /// 이 값이 바뀌면 다시 조회한다.
+    struct Basis: Equatable, Sendable {
+        var tip: String?, state: MergeCheck.State?, merged: Int?
+        var path: String, link: RepositoryLink?, integrations: [Integration]
+        init(_ story:Feature,_ config:ProjectConfig,_ all:[Integration]) {
+            tip = story.mergeCheck?.tip; state = story.mergeCheck?.state; merged = story.mergeCheck?.merged
+            path = config.path; link = config.repository
+            integrations = all.map { var item = $0; item.account = ""; item.error = ""; return item }
+        }
+        func sameServer(_ other:Self) -> Bool { path == other.path && link == other.link && integrations == other.integrations }
+    }
+    var basis: Basis, source: ReviewSource?, items = [ReviewItem](), date: Date?, tried = Date(), error: String?, limits = [String]()
+    init(_ basis:Basis) { self.basis = basis }
+    var kind: Integration.Kind? { source?.integration.flatMap { $0.ssh ? nil : $0.kind } }
+    /// 진행 중인 변경의 미해결 코멘트 수. 연동이 없거나 아직 확인하지 못했으면 nil이다.
+    var unresolved: Int? { kind == nil || date == nil ? nil : items.filter { $0.state == .open }.reduce(0) { $0 + $1.unresolved } }
+}
+
+enum ReviewAction: Sendable { case reply(ReviewThread,String,resolve:Bool?), resolve(ReviewThread,Bool), score([String:Int]), approve(Bool) }
+/// 전송하지 못한 이유. `unknown`은 서버가 처리했는지 알 수 없고, `partial`은 답글만 등록됐고, `stale`은 화면을 본 뒤에 새 커밋이 올라온 경우이다.
+struct ReviewFailure: LocalizedError, Equatable {
+    enum Kind: Sendable { case refused, unknown, partial, stale }
+    let kind: Kind, message: String
+    init(_ kind:Kind,_ message:String) { self.kind = kind; self.message = message }
+    var errorDescription: String? { message }
+}
+
+// MARK: 서버의 응답 해석
+
+private typealias JSON = [String:Any]
+private func rows(_ value:Any?) -> [JSON] { value as? [JSON] ?? [] }
+private func text(_ value:Any?) -> String { value as? String ?? "" }
+private func person(_ value:Any?) -> String {
+    let user = value as? JSON
+    return ["name","login","username","email"].compactMap { user?[$0] as? String }.first { !$0.isEmpty } ?? (user?["_account_id"] as? Int).map { "계정 \($0)" } ?? "알 수 없음"
+}
+func signed(_ n:Int) -> String { n > 0 ? "+\(n)" : n < 0 ? "−\(-n)" : "0" }
+
+enum ReviewText {
+    /// 코멘트의 글자 수, 코드 한 줄의 글자 수, 상태별 스레드 수, 스레드 하나의 코멘트 수
+    static let note = 4000, line = 300, threads = 50, notes = 30
+    static func clip(_ text:String) -> String { text.count > note ? text.prefix(note) + "\n… 뒷부분은 웹에서 확인해 주세요." : text }
+    static func date(_ value:Any?) -> Date? {
+        guard let text = value as? String else { return nil }
+        if let seconds = Integration.date(text) { return Date(timeIntervalSince1970:Double(seconds)) }
+        let format = ISO8601DateFormatter(); if let date = format.date(from:text) { return date }
+        format.formatOptions.insert(.withFractionalSeconds); return format.date(from:text)
+    }
+    static func when(_ date:Date) -> String {
+        let format = DateFormatter(); format.doesRelativeDateFormatting = true; format.dateStyle = .medium; format.timeStyle = .short; return format.string(from:date)
+    }
+    static func snippet(_ all:[Substring],_ line:Int) -> [ReviewThread.Line] {
+        (line-1...line+1).filter { $0 > 0 && $0 <= all.count }.map { .init(number:$0,text:String(all[$0-1].prefix(Self.line))) }
+    }
+    /// GitHub의 diff 조각은 코멘트를 단 줄에서 끝난다. 끝의 세 줄을 줄 번호와 함께 읽는다.
+    static func hunk(_ text:String,left:Bool) -> [ReviewThread.Line] {
+        let all = text.split(separator:"\n",omittingEmptySubsequences:false), mark: Character = left ? "-" : "+"
+        guard let head = all.first, head.hasPrefix("@@"), let start = head.split(separator:" ").first(where:{ $0.first == mark })?.dropFirst().split(separator:",").first, var number = Int(start) else { return [] }
+        var list = [ReviewThread.Line]()
+        for row in all.dropFirst() where row.first != (left ? "+" : "-") && row.first != "\\" { list.append(.init(number:number,text:String(row.dropFirst().prefix(line)))); number += 1 }
+        return list.suffix(3)
+    }
+    private static let reasons = [
+        "not_approved":"승인이 더 필요합니다.","requested_changes":"리뷰어가 변경을 요청했습니다.","discussions_not_resolved":"해결되지 않은 코멘트가 있습니다.",
+        "ci_still_running":"파이프라인을 실행하고 있습니다.","ci_must_pass":"파이프라인을 통과해야 합니다.","conflict":"충돌이 있습니다.","need_rebase":"rebase가 필요합니다.",
+        "draft_status":"초안 상태입니다.","not_open":"열려 있지 않습니다.","commits_status":"소스 브랜치와 커밋을 확인해 주세요.","merge_request_blocked":"다른 MR이 먼저 merge되어야 합니다.",
+        "merge_time":"예약된 시각 이후에 merge할 수 있습니다.","status_checks_must_pass":"외부 상태 확인을 통과해야 합니다.",
+        "security_policy_pipeline_check":"보안 정책을 확인해 주세요.","security_policy_violations":"보안 정책을 확인해 주세요.",
+        "jira_association_missing":"제목이나 설명에 Jira 이슈가 필요합니다.","title_regex":"제목 형식을 확인해 주세요.","locked_paths":"잠긴 파일이 있습니다.","locked_lfs_files":"잠긴 파일이 있습니다."]
+    static func mergeable(_ value:String) -> String { reasons[value] ?? "웹에서 이유를 확인해 주세요." }
+    static func pipeline(_ value:String) -> (name:String,tone:Color) {
+        switch value.lowercased() {
+        case "success": return ("통과",green)
+        case "failed","failure","error": return ("실패",.red)
+        case "canceled","canceling": return ("취소됨",amber)
+        case "skipped": return ("건너뜀",.gray)
+        case "manual": return ("직접 실행 대기",amber)
+        case "": return ("확인할 수 없음",.gray)
+        default: return ("실행 중",purple)
+        }
+    }
+}
+
+extension ReviewItem {
+    /// 표시할 수를 줄이기 전에 미해결 수를 센다.
+    mutating func attach(_ all:[ReviewThread],more:Bool = false) {
+        unresolved = all.count { $0.resolved == false }
+        if more { limits.append("코멘트가 많아 일부만 읽었습니다. 나머지는 웹에서 확인해 주세요.") }
+        var shown = [ReviewThread]()
+        for state in [false,nil,true] as [Bool?] { shown += all.filter { $0.resolved == state }.prefix(ReviewText.threads) }
+        if shown.count < all.count { limits.append("코멘트가 많아 미해결, 일반, 해결된 코멘트를 각각 \(ReviewText.threads)건까지만 표시합니다. 나머지는 웹에서 확인해 주세요.") }
+        if shown.contains(where:{ $0.notes.count > ReviewText.notes }) { limits.append("답글이 많은 코멘트는 첫 글과 최근 글만 표시합니다.") }
+        // 답글을 보낼 때 첫 코멘트나 마지막 코멘트의 번호를 쓰므로 둘 다 남긴다.
+        threads = shown.map { var item = $0; if item.notes.count > ReviewText.notes { item.notes = [item.notes[0]] + item.notes.suffix(ReviewText.notes-1) }; return item }
+    }
+    /// 이 Mac의 커밋과 서버의 변경을 맞춰 본다. `elsewhere`는 대상 브랜치가 아닌 곳에 올린 Change-Id와 그 브랜치이다.
+    static func arrange(_ source:ReviewSource,_ found:[ReviewItem],elsewhere:[String:String] = [:]) -> [ReviewItem] {
+        let gerrit = source.integration?.kind == .gerrit, uploaded = found.reduce(Set<String>()) { $0.union($1.shas) }, changes = Set(found.map(\.change)).subtracting([""])
+        var list = found.sorted { $0.number < $1.number }
+        for i in list.indices {
+            let item = list[i]
+            guard let own = gerrit ? source.commits.last(where:{ $0.commit.change == item.change }) : source.commits.last else { continue }
+            let sha = gerrit ? own.commit.sha : source.tip
+            if item.state == .merged {
+            } else if item.state == .open, sha != item.head {
+                if item.shas.contains(sha) { list[i].drift = gerrit ? "서버에 더 새로운 패치 세트가 있음" : "서버에 더 새로운 커밋이 있음" }
+                else if gerrit || !uploaded.contains(sha) { list[i].drift = "올리지 않은 수정이 있음" }
+            }
+        }
+        for entry in source.commits where !uploaded.contains(entry.commit.sha) && entry.commit.change.map(changes.contains) != true {
+            let other = entry.commit.change.flatMap { elsewhere[$0] }
+            list.append(ReviewItem(entry,note:other.map { "\($0) 브랜치의 리뷰에 있음" } ?? (gerrit && entry.commit.change == nil ? "Change-Id가 없는 커밋" : "아직 푸시하지 않은 커밋")))
+        }
+        return list
+    }
+}
+
+// MARK: 조회
+
+extension Integration {
+    /// 코멘트까지 읽는 변경의 수
+    private static let details = 15
+    /// 서버가 알려 준 주소는 연동한 서버의 http, https 주소일 때만 연다.
+    func web(_ address:String) -> URL? {
+        guard let parts = URLComponents(string:address), ["http","https"].contains(parts.scheme?.lowercased()), !host.isEmpty, parts.host?.lowercased() == host, parts.user == nil, parts.password == nil else { return nil }
+        return parts.url
+    }
+    private func root(_ project:String) -> String {
+        kind == .gitlab ? "/projects/" + Self.encoded(project) : "/repos/" + project.split(separator:"/").map { Self.encoded(String($0)) }.joined(separator:"/")
+    }
+    private func optional(_ path:String,query:[URLQueryItem] = [],token:String) async throws -> Any? {
+        do { return try await read(path,query:query,token:token) } catch let error as ServiceError where [403,404].contains(error.status) { return nil }
+    }
+    /// 이전 버전의 Gerrit은 모르는 조건이 있으면 400을 반환하므로 그 조건 없이 다시 조회한다.
+    private func lenient(_ path:String,query:[URLQueryItem] = [],extra:[URLQueryItem],token:String) async throws -> Any? {
+        do { return try await read(path,query:query + extra,token:token) } catch let error as ServiceError where error.status == 400 { return try await read(path,query:query,token:token) }
+    }
+    /// 스토리의 변경, MR, PR과 코멘트를 읽는다. 서버에 부담을 주지 않도록 요청은 하나씩 보낸다.
+    func reviews(_ source:ReviewSource,token:String) async throws -> (items:[ReviewItem],limits:[String]) {
+        if kind == .gerrit { return try await gerrit(source,token) }
+        let me = kind == .gitlab ? (try await read("/user",token:token) as? JSON)?["id"] as? Int : nil
+        let (found,limits) = try await requests(source,token)
+        var items = [ReviewItem](), files = [String:[Substring]]()
+        for entry in found {
+            var item = kind == .gitlab ? try await gitlab(entry.number,source,me,&files,token) : try await github(entry.number,source,token)
+            item.commits = entry.commits; item.shas = Set(entry.commits.map(\.sha)).union([item.head]).subtracting([""])
+            items.append(item)
+        }
+        return (ReviewItem.arrange(source,items),limits)
+    }
+
+    // Gerrit
+    private func gerrit(_ source:ReviewSource,_ token:String) async throws -> (items:[ReviewItem],limits:[String]) {
+        let me = (try await read("/accounts/self",token:token) as? JSON)?["_account_id"] as? Int
+        let ids = source.commits.compactMap(\.commit.change).reduce(into:[String]()) { if !$0.contains($1) { $0.append($1) } }
+        var found = [JSON](), limits = [String]()
+        // 주소가 너무 길어지지 않게 나눠서 조회한다.
+        for start in stride(from:0,to:ids.count,by:20) {
+            let changes = ids[start..<min(start+20,ids.count)].map { "change:" + $0 }.joined(separator:" OR ")
+            var query = [URLQueryItem(name:"q",value:changes),URLQueryItem(name:"n",value:"200")]
+            query += ["DETAILED_LABELS","DETAILED_ACCOUNTS","ALL_REVISIONS"].map { URLQueryItem(name:"o",value:$0) }
+            let list = rows(try await lenient("/changes/",query:query,extra:[URLQueryItem(name:"o",value:"SUBMIT_REQUIREMENTS")],token:token))
+            if list.last?["_more_changes"] as? Bool == true { limits.append("같은 Change-Id의 변경이 많아 일부만 표시합니다.") }
+            found += list
+        }
+        found = found.filter { $0["project"] as? String == source.project }
+        let elsewhere = Dictionary(found.filter { $0["branch"] as? String != source.target }.map { (text($0["change_id"]),text($0["branch"])) }) { $1 }
+        // 진행 중인 변경의 코멘트를 먼저 읽는다.
+        found = found.filter { $0["branch"] as? String == source.target }
+        found = found.filter { text($0["status"]) == "NEW" } + found.filter { text($0["status"]) != "NEW" }
+        var items = [ReviewItem]()
+        for row in found {
+            guard var item = change(row,me) else { continue }
+            if items.count < Self.details {
+                let extra = [URLQueryItem(name:"enable-context",value:"true"),URLQueryItem(name:"context-padding",value:"1")]
+                let files = try await lenient("/changes/\(Self.encoded(source.project))~\(item.number)/comments",extra:extra,token:token) as? [String:[JSON]] ?? [:]
+                item.attach(Self.threads(files,me:me,patch:((row["revisions"] as? JSON)?[item.head] as? JSON)?["_number"] as? Int))
+            } else { item.limits.append("변경이 많아 이 변경의 코멘트는 읽지 않았습니다. 웹에서 확인해 주세요.") }
+            items.append(item)
+        }
+        return (ReviewItem.arrange(source,items,elsewhere:elsewhere),limits)
+    }
+    private func change(_ row:JSON,_ me:Int?) -> ReviewItem? {
+        guard let number = row["_number"] as? Int else { return nil }
+        let status = text(row["status"]), state: ReviewItem.State = status == "NEW" ? .open : status == "MERGED" ? .merged : .closed
+        var item = ReviewItem(id:String(number),title:text(row["subject"]),state:state)
+        let revisions = row["revisions"] as? [String:JSON] ?? [:], reviewers = rows((row["reviewers"] as? JSON)?["REVIEWER"])
+        item.number = number; item.change = text(row["change_id"]); item.head = text(row["current_revision"]); item.shas = Set(revisions.keys); item.when = ReviewText.date(row["submitted"])
+        item.badge = state == .merged ? "merge됨" : state == .closed ? "중단됨" : row["work_in_progress"] as? Bool == true ? "작업 중" : "리뷰 중"
+        if let patch = revisions[item.head]?["_number"] as? Int { item.meta.append("패치 세트 \(patch)") }
+        item.meta.append(reviewers.isEmpty ? "리뷰어 없음" : "리뷰어 " + reviewers.map(person).joined(separator:", "))
+        item.web = web(base + "/c/" + text(row["project"]).split(separator:"/").map { Self.encoded(String($0)) }.joined(separator:"/") + "/+/\(number)")
+        item.rows = labels(row,me,voters:Set(reviewers.compactMap { $0["_account_id"] as? Int }),open:state == .open)
+        item.short = item.rows.contains { !$0.met } ? 1 : 0
+        return item
+    }
+    private func labels(_ row:JSON,_ me:Int?,voters:Set<Int>,open:Bool) -> [ReviewRow] {
+        let labels = row["labels"] as? [String:JSON] ?? [:], permitted = row["permitted_labels"] as? [String:[String]] ?? [:], needs = row["submit_requirements"] as? [JSON]
+        // 값은 "+1", " 0", "-1"처럼 문자열이다.
+        func numbers(_ list:[String]) -> [Int] { list.compactMap { Int($0.trimmingCharacters(in:.whitespaces)) }.sorted() }
+        var list = labels.sorted { $0.key < $1.key }.map { key,label -> ReviewRow in
+            var item = ReviewRow(name:key); item.allowed = open ? numbers(permitted[key] ?? []) : nil
+            let votes = rows(label["all"])
+            for vote in votes {
+                guard let value = vote["value"] as? Int, let id = vote["_account_id"] as? Int else { continue }
+                if id == me {
+                    // 내 점수는 점수를 고르는 곳에 표시하므로, 그곳에 없는 값일 때만 여기에 표시한다.
+                    item.mine = value
+                    if value != 0 && item.allowed?.contains(value) != true { item.votes.append(("나",value)) }
+                } else if value != 0 || voters.contains(id) { item.votes.append((person(vote),value)) }
+            }
+            let low = votes.compactMap { $0["value"] as? Int }.min() ?? 0, top = numbers(Array((label["values"] as? JSON ?? [:]).keys)).last ?? 0
+            func unmet(_ needsTop:Bool) { item.met = false; item.tone = amber; item.state = low < 0 ? "\(signed(low)) 있음" : needsTop && top > 0 ? "\(signed(top)) 필요" : "미충족" }
+            if let needs {
+                guard let need = needs.first(where:{ $0["name"] as? String == key }) else { item.state = "선택"; return item }
+                switch text(need["status"]) {
+                case "SATISFIED": item.state = "충족"; item.tone = green
+                case "OVERRIDDEN","FORCED": item.state = "예외 적용"; item.tone = green
+                case "NOT_APPLICABLE": item.state = "해당 없음"
+                case "ERROR","TIMEOUT": item.met = false; item.tone = amber; item.state = "확인하지 못함"
+                default: unmet(text((need["submittability_expression_result"] as? JSON)?["expression"]).contains("label:\(key)=MAX"))
+                }
+            } else if label["optional"] as? Bool == true { item.state = "선택" }
+            else if label["approved"] == nil || label["rejected"] != nil || label["blocking"] as? Bool == true { unmet(true) }
+            else { item.state = "충족"; item.tone = green }
+            return item
+        }
+        // 점수가 아닌 조건은 충족하지 못한 것만 표시한다.
+        for need in needs ?? [] where labels[text(need["name"])] == nil && ["UNSATISFIED","ERROR","TIMEOUT"].contains(text(need["status"])) {
+            list.append(ReviewRow(name:text(need["name"]),state:"미충족",tone:amber,detail:String(text(need["description"]).prefix(ReviewText.line)),met:false))
+        }
+        return list
+    }
+    /// 답글을 부모 코멘트로 묶는다. 해결 여부는 시간상 마지막 코멘트가 결정한다.
+    private static func threads(_ files:[String:[JSON]],me:Int?,patch:Int?) -> [ReviewThread] {
+        var list = [ReviewThread]()
+        for (path,comments) in files.sorted(by:{ $0.key < $1.key }) {
+            let parents = Dictionary(comments.map { (text($0["id"]),text($0["in_reply_to"])) }) { $1 }
+            func root(_ id:String) -> String { var id = id; for _ in parents { guard let next = parents[id], parents[next] != nil else { break }; id = next }; return id }
+            let place = ["/PATCHSET_LEVEL":"변경 전체","/COMMIT_MSG":"커밋 메시지","/MERGE_LIST":"merge 목록"][path] ?? path
+            var found = [ReviewThread]()
+            for (id,group) in Dictionary(grouping:comments,by:{ root(text($0["id"])) }) {
+                let all = group.sorted { text($0["updated"]) < text($1["updated"]) }, first = all.first { text($0["id"]) == id } ?? all[0], last = all[all.count-1]
+                let line = first["line"] as? Int, set = first["patch_set"] as? Int
+                var item = ReviewThread(id:id,notes:all.map { note in
+                    let author = note["author"] as? JSON, mine = me != nil && author?["_account_id"] as? Int == me
+                    return ReviewNote(id:text(note["id"]),who:mine ? "나" : person(author),date:ReviewText.date(note["updated"]),text:ReviewText.clip(text(note["message"])),mine:mine)
+                })
+                item.place = place + (line.map { " · \($0)번째 줄" } ?? ""); item.mark = line; item.resolved = last["unresolved"] as? Bool != true
+                if let set, set != patch { item.patch = "패치 세트 \(set)" }
+                item.lines = rows(first["context_lines"]).prefix(12).compactMap { row in (row["line_number"] as? Int).map { .init(number:$0,text:String(text(row["context_line"]).prefix(ReviewText.line))) } }
+                item.anchor = .init(path:path,patch:last["patch_set"] as? Int,line:last["line"] as? Int,side:last["side"] as? String,parent:last["parent"] as? Int,range:last["range"] as? [String:Int])
+                found.append(item)
+            }
+            list += found.sorted { ($0.mark ?? 0,$0.notes[0].date ?? .distantPast,$0.id) < ($1.mark ?? 0,$1.notes[0].date ?? .distantPast,$1.id) }
+        }
+        return list
+    }
+
+    // GitLab과 GitHub
+    private struct Request { let number: Int, open: Bool, commits: [(sha:String,title:String)] }
+    /// 스토리의 브랜치와 커밋으로 MR·PR을 찾는다. 열려 있는 것이 없으면 amend하기 전의 커밋으로도 찾는다.
+    private func requests(_ source:ReviewSource,_ token:String) async throws -> (found:[Request],limits:[String]) {
+        let root = root(source.project), lab = kind == .gitlab, unit = lab ? "MR" : "PR", list = root + (lab ? "/merge_requests" : "/pulls")
+        var found = [Request](), seen = Set<String>(), limits = [String]()
+        func add(_ all:[JSON]) async throws {
+            for row in all {
+                guard let number = row[lab ? "iid" : "number"] as? Int, !found.contains(where:{ $0.number == number }) else { continue }
+                let open = ["opened","open","locked"].contains(text(row["state"])), target = lab ? text(row["target_branch"]) : text((row["base"] as? JSON)?["ref"])
+                guard open || target == source.target else { continue }
+                guard found.count < Self.details else { limits = ["관련된 \(unit)이 많아 \(Self.details)개만 표시합니다."]; return }
+                let commits = rows(try await optional("\(list)/\(number)/commits",query:[URLQueryItem(name:"per_page",value:"100")],token:token)).map { row -> (sha:String,title:String) in
+                    let title = lab ? text(row["title"]) : text((row["commit"] as? JSON)?["message"])
+                    return (text(row[lab ? "id" : "sha"]),String(title.prefix { $0 != "\n" }.prefix(ReviewText.line)))
+                }
+                seen.formUnion(commits.map(\.sha)); found.append(Request(number:number,open:open,commits:commits))
+            }
+        }
+        func search(_ shas:[String]) async throws {
+            for sha in shas where !seen.contains(sha) {
+                try await add(rows(try await read("\(root)/\(lab ? "repository/" : "")commits/\(sha)/\(lab ? "merge_requests" : "pulls")",query:[URLQueryItem(name:"per_page",value:"20")],token:token)))
+            }
+        }
+        for branch in source.branches {
+            let query = lab ? [URLQueryItem(name:"source_branch",value:branch),URLQueryItem(name:"state",value:"opened")]
+                : [URLQueryItem(name:"head",value:"\(source.project.split(separator:"/").first ?? ""):\(branch)"),URLQueryItem(name:"state",value:"open")]
+            try await add(rows(try await read(list,query:query + [URLQueryItem(name:"per_page",value:"20")],token:token)))
+        }
+        // ponytail: 최근 커밋 20개로만 찾는다. 커밋이 더 많은 스토리에서 빠지는 MR·PR이 있으면 늘린다.
+        try await search(source.commits.suffix(20).map(\.commit.sha))
+        if source.commits.dropLast(20).contains(where:{ !$0.merged && !seen.contains($0.commit.sha) }) { limits.append("커밋이 많아 최근 20개로만 \(unit)을 찾았습니다.") }
+        if !found.contains(where:\.open) && source.commits.contains(where:{ !$0.merged }) { try await search(source.earlier) }
+        return (found,limits)
+    }
+    private func pages(_ path:String,_ token:String) async throws -> (rows:[JSON],more:Bool) {
+        var all = [JSON]()
+        for page in 1...5 {
+            let list = rows(try await read(path,query:[URLQueryItem(name:"per_page",value:"100"),URLQueryItem(name:"page",value:String(page))],token:token))
+            all += list; if list.count < 100 { return (all,false) }
+        }
+        return (all,true)
+    }
+    private func gitlab(_ number:Int,_ source:ReviewSource,_ me:Int?,_ files:inout [String:[Substring]],_ token:String) async throws -> ReviewItem {
+        let path = root(source.project) + "/merge_requests/\(number)"
+        guard let row = try await read(path,token:token) as? JSON else { throw PaneError("GitLab의 응답을 읽지 못했습니다. 연동의 종류와 주소를 확인해 주세요.") }
+        let status = text(row["state"]), state: ReviewItem.State = status == "merged" ? .merged : status == "closed" ? .closed : .open, open = state == .open
+        var item = ReviewItem(id:"!\(number)",title:text(row["title"]),state:state)
+        item.number = number; item.head = text(row["sha"]); item.when = ReviewText.date(row["merged_at"]); item.web = web(text(row["web_url"]))
+        item.badge = state == .merged ? "merge됨" : state == .closed ? "닫힘" : row["draft"] as? Bool == true ? "초안" : "열림"
+        let states = ["requested_changes":"변경 요청","reviewed":"리뷰함","review_started":"리뷰 중"]
+        var reviewers = rows(try await optional(path + "/reviewers",token:token)).map { entry in person(entry["user"]) + (states[text(entry["state"])].map { "(\($0))" } ?? "") }
+        if reviewers.isEmpty { reviewers = rows(row["reviewers"]).map(person) }
+        item.meta = ["\(text(row["target_branch"]))에 merge 요청",reviewers.isEmpty ? "리뷰어 없음" : "리뷰어 " + reviewers.joined(separator:", ")]
+
+        var approval = ReviewRow(name:"승인",state:"확인할 수 없음")
+        if let value = try await optional(path + "/approvals",token:token) as? JSON {
+            let people = rows(value["approved_by"]).compactMap { $0["user"] as? JSON }.map { me != nil && $0["id"] as? Int == me ? "나" : person($0) }
+            // 필요한 승인 수는 Enterprise Edition만 알려 준다.
+            let need = value["approvals_required"] as? Int ?? 0, left = value["approvals_left"] as? Int
+            item.short = left; approval.met = (left ?? 0) == 0
+            approval.state = need > 0 ? "\(need-(left ?? 0))/\(need)명" : people.isEmpty ? "아직 없음" : "\(people.count)명 승인"
+            approval.tone = !approval.met ? amber : need > 0 || !people.isEmpty ? green : .gray
+            var detail = people.isEmpty ? [] : [people.joined(separator:", ") + " 승인"]
+            if let left, left > 0 { if open { detail.append("\(left)명이 더 승인해야 합니다.") } } else if need > 0 { detail.append("필요한 승인을 모두 받았습니다.") }
+            approval.detail = detail.joined(separator:" · ")
+            if open { item.approved = value["user_has_approved"] as? Bool == true ? true : value["user_can_approve"] as? Bool == true ? false : nil }
+        }
+        let run = row["head_pipeline"] as? JSON, result = ReviewText.pipeline(text(run?["status"])), ended = ReviewText.date(run?["finished_at"])
+        item.rows = [approval,ReviewRow(name:"파이프라인",state:result.name,tone:result.tone,detail:run == nil ? "실행한 파이프라인이 없거나 볼 권한이 없습니다." : ended.map { ReviewText.when($0) + "에 끝남" } ?? "")]
+        if open {
+            let value = text(row["detailed_merge_status"]), ready = value == "mergeable", waiting = ["checking","unchecked","preparing","approvals_syncing"].contains(value), fine = ready || waiting || value.isEmpty
+            item.rows.append(ReviewRow(name:"merge 가능 여부",state:ready ? "가능" : waiting ? "확인 중" : value.isEmpty ? "확인할 수 없음" : "아직 불가",tone:ready ? green : waiting ? purple : value.isEmpty ? .gray : amber,
+                detail:ready || waiting ? "" : ReviewText.mergeable(value),met:fine))
+        }
+        let (discussions,more) = try await pages(path + "/discussions",token)
+        var threads = [ReviewThread]()
+        for discussion in discussions {
+            let notes = rows(discussion["notes"]).filter { $0["system"] as? Bool != true }
+            guard let first = notes.first else { continue }
+            var thread = ReviewThread(id:text(discussion["id"]),place:"MR 전체",notes:notes.map { note in
+                let author = note["author"] as? JSON, mine = me != nil && author?["id"] as? Int == me
+                return ReviewNote(id:"\(note["id"] ?? "")",who:mine ? "나" : person(author),date:ReviewText.date(note["created_at"]),text:ReviewText.clip(text(note["body"])),mine:mine)
+            })
+            let resolvable = notes.filter { $0["resolvable"] as? Bool == true }
+            thread.resolved = resolvable.isEmpty ? nil : resolvable.allSatisfy { $0["resolved"] as? Bool == true }
+            if let position = first["position"] as? JSON {
+                // 삭제된 줄에는 새 파일의 줄 번호가 없다.
+                let line = position["new_line"] as? Int ?? position["old_line"] as? Int, removed = position["new_line"] as? Int == nil && line != nil
+                let file = text(position[removed ? "old_path" : "new_path"]), sha = text(position[removed ? "base_sha" : "head_sha"])
+                thread.place = file + (line.map { " · \($0)번째 줄" + (removed ? "(삭제됨)" : "") } ?? ""); thread.mark = line
+                if let line, sha.range(of:"^[0-9a-f]{40,64}$",options:.regularExpression) != nil {
+                    // 응답에는 코드가 없으므로 이 Mac의 저장소에서 읽는다. 이 Mac에 없는 커밋이면 코드를 표시하지 않는다.
+                    let key = sha + ":" + file
+                    if files[key] == nil, files.count < 60 { files[key] = (try? Worktree.git(source.root,["cat-file","blob",key]))?.split(separator:"\n",omittingEmptySubsequences:false) ?? [] }
+                    thread.lines = ReviewText.snippet(files[key] ?? [],line)
+                }
+            }
+            threads.append(thread)
+        }
+        item.attach(threads,more:more)
+        return item
+    }
+
+    private static let pull = """
+    query($owner:String!,$name:String!,$number:Int!,$after:String){viewer{login} repository(owner:$owner,name:$name){pullRequest(number:$number){
+    title state isDraft url mergedAt headRefOid baseRefName reviewDecision mergeable mergeStateStatus viewerDidAuthor statusCheckRollup{state}
+    reviewRequests(first:20){nodes{requestedReviewer{... on User{login} ... on Team{name}}}}
+    latestOpinionatedReviews(first:50){nodes{fullDatabaseId state author{login}}}
+    comments(last:50){totalCount nodes{id body createdAt viewerDidAuthor author{login}}}
+    reviews(last:50){totalCount nodes{id body submittedAt viewerDidAuthor author{login}}}
+    reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{id isResolved path line originalLine diffSide viewerCanReply viewerCanResolve viewerCanUnresolve
+    comments(first:50){totalCount nodes{fullDatabaseId body createdAt viewerDidAuthor diffHunk author{login}}}}}}}}
+    """
+    private func github(_ number:Int,_ source:ReviewSource,_ token:String) async throws -> ReviewItem {
+        let names = source.project.split(separator:"/").map(String.init)
+        var found: JSON?, all = [JSON](), me = "", after: String?, more = true
+        for _ in 0..<5 where more {
+            var variables: JSON = ["owner":names.first ?? "","name":names.last ?? "","number":number]; variables["after"] = after
+            let reply = try await read("/graphql",body:JSONSerialization.data(withJSONObject:["query":Self.pull,"variables":variables]),token:token) as? JSON, data = reply?["data"] as? JSON
+            guard let row = (data?["repository"] as? JSON)?["pullRequest"] as? JSON else { throw PaneError(Self.reason(reply)) }
+            let threads = row["reviewThreads"] as? JSON, page = threads?["pageInfo"] as? JSON
+            found = found ?? row; me = text((data?["viewer"] as? JSON)?["login"]); all += rows(threads?["nodes"]); after = page?["endCursor"] as? String; more = page?["hasNextPage"] as? Bool == true
+        }
+        let row = found ?? [:], status = text(row["state"]), state: ReviewItem.State = status == "MERGED" ? .merged : status == "CLOSED" ? .closed : .open, open = state == .open
+        func nodes(_ value:Any?) -> [JSON] {
+            let list = rows((value as? JSON)?["nodes"]); if let total = (value as? JSON)?["totalCount"] as? Int, total > list.count { more = true }
+            return list
+        }
+        func login(_ value:JSON) -> String { text((value["author"] as? JSON)?["login"]) }
+        var item = ReviewItem(id:"#\(number)",title:text(row["title"]),state:state)
+        item.number = number; item.head = text(row["headRefOid"]); item.when = ReviewText.date(row["mergedAt"]); item.web = web(text(row["url"]))
+        item.badge = state == .merged ? "merge됨" : state == .closed ? "닫힘" : row["isDraft"] as? Bool == true ? "초안" : "열림"
+        let reviews = nodes(row["latestOpinionatedReviews"]), waiting = nodes(row["reviewRequests"]).compactMap { $0["requestedReviewer"] as? JSON }.map(person)
+        func people(_ state:String) -> [String] { reviews.filter { text($0["state"]) == state }.map { login($0) == me ? "나" : login($0) } }
+        let approved = people("APPROVED"), blocked = people("CHANGES_REQUESTED"), reviewers = approved + blocked.map { $0 + "(변경 요청)" } + waiting
+        item.meta = ["\(text(row["baseRefName"]))에 merge 요청",reviewers.isEmpty ? "리뷰어 없음" : "리뷰어 " + reviewers.joined(separator:", ")]
+        let detail = approved.isEmpty ? "" : approved.joined(separator:", ") + " 승인"
+        switch text(row["reviewDecision"]) {
+        case "APPROVED": item.rows = [ReviewRow(name:"승인",state:"승인됨",tone:green,detail:detail)]; item.short = 0
+        case "CHANGES_REQUESTED": item.rows = [ReviewRow(name:"승인",state:"변경 요청",tone:amber,detail:blocked.joined(separator:", "),met:false)]; item.short = 1
+        case "REVIEW_REQUIRED": item.rows = [ReviewRow(name:"승인",state:"승인 필요",tone:amber,detail:detail,met:false)]; item.short = 1
+        default: item.rows = [ReviewRow(name:"승인",state:approved.isEmpty ? "아직 없음" : "\(approved.count)명 승인",tone:approved.isEmpty ? .gray : green,detail:detail)]
+        }
+        let checks = row["statusCheckRollup"] as? JSON, result = ReviewText.pipeline(text(checks?["state"]))
+        item.rows.append(ReviewRow(name:"파이프라인",state:result.name,tone:result.tone,detail:checks == nil ? "실행한 검사가 없거나 볼 권한이 없습니다." : ""))
+        if open {
+            let merge = text(row["mergeStateStatus"]), ready = ["CLEAN","HAS_HOOKS","UNSTABLE"].contains(merge), unknown = merge == "UNKNOWN" || merge.isEmpty
+            let reasons = ["DIRTY":"충돌이 있습니다.","BEHIND":"대상 브랜치의 새 커밋을 반영해야 합니다.","BLOCKED":"승인이나 검사 조건을 충족해야 합니다.","DRAFT":"초안 상태입니다."]
+            item.rows.append(ReviewRow(name:"merge 가능 여부",state:ready ? "가능" : unknown ? "확인 중" : "아직 불가",tone:ready ? green : unknown ? purple : amber,detail:ready || unknown ? "" : reasons[merge] ?? "웹에서 이유를 확인해 주세요.",met:ready || unknown))
+            // 자신이 만든 PR은 승인할 수 없다.
+            if row["viewerDidAuthor"] as? Bool != true { item.approved = approved.contains("나") }
+            item.review = reviews.first { text($0["state"]) == "APPROVED" && login($0) == me }.map { "\($0["fullDatabaseId"] ?? "")" } ?? ""
+            if item.approved == true && item.review.isEmpty { item.approved = nil }
+        }
+        func note(_ value:JSON,_ date:String) -> ReviewNote {
+            let mine = value["viewerDidAuthor"] as? Bool == true
+            return ReviewNote(id:"\(value["fullDatabaseId"] ?? value["id"] ?? "")",who:mine ? "나" : person(value["author"]),date:ReviewText.date(value[date]),text:ReviewText.clip(text(value["body"])),mine:mine)
+        }
+        var threads = all.compactMap { value -> ReviewThread? in
+            let comments = nodes(value["comments"]), done = value["isResolved"] as? Bool == true, line = value["line"] as? Int ?? value["originalLine"] as? Int
+            guard let first = comments.first else { return nil }
+            var thread = ReviewThread(id:text(value["id"]),place:text(value["path"]) + (line.map { " · \($0)번째 줄" } ?? ""),notes:comments.map { note($0,"createdAt") },resolved:done)
+            thread.lines = ReviewText.hunk(text(first["diffHunk"]),left:text(value["diffSide"]) == "LEFT"); thread.mark = thread.lines.last?.number
+            thread.canReply = value["viewerCanReply"] as? Bool == true; thread.canResolve = value[done ? "viewerCanUnresolve" : "viewerCanResolve"] as? Bool == true
+            return thread
+        }
+        // PR 전체에 남긴 글에는 스레드가 없어서 답글과 해결 처리를 할 수 없다.
+        let general = nodes(row["comments"]).map { note($0,"createdAt") } + nodes(row["reviews"]).filter { !text($0["body"]).isEmpty }.map { note($0,"submittedAt") }
+        threads += general.sorted { ($0.date ?? .distantPast) < ($1.date ?? .distantPast) }.map { note in var thread = ReviewThread(id:note.id,place:"PR 전체",notes:[note]); thread.canReply = false; return thread }
+        item.attach(threads,more:more)
+        return item
+    }
+    /// GraphQL은 실패해도 HTTP 200을 반환한다. 서버의 문장은 그대로 보여 주지 않고 원인만 분류한다.
+    private static func reason(_ reply:JSON?) -> String {
+        let types = rows(reply?["errors"]).map { text($0["type"]) + " " + text($0["message"]) }.joined(separator:" ")
+        if types.contains("RATE_LIMITED") { return "GitHub에 보낸 요청이 많아 제한되었습니다. 잠시 후 다시 확인해 주세요." }
+        return "GitHub에서 PR을 찾거나 처리하지 못했습니다. 프로젝트 이름과 권한을 확인해 주세요."
+    }
+
+    // MARK: 전송
+
+    /// 쓰기 요청을 한 번만 보낸다. 서버가 처리했는지 알 수 없는 실패는 `unknown`으로 구분한다.
+    @discardableResult private func write(_ method:String,_ path:String,_ body:JSON,_ token:String,_ timeout:Double) async throws -> JSON? {
+        let unknown = "\(kind.rawValue)의 응답을 받지 못해 등록되었는지 알 수 없습니다. 다시 조회해서 확인한 뒤 보내 주세요."
+        let status: Int, data: Data
+        do { (status,data) = try await call(method,path,body:JSONSerialization.data(withJSONObject:body),token:token,timeout:timeout) }
+        catch let error as ServiceError { throw error.status < 0 ? ReviewFailure(.refused,error.message) : ReviewFailure(.unknown,unknown) }
+        switch status {
+        case 200...299:
+            // 로그인 화면처럼 JSON이 아닌 응답이면 처리됐다고 볼 수 없다.
+            guard let value = Self.json(data) else { throw ReviewFailure(.unknown,unknown) }
+            return value as? JSON
+        case 300...399: throw ReviewFailure(.refused,"\(kind.rawValue) 서버가 다른 주소로 연결을 요청해 보내지 않았습니다. 연동의 주소를 확인해 주세요.")
+        case 401,403:
+            let advice = switch kind {
+            case .gitlab: "토큰에 api 범위가 있는지, 이 프로젝트에서 답글과 승인을 할 수 있는 계정인지 확인해 주세요. 승인할 때 비밀번호를 요구하는 프로젝트이면 웹에서 승인해 주세요."
+            case .github: "토큰에 Pull requests 쓰기 권한이 있는지 확인해 주세요."
+            case .gerrit: "HTTP 비밀번호와, Gerrit에서 이 계정에 허용한 권한을 확인해 주세요."
+            }
+            throw ReviewFailure(.refused,"보낼 권한이 없습니다. " + advice)
+        case 404: throw ReviewFailure(.refused,"대상을 찾지 못했습니다. 삭제됐거나 접근할 권한이 없습니다.")
+        case 409: throw ReviewFailure(.stale,"서버의 상태가 바뀌어 처리하지 못했습니다. 다시 조회한 내용을 확인한 뒤 보내 주세요.")
+        case 429: throw ReviewFailure(.refused,"요청이 많아 서버가 거절했습니다. 잠시 후 다시 보내 주세요.")
+        case 500...: throw ReviewFailure(.unknown,"\(kind.rawValue) 서버에 오류가 발생해 등록되었는지 알 수 없습니다. 다시 조회해서 확인한 뒤 보내 주세요. (HTTP \(status))")
+        default: throw ReviewFailure(.refused,"서버가 요청을 거절했습니다. (HTTP \(status))")
+        }
+    }
+    /// 화면에 표시한 커밋이 지금도 서버의 현재 커밋인지 확인한다.
+    private func confirm(_ item:ReviewItem,_ path:String,_ token:String) async throws {
+        let row: JSON?
+        do { row = try await read(path,query:kind == .gerrit ? [URLQueryItem(name:"o",value:"CURRENT_REVISION")] : [],token:token) as? JSON }
+        catch { throw ReviewFailure(.refused,"서버의 현재 상태를 확인하지 못해 보내지 않았습니다. " + error.localizedDescription) }
+        let head = kind == .gerrit ? text(row?["current_revision"]) : text((row?["head"] as? JSON)?["sha"])
+        guard !item.head.isEmpty, head == item.head, ["NEW","open"].contains(text(row?["status"] ?? row?["state"])) else {
+            throw ReviewFailure(.stale,"화면을 확인한 뒤에 \(kind == .gerrit ? "새 패치 세트가" : "새 커밋이") 올라왔거나 상태가 바뀌어 보내지 않았습니다. 바뀐 내용을 확인한 뒤 다시 보내 주세요.")
+        }
+    }
+    func send(_ action:ReviewAction,to item:ReviewItem,project:String,token:String,timeout:Double = 12) async throws {
+        let path = kind == .gerrit ? "/changes/\(Self.encoded(project))~\(item.number)" : root(project) + (kind == .gitlab ? "/merge_requests/\(item.number)" : "/pulls/\(item.number)")
+        func settle(_ thread:ReviewThread,_ done:Bool) async throws {
+            if kind == .gitlab { try await write("PUT",path + "/discussions/" + Self.encoded(thread.id),["resolved":done],token,timeout); return }
+            let name = done ? "resolveReviewThread" : "unresolveReviewThread"
+            let reply = try await write("POST","/graphql",["query":"mutation($id:ID!){\(name)(input:{threadId:$id}){thread{isResolved}}}","variables":["id":thread.id]],token,timeout)
+            guard rows(reply?["errors"]).isEmpty else { throw ReviewFailure(.refused,Self.reason(reply)) }
+        }
+        switch action {
+        case .reply(let thread,let message,let done):
+            guard kind != .gerrit else {
+                let anchor = thread.anchor
+                var comment: JSON = ["in_reply_to":thread.notes.last?.id ?? thread.id,"message":message]
+                comment["line"] = anchor.line; comment["side"] = anchor.side; comment["parent"] = anchor.parent; comment["range"] = anchor.range; comment["unresolved"] = done.map { !$0 }
+            }
+            if kind == .gitlab { try await write("POST",path + "/discussions/" + Self.encoded(thread.id) + "/notes",["body":message],token,timeout) }
+            else { try await write("POST",path + "/comments/" + Self.encoded(thread.notes[0].id) + "/replies",["body":message],token,timeout) }
+            guard let done else { return }
+            do { try await settle(thread,done) }
+            catch { throw ReviewFailure(.partial,"답글은 보냈지만 \(done ? "해결 처리하지" : "미해결로 변경하지") 못했습니다. 답글을 다시 보내지 말고 ‘\(done ? "해결 처리" : "미해결로 변경")’만 다시 눌러 주세요. \(error.localizedDescription)") }
+        case .resolve(let thread,let done):
+            if kind == .gerrit { try await send(.reply(thread,"Done",resolve:done),to:item,project:project,token:token,timeout:timeout) } else { try await settle(thread,done) }
+        case .score(let values):
+            guard kind == .gerrit, !values.isEmpty, values.allSatisfy({ name,value in item.rows.contains { $0.name == name && $0.allowed?.contains(value) == true } }) else { throw ReviewFailure(.refused,"이 계정에 허용되지 않은 점수입니다.") }
+            try await confirm(item,path,token)
+        case .approve(let yes):
+            if kind == .gitlab {
+                do { try await write("POST",path + (yes ? "/approve" : "/unapprove"),yes ? ["sha":item.head] : [:],token,timeout) }
+                catch let error as ReviewFailure where error.kind == .stale { throw ReviewFailure(.stale,"화면을 확인한 뒤에 새 커밋이 올라왔거나 내용이 바뀌어 보내지 않았습니다. 바뀐 내용을 확인한 뒤 다시 보내 주세요.") }
+            } else if yes {
+                try await confirm(item,path,token)
+                try await write("POST",path + "/reviews",["commit_id":item.head,"event":"APPROVE"],token,timeout)
+            } else { try await write("PUT",path + "/reviews/" + Self.encoded(item.review) + "/dismissals",["message":"승인 취소","event":"DISMISS"],token,timeout) }
+        }
+    }
+}
+
+// MARK: 화면의 상태
+
+
+/// 스토리별 리뷰 자료와 작성 중인 내용. 저장하지 않으며, 모든 값이 스토리의 `workID`로 구분된다.
+@MainActor @Observable final class ReviewStore {
+    private(set) var boards = [UUID:ReviewBoard]()
+    /// 진행 중인 확인. 다시 확인하거나 내용을 보내면 값이 바뀌어서 늦게 도착한 결과를 버린다.
+    private(set) var runs = [UUID:UUID]()
+    private(set) var sending: String?
+    private(set) var notices = [String:ReviewFailure]()
+    var drafts = [String:ReviewDraft]()
+    var picks = [String:[String:Int]]()
+    private let secret: Repository.Secret, timeout: Double
+    init(timeout:Double = 12,secret:@escaping Repository.Secret = { try await RepositorySecrets.read($0) }) { self.timeout = timeout; self.secret = secret }
+
+    static func key(_ id:UUID,_ item:ReviewItem,_ part:String) -> String { "\(id)/\(item.id)/\(part)" }
+    /// 새 패치 세트가 올라오면 그 전에 고른 점수는 쓰지 않는다.
+    static func pick(_ id:UUID,_ item:ReviewItem) -> String { key(id,item,"score/" + item.head) }
+    func dismiss(_ key:String) { drafts[key] = nil; if notices[key]?.kind != .unknown { notices[key] = nil } }
+    /// 내용이 바뀌었을 수 있으면 자동으로 다시 확인한다.
+    func due(_ story:Feature,_ basis:ReviewBoard.Basis) -> Bool {
+        guard let board = boards[id], board.basis == basis else { return true }
+        return story.completedAt == nil && Date().timeIntervalSince(board.tried) > 60
+    }
+    func check(_ story:Feature,config:ProjectConfig,integrations:[Integration]) async {
+        guard let id = story.workID else { return }
+        let ticket = UUID(); runs[id] = ticket
+        let next = await Self.load(story,config:config,integrations:integrations,secret:secret)
+        guard runs[id] == ticket else { return }
+        runs[id] = nil
+        if next.error != nil, var last = boards[id], last.date != nil, last.basis.sameServer(next.basis) { last.error = next.error; last.tried = next.tried; last.basis = next.basis; boards[id] = last; return }
+        boards[id] = next
+        guard next.error == nil else { return }
+        for (key,notice) in notices where key.hasPrefix("\(id)/") {
+            // 새 커밋이 올라왔다는 안내처럼 다시 조회해야 의미가 없어지는 안내는, 전송 직후의 조회가 아니라 그다음 조회에서 지운다.
+            guard notice.kind == .unknown || sending == nil && notice.kind != .refused else { continue }
+            notices[key] = nil
+            guard notice.kind == .unknown else { continue }
+            // 확인하지 못했던 답글이 등록되어 있으면 작성란을 비워 두 번 보내지 않게 한다.
+        }
+    }
+    nonisolated static func load(_ story:Feature,config:ProjectConfig,integrations:[Integration],secret:Repository.Secret) async -> ReviewBoard {
+        var board = ReviewBoard(.init(story,config,integrations))
+        do {
+            if let source = try Repository.reviewSource(story,config:config,integrations:integrations) {
+                board.source = source; board.items = source.commits.map { ReviewItem($0) }
+                if let integration = source.integration, !integration.ssh {
+                    guard let token = try await secret(integration) else { throw PaneError("‘\(integration.name)’ 연동의 \(integration.kind.secret) 값을 다시 입력해 주세요.") }
+                    (board.items,board.limits) = try await integration.reviews(source,token:token)
+                }
+                if source.cut { board.limits.append("커밋이 많아 최근 \(source.commits.count)개만 표시합니다.") }
+            }
+            board.date = Date()
+        } catch { board.error = error.localizedDescription }
+        board.tried = Date()
+        return board
+    }
+    /// 사용자가 누른 버튼 하나를 보낸다. 다시 시도하지 않으며, 성공하면 다시 조회할 때까지 다른 전송을 막는다.
+        defer { sending = nil }
+        // 진행 중이던 확인에는 지금 보낸 내용이 없을 수 있다.
+        do {
+            guard let token = try await secret(integration) else { throw ReviewFailure(.refused,"‘\(integration.name)’ 연동의 \(integration.kind.secret) 값을 다시 입력해 주세요.") }
+            try await integration.send(action,to:item,project:source.project,token:token,timeout:timeout)
+            drafts[key] = nil; if case .score = action { picks[Self.pick(id,item)] = nil }
+        } catch {
+            let failure = error as? ReviewFailure ?? ReviewFailure(.refused,error.localizedDescription)
+            notices[key] = failure
+            if failure.kind == .partial { drafts[key] = nil }
+        }
+    }
+}
+
+// MARK: 화면
+
+private let quiet = ink.opacity(0.62)
+private struct Sending: View { var body: some View { ProgressView { Text("보내는 중").font(.system(size:12)) }.progressViewStyle(OrchSpinner()).fixedSize() } }
+
+struct ReviewPanel: View {
+    let story: Feature, id: UUID, store: ReviewStore
+    /// 순서대로: 저장소 연동 설정 열기, 다시 확인
+    let configure: () -> Void, check: () async -> Void
+    var folder: String?   // 설계 문서를 저장한 Obsidian 폴더
+    private var board: ReviewBoard? { store.boards[id] }
+    private var running: Bool { store.runs[id] != nil }
+    var body: some View {
+        VStack(alignment:.leading,spacing:18) {
+            if let board {
+                if let error = board.error { failed(error,board) }
+                else if let kind = board.kind { if board.date == nil { commits(board) } else { linked(board,kind) } }
+                else { unlinked(board) }
+            } else { ProgressView { Text("리뷰를 확인하고 있습니다.") }.progressViewStyle(OrchSpinner()) }
+        }
+    }
+    @ViewBuilder private func linked(_ board:ReviewBoard,_ kind:Integration.Kind) -> some View {
+        if story.completedAt != nil { finished } else { tiles(board,kind) }
+        ForEach(board.limits,id:\.self) { Text($0).foregroundStyle(amber) }
+        else {
+            HStack(alignment:.top,spacing:20) {
+                VStack(alignment:.leading,spacing:16) {
+                    group("진행 중",.open,board,item.id); group("리뷰에 올리기 전",.local,board,item.id); group("\(board.source?.target ?? "")에 merge됨",.merged,board,item.id); group("닫힘",.closed,board,item.id)
+                    HStack(spacing:8) {
+                        if running { ProgressView().progressViewStyle(OrchSpinner()) }
+                        if let date = board.date { Text(running ? "확인하고 있습니다." : "마지막 확인 " + ReviewText.when(date)).fixedSize(horizontal:false,vertical:true) }
+                    }.font(.system(size:12)).foregroundStyle(quiet).padding(.horizontal,10)
+                }.frame(width:212)
+                    .frame(maxWidth:.infinity,alignment:.leading).padding(.leading,20).overlay(alignment:.leading) { Rectangle().fill(ink.opacity(0.1)).frame(width:1) }
+            }
+        }
+    }
+    private func tiles(_ board:ReviewBoard,_ kind:Integration.Kind) -> some View {
+        let unit = kind == .gerrit ? "변경" : kind == .gitlab ? "MR" : "PR", open = board.items.filter { $0.state == .open }, short = open.compactMap(\.short), lack = short.reduce(0,+)
+        return HStack(spacing:10) {
+            tile("해결할 코멘트",board.unresolved ?? 0,board.unresolved == 0 ? green : amber)
+            if open.isEmpty || !short.isEmpty { tile(kind == .gerrit ? "점수가 부족한 변경" : "부족한 승인",lack,lack == 0 ? green : amber) }
+            tile("진행 중인 \(unit)",open.count,purple); tile("merge된 \(unit)",board.items.count { $0.state == .merged },green)
+        }
+    }
+    // 요구사항 화면의 요약 타일과 같은 모양이다.
+    private func tile(_ name:String,_ count:Int,_ color:Color) -> some View {
+        HStack(spacing:6) { Text(name).lineLimit(1).minimumScaleFactor(0.85); Spacer(minLength:0); Text("\(count)").font(.title2.bold()).foregroundStyle(color) }
+            .padding(13).background(color.opacity(0.055),in:RoundedRectangle(cornerRadius:9)).accessibilityElement(children:.combine)
+    }
+    private func banner<Actions:View>(_ icon:String,_ color:Color,_ title:String,_ detail:String,@ViewBuilder actions:() -> Actions) -> some View {
+        HStack(alignment:.top,spacing:11) {
+            Image(systemName:icon).font(.system(size:17)).foregroundStyle(color)
+            VStack(alignment:.leading,spacing:5) {
+                Text(verbatim:title).font(.system(size:14,weight:.semibold)).fixedSize(horizontal:false,vertical:true)
+                if !detail.isEmpty { Text(verbatim:detail).foregroundStyle(quiet).lineSpacing(3).fixedSize(horizontal:false,vertical:true) }
+            }
+            Spacer(minLength:0)
+            HStack(spacing:8,content:actions).fixedSize()
+        }.padding(14).background(color.opacity(0.055),in:RoundedRectangle(cornerRadius:9))
+    }
+    private var finished: some View {
+        let target = board?.source?.target ?? "", total = story.mergeCheck?.total ?? 0, saved = story.vaultSavedAt != nil && story.vaultSavedAt == story.completedAt
+        let detail = [story.completedAt.map { ReviewText.when($0) + "에 완료로 옮겼습니다." },saved ? "설계 문서는 Obsidian에 저장했습니다." : nil].compactMap { $0 }.joined(separator:" ")
+        return banner("checkmark.circle.fill",green,title,detail) { if saved, let folder { SavedDocuments(story:story,folder:folder) } }
+    }
+    private func failed(_ reason:String,_ board:ReviewBoard) -> some View {
+        banner("exclamationmark.triangle.fill",.red,"리뷰를 확인하지 못했습니다. " + reason,
+            board.date.map { "아래 내용은 \(ReviewText.when($0))에 확인한 것입니다. 다시 확인될 때까지 답글, 점수, 승인을 보낼 수 없습니다." } ?? "") {
+            if running { ProgressView().progressViewStyle(OrchSpinner()) }
+            Button("다시 확인") { Task { await check() } }.disabled(running)
+            Button("연동 설정 열기",action:configure)
+        }.buttonStyle(OrchButton(small:true))
+    }
+    private func unlinked(_ board:ReviewBoard) -> some View {
+        let service = board.source?.integration, remote = board.source?.remote == true, name = service?.name ?? ""
+        let title = service != nil ? "SSH 연결만으로는 리뷰를 볼 수 없습니다." : remote ? "저장소 연동을 설정하면 여기에서 리뷰를 볼 수 있습니다." : "원격 저장소가 없어 리뷰를 확인할 수 없습니다."
+            : service?.kind == .gerrit ? "Gerrit의 SSH 명령은 코멘트의 해결 여부와 답글 관계를 알려 주지 않습니다. 연동 설정에서 ‘\(name)’의 인증을 HTTP 비밀번호로 바꾸고, Gerrit 웹의 사용자 설정에서 만든 HTTP 비밀번호를 입력해 주세요. 지금은 merge 여부만 확인합니다."
+            : "연동 설정에서 ‘\(name)’의 인증을 액세스 토큰으로 바꾸면 리뷰와 코멘트를 확인할 수 있습니다. 지금은 merge 여부만 확인합니다."
+        return VStack(alignment:.leading,spacing:18) {
+            HStack(spacing:16) {
+                Image(systemName:service == nil ? "link" : "terminal").font(.system(size:17,weight:.semibold)).foregroundStyle(purple).frame(width:40,height:40).background(purple.opacity(0.1),in:Circle())
+                VStack(alignment:.leading,spacing:5) {
+                    Text(title).font(.system(size:15,weight:.bold))
+                    Text(verbatim:detail).foregroundStyle(quiet).lineSpacing(3).fixedSize(horizontal:false,vertical:true)
+                }
+                Spacer(minLength:0)
+                if service != nil || remote { Button("저장소 연동 설정",action:configure).buttonStyle(OrchButton(.primary)).fixedSize() }
+            }.padding(16).background(purple.opacity(0.045),in:RoundedRectangle(cornerRadius:9))
+            ForEach(board.limits,id:\.self) { Text($0).foregroundStyle(amber) }
+            commits(board)
+        }
+    }
+    private func commits(_ board:ReviewBoard) -> some View {
+        VStack(alignment:.leading,spacing:0) {
+            ForEach(board.items) { item in
+                if item.id != board.items.first?.id { Divider() }
+                HStack(spacing:12) {
+                    Text(verbatim:item.id).foregroundStyle(quiet).monospacedDigit().frame(width:66,alignment:.leading)
+                    Text(verbatim:item.title).font(.system(size:13,weight:.semibold)).lineLimit(1).help(item.title); Spacer()
+                    item.state == .merged ? pill("\(board.source?.target ?? "")에 merge됨",green) : pill("merge 전",purple)
+                }.padding(.vertical,11)
+            }
+        }
+    }
+    @ViewBuilder private func group(_ title:String,_ state:ReviewItem.State,_ board:ReviewBoard,_ selected:String) -> some View {
+        let list = board.items.filter { $0.state == state }
+        if !list.isEmpty {
+            VStack(alignment:.leading,spacing:4) {
+                HStack { Text(verbatim:title); Spacer(); Text("\(list.count)").monospacedDigit() }.font(.system(size:12,weight:.semibold)).foregroundStyle(quiet).padding(.horizontal,10).padding(.bottom,2)
+                ForEach(list) { row($0,board.kind,$0.id == selected) }
+            }
+        }
+    }
+    private func row(_ item:ReviewItem,_ kind:Integration.Kind?,_ picked:Bool) -> some View {
+        var parts = [item.drift,item.state == .open ? nil : item.note].compactMap { $0 }.filter { !$0.isEmpty }
+        if item.state == .open {
+            if item.unresolved > 0 { parts.append("코멘트 \(item.unresolved)건") }
+            if let short = item.short, short > 0 { parts.append(kind == .gerrit ? "점수 부족" : kind == .gitlab ? "승인 \(short)명 부족" : "승인 부족") }
+        }
+            VStack(alignment:.leading,spacing:5) {
+                HStack(spacing:5) { if item.state == .merged { Image(systemName:"checkmark.circle.fill").foregroundStyle(green) }; Text(verbatim:item.id).foregroundStyle(quiet).monospacedDigit() }.font(.system(size:12))
+                Text(verbatim:item.title).font(.system(size:13,weight:.semibold)).foregroundStyle(picked ? purple : ink).lineLimit(2).multilineTextAlignment(.leading).fixedSize(horizontal:false,vertical:true)
+                if !parts.isEmpty { Text(verbatim:parts.joined(separator:" · ")).font(.system(size:12)).foregroundStyle(item.state == .open || item.drift != nil ? amber : quiet).multilineTextAlignment(.leading).fixedSize(horizontal:false,vertical:true) }
+            }.padding(10).frame(maxWidth:.infinity,alignment:.leading).background(picked ? purple.opacity(0.11) : .clear,in:RoundedRectangle(cornerRadius:9)).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityAddTraits(picked ? .isSelected : []).help(item.title)
+    }
+}
+
+/// 고른 변경의 내용. 점수나 merge 조건, 코멘트, 커밋 순서로 보여 준다.
+private struct ReviewDetail: View {
+    private var open: Bool { item.state == .open }
+    private var blocked: Bool { locked || store.sending != nil }
+    private func waiting(_ key:String) -> Bool { store.notices[key]?.kind == .unknown }
+    var body: some View {
+        VStack(alignment:.leading,spacing:20) {
+            VStack(alignment:.leading,spacing:7) {
+                HStack(alignment:.top,spacing:12) {
+                    Text(verbatim:item.title).font(.title3.bold()).fixedSize(horizontal:false,vertical:true); Spacer(minLength:0)
+                    if let web = item.web { Button("웹에서 열기 ↗") { NSWorkspace.shared.open(web) }.buttonStyle(OrchButton(small:true)).fixedSize() }
+                }
+                HStack(alignment:.firstTextBaseline,spacing:8) {
+                    pill(item.badge.isEmpty ? item.state == .merged ? "merge됨" : "리뷰 전" : item.badge,item.state == .merged ? green : open ? purple : .gray).fixedSize()
+                    Text(verbatim:(item.meta + [item.note,item.when.map { ReviewText.when($0) + "에 merge됨" } ?? ""]).filter { !$0.isEmpty }.joined(separator:" · ")).font(.system(size:13)).foregroundStyle(quiet).lineSpacing(3).fixedSize(horizontal:false,vertical:true)
+                }
+                if let drift = item.drift {
+                    Label(drift + ". " + (drift.hasPrefix("서버") ? "이 Mac의 작업 폴더에는 아직 없는 내용입니다." : "이 Mac의 커밋이 서버의 내용과 다릅니다. 푸시하기 전에는 리뷰어에게 보이지 않습니다."),systemImage:"exclamationmark.circle")
+                        .font(.system(size:13,weight:.semibold)).foregroundStyle(amber).fixedSize(horizontal:false,vertical:true).padding(.top,3)
+                }
+            }
+            if item.number > 0 {
+                if !item.rows.isEmpty { conditions }
+                comments
+                if !item.commits.isEmpty { commits }
+            } else if item.state == .local { Text("커밋을 푸시하면 점수와 코멘트를 여기에서 확인할 수 있습니다.").foregroundStyle(quiet) }
+        }
+    }
+    private var conditions: some View {
+        let score = ReviewStore.key(id,item,"score"), approval = ReviewStore.key(id,item,"approval"), pick = ReviewStore.pick(id,item)
+        let picks = store.picks[pick] ?? [:], changed = item.rows.filter { row in picks[row.name].map { $0 != row.mine } ?? false }
+        return VStack(alignment:.leading,spacing:9) {
+            HStack { Text(kind == .gerrit ? "점수" : item.state == .merged ? "merge 결과" : "merge 조건").font(.headline); Spacer(); if open && kind == .gerrit { Text("내 점수").font(.system(size:12)).foregroundStyle(quiet).padding(.trailing,14) } }
+            VStack(spacing:0) {
+                ForEach(item.rows) { row in
+                    if row.id != item.rows.first?.id { Divider() }
+                    HStack(spacing:12) {
+                        info(row)
+                        if let allowed = row.allowed {
+                            if allowed.isEmpty { Text("점수 권한 없음").font(.system(size:12)).foregroundStyle(quiet).fixedSize() }
+                            else {
+                                OrchSegment(selection:Binding(get:{ picks[row.name] ?? row.mine },set:{ store.picks[pick,default:[:]][row.name] = $0; store.dismiss(score) }),options:allowed.map { ($0,signed($0)) })
+                                    .frame(width:CGFloat(allowed.count)*42+6).disabled(blocked).accessibilityElement(children:.contain).accessibilityLabel(row.name)
+                            }
+                        }
+                        if row.name == "승인", let approved = item.approved {
+                            if store.sending == approval { Sending() }
+                            else { Button(approved ? "승인 취소" : "승인") { send(.approve(!approved),approval) }.buttonStyle(OrchButton(approved ? .regular : .primary,small:true)).disabled(blocked || waiting(approval)).fixedSize() }
+                        }
+                    }.padding(.horizontal,14).frame(minHeight:46)
+                }
+                if open && !changed.isEmpty {
+                    Divider()
+                    HStack(spacing:12) {
+                        Text(verbatim:"고른 점수 · " + changed.map { "\($0.name) \(signed(picks[$0.name]!))" }.joined(separator:", ")).font(.system(size:12,weight:.semibold)).fixedSize(horizontal:false,vertical:true)
+                        Spacer(minLength:0)
+                        if store.sending == score { Sending() }
+                        Button("취소") { store.picks[pick] = nil; store.dismiss(score) }.buttonStyle(OrchButton(small:true)).disabled(store.sending == score)
+                        Button("점수 보내기") { send(.score(Dictionary(uniqueKeysWithValues:changed.map { ($0.name,picks[$0.name]!) })),score) }.buttonStyle(OrchButton(.primary,small:true)).disabled(blocked || waiting(score)).fixedSize()
+                    }.padding(.horizontal,14).padding(.vertical,10).background(mist.opacity(0.6))
+                }
+                ForEach([score,approval],id:\.self) { key in if store.notices[key] != nil { Divider(); ReviewNotice(key:key,store:store,running:store.runs[id] != nil,check:check).padding(14) } }
+            }.clipShape(RoundedRectangle(cornerRadius:12)).panel()
+        }
+    }
+    // 폭이 부족하면 설명을 다음 줄로 내린다.
+    private func info(_ row:ReviewRow) -> some View {
+        let head = HStack(spacing:8) { Text(verbatim:row.name).font(.system(size:13,weight:.semibold)).lineLimit(1).help(row.name); pill(row.state,row.tone).fixedSize() }
+        let detail = row.votes.isEmpty ? Text(verbatim:row.detail).foregroundStyle(quiet) : votes(row.votes)
+        return ViewThatFits(in:.horizontal) {
+            HStack(spacing:14) { head; detail.lineLimit(1); Spacer(minLength:0) }.fixedSize(horizontal:true,vertical:false).frame(maxWidth:.infinity,alignment:.leading)
+            HStack(spacing:0) { VStack(alignment:.leading,spacing:6) { head; detail.lineSpacing(3).fixedSize(horizontal:false,vertical:true) }; Spacer(minLength:0) }.padding(.vertical,11)
+        }.font(.system(size:12))
+    }
+    /// 한 문장으로 이어 붙여서, 사람이 많아도 줄을 바꿔 모두 보여 준다.
+    private func votes(_ list:[(who:String,value:Int)]) -> Text {
+        var all = Text(verbatim:"")
+        for (i,vote) in list.enumerated() {
+            let value = Text(verbatim:vote.value == 0 ? "점수 없음" : signed(vote.value)).fontWeight(vote.value == 0 ? .regular : .semibold).foregroundStyle(vote.value > 0 ? green : vote.value < 0 ? .red : quiet)
+            all = all + Text(verbatim:(i == 0 ? "" : "    ") + vote.who + " ").foregroundStyle(quiet) + value
+        }
+        return all
+    }
+    private var comments: some View {
+        let open = item.threads.filter { $0.resolved == false }, plain = item.threads.filter { $0.resolved == nil }, closed = item.threads.filter { $0.resolved == true }
+        return VStack(alignment:.leading,spacing:10) {
+            HStack(spacing:8) { Text("코멘트").font(.headline); if item.unresolved > 0 { Text("미해결 \(item.unresolved)건").font(.system(size:13,weight:.semibold)).foregroundStyle(amber) } }
+            ForEach(item.limits,id:\.self) { Text($0).font(.system(size:13)).foregroundStyle(amber).fixedSize(horizontal:false,vertical:true) }
+            if open.isEmpty && item.limits.isEmpty { Text(item.threads.isEmpty ? "아직 작성된 코멘트가 없습니다." : "해결되지 않은 코멘트가 없습니다.").foregroundStyle(quiet) }
+            ForEach(open + plain) { card($0) }
+            if !closed.isEmpty {
+            }
+        }
+    }
+    private func card(_ thread:ReviewThread) -> some View {
+        let key = ReviewStore.key(id,item,thread.id)
+        return ReviewCard(thread:thread,key:key,store:store,live:open,gerrit:kind == .gerrit,blocked:blocked,running:store.runs[id] != nil,check:check) { send($0,key) }
+    }
+    private var commits: some View {
+        DisclosureGroup("커밋 \(item.commits.count)개" + (item.commits.count >= 100 ? " 이상" : "")) {
+            VStack(spacing:0) {
+                ForEach(item.commits.indices,id:\.self) { i in
+                    if i > 0 { Divider() }
+                    HStack(spacing:12) { Text(verbatim:String(item.commits[i].sha.prefix(7))).foregroundStyle(quiet).monospacedDigit().frame(width:62,alignment:.leading); Text(verbatim:item.commits[i].title).lineLimit(1); Spacer() }.padding(.vertical,9)
+                }
+            }
+        }.disclosureGroupStyle(OrchDisclosure()).font(.system(size:13))
+    }
+}
+
+/// 전송하지 못한 이유. 등록되었는지 알 수 없으면 다시 조회하기 전에는 같은 내용을 보낼 수 없다.
+private struct ReviewNotice: View {
+    let key: String, store: ReviewStore, running: Bool, check: () async -> Void
+    var body: some View {
+        if let notice = store.notices[key] {
+            HStack(alignment:.top,spacing:9) {
+                Image(systemName:notice.kind == .unknown ? "questionmark.circle.fill" : "exclamationmark.triangle.fill")
+                Text(verbatim:notice.message).lineSpacing(3).fixedSize(horizontal:false,vertical:true)
+                Spacer(minLength:0)
+                if notice.kind == .unknown { Button(running ? "조회 중…" : "다시 조회") { Task { await check() } }.buttonStyle(OrchButton(small:true)).disabled(running).fixedSize() }
+            }.font(.system(size:13)).foregroundStyle(notice.kind == .refused ? .red : amber)
+        }
+    }
+}
+
+/// 코멘트 스레드 하나. 입력할 때마다 작성 중인 글이 바뀌므로 화면 전체가 아니라 이 뷰에서만 읽는다.
+private struct ReviewCard: View {
+    let thread: ReviewThread, key: String, store: ReviewStore, live: Bool, gerrit: Bool, blocked: Bool, running: Bool, check: () async -> Void, send: (ReviewAction) -> Void
+    private var turn: String { thread.resolved == true ? "미해결로 변경" : "해결 처리" }
+    private var state: (String,Color) {
+        guard let resolved = thread.resolved else { return ("일반 코멘트",.gray) }
+        return resolved ? ("해결됨",green) : thread.notes.last?.mine == true ? ("리뷰어 확인 대기",.gray) : ("답변 필요",amber)
+    }
+    var body: some View {
+        VStack(alignment:.leading,spacing:12) {
+            HStack(alignment:.firstTextBaseline,spacing:8) {
+                Text(verbatim:thread.place).font(.system(size:13,weight:.semibold)).lineLimit(1).truncationMode(.head).help(thread.place)
+                if !thread.patch.isEmpty { Text(thread.patch).font(.system(size:12)).foregroundStyle(quiet).fixedSize() }
+                Spacer(minLength:0)
+                pill(state.0,state.1).fixedSize()
+            }
+            if !thread.lines.isEmpty { code }
+            ForEach(thread.notes,id:\.id) { note($0) }
+            if live && (thread.canReply || thread.canResolve && thread.resolved != nil) { controls.padding(.leading,34) }
+        }.padding(14).panel()
+    }
+    private var code: some View {
+        VStack(alignment:.leading,spacing:0) {
+            ForEach(thread.lines,id:\.number) { line in
+                let hit = line.number == thread.mark
+                HStack(alignment:.top,spacing:12) {
+                    Text(verbatim:String(line.number)).monospacedDigit().foregroundStyle(hit ? amber : quiet).fixedSize().frame(minWidth:26,alignment:.trailing)
+                    Text(verbatim:line.text).fixedSize(horizontal:false,vertical:true); Spacer(minLength:0)
+                }.font(.system(size:12)).padding(.horizontal,8).padding(.vertical,4).background(hit ? amber.opacity(0.09) : .clear)
+            }
+        }.padding(.vertical,5).background(mist).clipShape(RoundedRectangle(cornerRadius:8))
+    }
+    private func note(_ note:ReviewNote) -> some View {
+        HStack(alignment:.top,spacing:10) {
+            Text(verbatim:String(note.who.prefix(1))).font(.system(size:11,weight:.bold)).foregroundStyle(note.mine ? .white : purple).frame(width:24,height:24).background(note.mine ? purple : purple.opacity(0.12),in:Circle()).accessibilityHidden(true)
+            VStack(alignment:.leading,spacing:4) {
+                HStack(spacing:7) { Text(verbatim:note.who).font(.system(size:13,weight:.semibold)); if let date = note.date { Text(ReviewText.when(date)).font(.system(size:12)).foregroundStyle(quiet) } }
+                Text(verbatim:note.text).lineSpacing(3).fixedSize(horizontal:false,vertical:true)
+            }.padding(.top,3)
+        }
+    }
+    private var controls: some View {
+        let busy = store.sending == key, unknown = store.notices[key]?.kind == .unknown, resolvable = thread.resolved != nil && thread.canResolve
+        return VStack(alignment:.leading,spacing:10) {
+            if let current = store.drafts[key] {
+                HStack(spacing:8) {
+                    Spacer(minLength:0)
+                    if busy { Sending() }
+                    else {
+                        Button("취소") { store.dismiss(key) }.buttonStyle(OrchButton(small:true))
+                    }
+                }
+            } else {
+                HStack(spacing:8) {
+                    if thread.canReply { Button("답글") { store.drafts[key] = ReviewDraft() } }
+                    // Gerrit은 글과 함께 해결 여부를 바꾼다. 해결 처리는 "Done"을 보내고, 미해결로 바꿀 때는 이유를 직접 적게 한다.
+                    if busy { Sending() }
+                }.buttonStyle(OrchButton(small:true)).disabled(blocked)
+            }
+            ReviewNotice(key:key,store:store,running:running,check:check)
+        }
+    }
+}
+
+/// 완료한 스토리에서 Obsidian에 저장한 문서의 목록
+private struct SavedDocuments: View {
+    let story: Feature, folder: String
+    @State private var opened: VaultDocument?
+    var body: some View {
+        OrchMenu("저장한 문서 보기") { SavedList(story:story,folder:folder) { opened = $0 } }
+            .sheet(item:$opened) { item in DocumentSheet(item:item,folder:folder,vault:VaultLink.saved?.vault) { opened = nil } }
+    }
+}
+private struct SavedList: View {
+    let story: Feature, folder: String, open: (VaultDocument) -> Void
+    @State private var rows: [VaultDocument]?
+    @State private var error = ""
+    var body: some View {
+        Group {
+            if !error.isEmpty { Text(verbatim:error).foregroundStyle(.red).fixedSize(horizontal:false,vertical:true).frame(width:260,alignment:.leading).padding(8) }
+            else if let rows { ForEach(rows) { row in Button { open(row) } label: { Text(verbatim:(row.name as NSString).deletingPathExtension) } } }
+            else { ProgressView { Text("문서를 찾는 중") }.progressViewStyle(OrchSpinner()).padding(8) }
+        }.task { do { rows = try await VaultClient.saved().documents(of:story,in:folder) } catch { self.error = error.localizedDescription } }
+    }
+}
+extension VaultClient {
+    func documents(of story:Feature,in folder:String) async throws -> [VaultDocument] {
+        guard let id = story.workID else { return [] }
+        for target in [name,"\(name) (\(id.uuidString.prefix(8).lowercased()))"] {
+        }
+        throw PaneError("저장한 문서를 찾지 못했습니다. 관련 문서 폴더에서 확인해 주세요.")
+    }
+}
+
+extension Workspace {
+    /// 지금 보고 있는 스토리의 미해결 코멘트 수. 연동이 없거나 아직 확인하지 못했으면 nil이다.
+    var reviewComments: Int? { f.workID.flatMap { reviews.boards[$0]?.unresolved } }
+    /// 리뷰 단계의 첫 탭
+    @ViewBuilder var reviewStatus: some View {
+        if f.step < 7 { Text("테스트가 끝나면 리뷰를 시작합니다.") }
+        else if let id = f.workID, f.workPath != nil, connected {
+                // 설정을 닫거나 merge 확인이 끝나면 바뀐 내용이 있는지 확인한다. 화면을 벗어나도 확인은 계속한다.
+                .task(id:[id.uuidString,"\(f.mergeCheck?.date.timeIntervalSince1970 ?? 0)",modal]) { if modal.isEmpty { checkReviews(id) } }.id(id)
+    }
+    func checkReviews(_ id:UUID?,force:Bool = false) {
+        Task { @MainActor in await runReviews(id) }
+    }
+    private func runReviews(_ id:UUID) async {
+        guard let story = items.first(where:{ $0.workID == id }) else { return }
+    }
+}
+
+#if REVIEW_CHECK
+@MainActor @main private enum ReviewCheck {
+    nonisolated static func expect(_ ok:Bool,_ note:@autoclosure () -> String = "",line:UInt = #line) {
+        guard !ok else { return }
+        print("실패 \(line)행 \(note())"); clean(); exit(1)
+    }
+    nonisolated static func clean() { for url in [Lab.root,Worktree.home] { try? FileManager.default.removeItem(at:url) } }
+    /// "GET /경로"로 시작하는 요청에 정해 둔 응답을 돌려준다. 가장 긴 것이 우선이고, 값이 nil이면 응답하지 않는다.
+    final class Fake: @unchecked Sendable {
+        private let lock = NSLock(); private var table = [String:MockServer.Reply?](), base = 0
+        private(set) var server: MockServer!
+        init() throws { server = try MockServer { [unowned self] _,head in lock.withLock { table.filter { head.hasPrefix($0.key) }.max { $0.key.count < $1.key.count }?.value ?? (table.keys.contains { head.hasPrefix($0) } ? nil : MockServer.json(["message":"404 Not Found"],status:404)) } } }
+        var address: String { "http://127.0.0.1:\(server.port)" }
+        func on(_ key:String,_ value:Any,_ status:Int = 200) { set(key,MockServer.json(value,prefix:key.contains(" /a/") ? ")]}'\n" : "",status:status)) }
+        func set(_ key:String,_ reply:MockServer.Reply?) { lock.withLock { table[key] = .some(reply) } }
+        func mark() { base = server.requests.count }
+        /// `mark` 뒤에 받은 요청의 첫 줄과 본문
+        var lines: [String] { server.requests.dropFirst(base).map { String($0.split(separator:"\r\n").first ?? "").replacingOccurrences(of:" HTTP/1.1",with:"") } }
+        var writes: [(line:String,body:NSDictionary)] {
+            server.requests.dropFirst(base).filter { !$0.hasPrefix("GET") }.map { head in
+                let line = String(head.split(separator:"\r\n").first ?? "").replacingOccurrences(of:" HTTP/1.1",with:""), body = head.range(of:"\r\n\r\n").map { Data(head[$0.upperBound...].utf8) }
+                return (line,body.flatMap { try? JSONSerialization.jsonObject(with:$0) } as? NSDictionary ?? [:])
+            }
+        }
+        func wrote(_ line:String,_ body:[String:Any],at row:UInt = #line) { ReviewCheck.expect(writes.count == 1 && writes[0].line == line && writes[0].body == NSDictionary(dictionary:body),"\(writes)",line:row); mark() }
+    }
+    nonisolated static let token = "tok-\(UUID().uuidString)"
+    static func failure(_ work:() async throws -> Void) async -> ReviewFailure? {
+        do { try await work(); return nil } catch { expect(!error.localizedDescription.contains(token)); return error as? ReviewFailure ?? ReviewFailure(.refused,error.localizedDescription) }
+    }
+    static func load(_ lab:Lab,_ item:Integration?) async -> ReviewBoard { await ReviewStore.load(lab.story,config:lab.config,integrations:item.map { [$0] } ?? [],secret:{ _ in token }) }
+
+    static func main() async throws {
+        setvbuf(stdout,nil,_IONBF,0)
+        let home = Lab.root.appendingPathComponent("home"); try FileManager.default.createDirectory(at:home,withIntermediateDirectories:true); setenv("HOME",home.path,1); unsetenv("XDG_CONFIG_HOME")
+        defer { clean() }
+        print("Review checks passed")
+    }
+
+    static func values() {
+        let item = Integration(name:"L",address:"https://gl.example.com:8443/x/")
+        expect(item.web("https://gl.example.com/lib/app/-/merge_requests/1")?.path == "/lib/app/-/merge_requests/1")
+        for bad in ["https://evil.example.com/","javascript:alert(1)","file:///etc/passwd","//gl.example.com/a","https://gl.example.com@evil.com/","https://me:pw@gl.example.com/","https://gl.example.com.evil.com/","ssh://gl.example.com/",""] { expect(item.web(bad) == nil,bad) }
+        expect(Integration().web("https:///a") == nil)
+        expect(Integration.encoded("lib/앱 a+b?#%") == "lib%2F%EC%95%B1%20a%2Bb%3F%23%25" && Integration.encoded("a-b._~") == "a-b._~")
+        let hunk = "@@ -10,4 +20,5 @@ func a() {\n one\n-old\n+new\n two\n\\ No newline"
+        expect(ReviewText.hunk(hunk,left:false) == [.init(number:20,text:"one"),.init(number:21,text:"new"),.init(number:22,text:"two")])
+        expect(ReviewText.hunk(hunk,left:true) == [.init(number:10,text:"one"),.init(number:11,text:"old"),.init(number:12,text:"two")] && ReviewText.hunk("깨진 값",left:false).isEmpty && ReviewText.hunk("@@ x",left:false).isEmpty)
+        expect(ReviewText.snippet(["a","b","c"],1).map(\.number) == [1,2] && ReviewText.snippet(["a","b","c"],9).isEmpty && ReviewText.snippet([],0).isEmpty)
+        expect(ReviewText.date("2026-12-01 10:00:00.000000000") == ReviewText.date("2026-12-01T10:00:00Z") && ReviewText.date("2026-12-01T19:00:00.000+09:00") == ReviewText.date("2026-12-01T10:00:00Z") && ReviewText.date(nil) == nil)
+        expect(ReviewText.clip(String(repeating:"가",count:5000)).count < 4100)
+        var item2 = ReviewItem(id:"1",title:"",state:.open)
+        item2.attach((0..<130).map { n in var thread = ReviewThread(id:"\(n)",notes:(0..<(n == 0 ? 80 : 1)).map { ReviewNote(id:"\(n)-\($0)",who:"a",date:nil,text:"",mine:false) }); thread.resolved = n < 70 ? false : n < 80 ? nil : true; return thread })
+        expect(item2.unresolved == 70 && item2.threads.count == 110 && item2.limits.count == 2 && item2.threads[0].notes.count == 30 && item2.threads[0].notes[0].id == "0-0" && item2.threads[0].notes.last!.id == "0-79")
+        expect(signed(2) == "+2" && signed(-1) == "−1" && signed(0) == "0")
+        print("웹 주소, URL 인코딩, 코드 조각, 날짜, 표시 개수 제한 통과")
+    }
+
+    // Gerrit
+    static let ids = ["a1","b2","c3","d4","e5"].map { "I" + String(repeating:$0,count:20) }
+    static func gerrit() async throws {
+        let fake = try Fake(), server = Integration(name:"Gerrit",kind:.gerrit,address:fake.address + "/",username:"me"); var lab = try Lab()
+        lab.config.repository = RepositoryLink(integration:server.id,project:"lib/app")
+        func commit(_ n:Int,_ title:String) -> String { lab.commit(lab.folder,"\(n).txt","\(n)\n","\(title)\n\nChange-Id: \(ids[n])",date:1_800_000_000 + n) }
+        let merged = commit(0,"합쳐진 변경"); Lab.git(lab.remote,["fetch","-q",lab.source.path,"+refs/heads/orch/\(lab.story.workID!):refs/heads/story"]); Lab.git(lab.remote,["merge","-q","--ff-only","story"]); Lab.git(lab.source,["fetch","-q"])
+        let same = commit(1,"그대로인 변경"), before = commit(2,"올린 변경"); Lab.git(lab.folder,["commit","-q","--amend","-m","고친 변경\n\nChange-Id: \(ids[2])"]); let amended = Lab.git(lab.folder,["rev-parse","HEAD"])
+        let other = commit(3,"다른 브랜치 변경"), plain = lab.commit(lab.folder,"p.txt","p\n","아직 안 올린 커밋")
+        let people: [String:Any] = ["REVIEWER":[["_account_id":2,"name":"김리뷰"],["_account_id":3,"username":"ci-bot"]]]
+        func row(_ number:Int,_ change:Int,_ head:String,_ values:[String:Any] = [:]) -> [String:Any] {
+            ["_number":number,"project":"lib/app","branch":"main","change_id":ids[change],"subject":"변경 \(number)","status":"NEW","current_revision":head,"revisions":[head:["_number":3],"0123":["_number":2]],"reviewers":people].merging(values) { $1 }
+        }
+        let labels: [String:Any] = [
+            "Code-Review":["values":["-2":"","-1":""," 0":"","+1":"","+2":""],"all":[["_account_id":1,"value":1],["_account_id":2,"name":"김리뷰","value":-1],["_account_id":3,"username":"ci-bot","value":0],["_account_id":9,"name":"지나간 사람","value":0]]],
+            "Verified":["values":["-1":""," 0":"","+1":""],"approved":["_account_id":3],"all":[["_account_id":3,"username":"ci-bot","value":1]]]]
+        let needs: [[String:Any]] = [["name":"Code-Review","status":"UNSATISFIED","submittability_expression_result":["expression":"label:Code-Review=MAX AND -label:Code-Review=MIN"]],["name":"Verified","status":"SATISFIED"],["name":"No-Unresolved","status":"UNSATISFIED","description":"코멘트를 해결해야 합니다."],["name":"Legacy","status":"NOT_APPLICABLE"]]
+        let open = row(102,1,same,["labels":labels,"permitted_labels":["Code-Review":["-1"," 0","+1"]],"submit_requirements":needs])
+        fake.on("GET /a/accounts/self",["_account_id":1,"name":"나"])
+        fake.on("GET /a/changes/?q=",[row(101,0,"feed",["status":"MERGED","submitted":"2027-02-01 00:00:00.000000000"]),open,row(103,2,before),row(104,3,other,["branch":"release/1"]),row(105,1,same,["project":"lib/other"])])
+        for n in 101...103 { fake.on("GET /a/changes/lib%2Fapp~\(n)/comments",[String:Any]()) }
+        func note(_ id:String,_ who:Int,_ time:String,_ values:[String:Any] = [:]) -> [String:Any] { ["id":id,"author":["_account_id":who,"name":who == 1 ? "본인" : "김리뷰"],"updated":"2026-12-01 10:0\(time):00.000000000","message":"글 \(id)","patch_set":3].merging(values) { $1 } }
+        let range = ["start_line":4,"start_character":0,"end_line":5,"end_character":3]
+        fake.on("GET /a/changes/lib%2Fapp~102/comments",[
+            "/PATCHSET_LEVEL":[note("g",2,"0",["unresolved":false])],
+            "src/a.swift":[note("r2",1,"2",["in_reply_to":"r1","unresolved":true,"line":5,"range":range,"side":"PARENT","parent":1,"patch_set":2]),
+                           note("r1",2,"1",["unresolved":false,"line":5,"patch_set":2,"context_lines":[["line_number":4,"context_line":"let a = 1"],["line_number":5,"context_line":"let b = 2"]]]),
+                           note("s1",2,"3",["unresolved":true,"line":2]),note("s2",2,"4",["in_reply_to":"s1","unresolved":false,"line":2])]] as [String:Any])
+        var board = await load(lab,server)
+        expect(board.error == nil && board.items.count == 5,board.error ?? "\(board.items.map(\.id))")
+        let list = fake.server.requests
+        expect(list.allSatisfy { $0.hasPrefix("GET /a/") && $0.contains("Basic " + Data("me:\(token)".utf8).base64EncodedString()) } && list.contains { $0.contains("change:\(ids[0])%20OR%20change:\(ids[1])") && $0.contains("o=SUBMIT_REQUIREMENTS") && $0.contains("o=ALL_REVISIONS") })
+        func item(_ id:String) -> ReviewItem { board.items.first { $0.id == id } ?? { expect(false,"\(id) 없음"); fatalError() }() }
+        expect(item("101").state == .merged && item("101").drift == nil && item("102").state == .open && item("102").drift == nil && item("103").drift == "올리지 않은 수정이 있음")
+        expect(item(String(other.prefix(7))).note == "release/1 브랜치의 리뷰에 있음" && item(String(plain.prefix(7))).note == "Change-Id가 없는 커밋" && item(String(plain.prefix(7))).state == .local && !board.items.contains { $0.id == String(merged.prefix(7)) || $0.id == String(amended.prefix(7)) })
+        var change = item("102")
+        expect(change.meta == ["패치 세트 3","리뷰어 김리뷰, ci-bot"] && change.web?.absoluteString == fake.address + "/c/lib/app/+/102")
+        expect(change.rows.map(\.name) == ["Code-Review","Verified","No-Unresolved"] && change.rows.map(\.state) == ["−1 있음","충족","미충족"] && change.rows.map(\.met) == [false,true,false] && change.short == 1)
+        expect(change.rows[0].allowed == [-1,0,1] && change.rows[0].mine == 1 && change.rows[0].votes.map(\.who) == ["김리뷰","ci-bot"] && change.rows[1].allowed == [] && change.rows[2].allowed == nil)
+        expect(change.threads.map(\.id) == ["r1","g","s1"] && change.threads.map(\.resolved) == [false,true,true] && change.unresolved == 1 && board.unresolved == 1)
+        let thread = change.threads[0]
+        expect(thread.place == "src/a.swift · 5번째 줄" && thread.patch == "패치 세트 2" && thread.lines.map(\.text) == ["let a = 1","let b = 2"] && thread.notes.map(\.who) == ["김리뷰","나"] && change.threads[1].place == "변경 전체" && change.threads[1].patch.isEmpty)
+
+        // 답글은 마지막 코멘트와 같은 위치에 등록하고, 해결 처리는 "Done"을 등록한다.
+        fake.on("POST /a/changes/lib%2Fapp~102/revisions/",["ready":true]); fake.mark()
+        func send(_ action:ReviewAction) async -> ReviewFailure? { await failure { try await server.send(action,to:change,project:"lib/app",token:token) } }
+        var place: [String:Any] = ["in_reply_to":"r2","line":5,"side":"PARENT","parent":1,"range":range,"message":"고쳤습니다"]
+
+        // 점수는 화면에 표시한 패치 세트가 지금도 최신일 때만, 허용된 값만 보낸다.
+        for values in [["Code-Review":2],["Verified":1],["Unknown":1],[:]] { result = await send(.score(values)); expect(result?.kind == .refused && fake.lines.isEmpty) }
+        for values in [["current_revision":"ffff","status":"NEW"],["current_revision":same,"status":"MERGED"]] { fake.on("GET /a/changes/lib%2Fapp~102?o=CURRENT_REVISION",values); result = await send(.score(["Code-Review":1])); expect(result?.kind == .stale && fake.writes.isEmpty) }
+        fake.on("GET /a/changes/lib%2Fapp~102?o=CURRENT_REVISION",[:],500); result = await send(.score(["Code-Review":1])); expect(result?.kind == .refused && fake.writes.isEmpty)
+
+        // 서버의 패치 세트가 더 새로운 경우, merge된 뒤에 고친 경우, 투표 권한이 없는 경우
+        fake.on("GET /a/changes/?q=",[row(101,0,"feed",["status":"MERGED","submitted":"2027-02-01 00:00:00.000000000"]),row(102,1,"beef",["revisions":["beef":["_number":4],same:["_number":3]]]),row(103,2,before,["status":"MERGED","submitted":"2020-01-01 00:00:00.000000000"])])
+        board = await load(lab,server); expect(item("102").drift == "서버에 더 새로운 패치 세트가 있음" && item("103").drift == "merge된 뒤에 수정한 커밋이 있음"); change = item("102"); expect(change.rows.isEmpty)
+
+        // SUBMIT_REQUIREMENTS를 모르는 이전 버전
+        fake.set("GET /a/changes/?q=",MockServer.Reply(status:400)); board = await load(lab,server); expect(board.error != nil && board.date == nil && board.items.count == 5 && board.unresolved == nil)
+        let old = try Fake(), aged = Integration(name:"Gerrit",kind:.gerrit,address:old.address,username:"me"); lab.config.repository = RepositoryLink(integration:aged.id,project:"lib/app")
+        old.on("GET /a/accounts/self",["_account_id":1]); old.on("GET /a/changes/lib%2Fapp~102/comments",["a":[note("x",2,"1",["unresolved":true])]])
+        let options = "GET /a/changes/?q=" + "change:\(ids[0])%20OR%20change:\(ids[1])%20OR%20change:\(ids[2])%20OR%20change:\(ids[3])&n=200&o=DETAILED_LABELS&o=DETAILED_ACCOUNTS&o=ALL_REVISIONS"
+        old.on(options,[row(102,1,same,["labels":labels])]); old.on(options + "&o=SUBMIT_REQUIREMENTS",[:],400)
+        old.set("GET /a/changes/lib%2Fapp~102/comments?enable-context",MockServer.Reply(status:400))
+        board = await load(lab,aged); expect(board.error == nil && item("102").rows.map(\.state) == ["−1 있음","충족"] && item("102").unresolved == 1,"\(board.error ?? "") \(old.server.requests.map { $0.prefix(300) })")
+        print("Gerrit 조회, 스레드, 점수 권한, 답글, 해결, 점수, 올리지 않은 amend 통과")
+    }
+
+    // GitLab
+    static func gitlab() async throws {
+        let fake = try Fake(), server = Integration(name:"GitLab",address:fake.address); var lab = try Lab()
+        lab.config.repository = RepositoryLink(integration:server.id,project:"lib/app")
+        let one = lab.commit(lab.folder,"src/a.txt","1\n2\n3\n4\n","첫 커밋"), before = lab.commit(lab.folder,"b.txt","b\n","둘째 커밋"); Lab.git(lab.folder,["commit","-q","--amend","-m","둘째 커밋 수정"]); let tip = Lab.git(lab.folder,["rev-parse","HEAD"])
+        let root = "/api/v4/projects/lib%2Fapp", path = root + "/merge_requests/7", branch = "orch%2F\(lab.story.workID!)".replacingOccurrences(of:"%2F",with:"/")
+        let base = Lab.git(lab.folder,["rev-parse","HEAD~2"])
+        func request(_ values:[String:Any] = [:]) -> [String:Any] {
+            ["iid":7,"title":"작업 MR","state":"opened","target_branch":"main","sha":before,"web_url":fake.address + "/lib/app/-/merge_requests/7","detailed_merge_status":"not_approved","head_pipeline":["status":"failed","finished_at":"2026-12-01T10:00:00.000Z"]].merging(values) { $1 }
+        }
+        fake.on("GET /api/v4/user",["id":1,"username":"me"]); fake.on("GET \(root)/merge_requests?source_branch=\(branch)&state=opened",[request()])
+        fake.on("GET \(root)/repository/commits/",[[String:Any]]())
+        fake.on("GET \(path)",request()); fake.on("GET \(path)/commits",[["id":before,"title":"둘째 커밋"],["id":one,"title":"첫 커밋"]])
+        fake.on("GET \(path)/reviewers",[["user":["id":2,"name":"박승인"],"state":"requested_changes"],["user":["id":3,"name":"이리뷰"],"state":"unreviewed"]])
+        fake.on("GET \(path)/approvals",["approvals_required":2,"approvals_left":1,"approved_by":[["user":["id":2,"name":"박승인"]]],"user_can_approve":true,"user_has_approved":false])
+        func note(_ id:Int,_ who:Int,_ values:[String:Any] = [:]) -> [String:Any] { ["id":id,"author":["id":who,"name":who == 1 ? "본인" : "박승인"],"created_at":"2026-12-01T10:00:00.000Z","body":"글 \(id)","system":false,"resolvable":true,"resolved":false].merging(values) { $1 } }
+        fake.on("GET \(path)/discussions",[
+            ["id":"d1","notes":[note(11,2,["position":["new_path":"src/a.txt","new_line":3,"head_sha":one,"base_sha":base,"old_path":"src/a.txt"]]),note(12,1)]],
+            ["id":"d2","notes":[note(13,2,["resolvable":false])]],
+            ["id":"d3","notes":[note(14,2,["resolved":true,"position":["new_path":"base.txt","old_path":"base.txt","old_line":2,"new_line":NSNull(),"head_sha":one,"base_sha":base]])]],
+            ["id":"d4","notes":[note(15,2,["system":true])]]])
+        var board = await load(lab,server); expect(board.error == nil && board.items.count == 2,board.error ?? "\(board.items.map(\.id)) \(fake.lines)")
+        expect(fake.server.requests.allSatisfy { $0.hasPrefix("GET ") && $0.localizedCaseInsensitiveContains("private-token: " + token) })
+        var item = board.items[0]
+        expect(item.id == "!7" && item.state == .open && item.drift == "올리지 않은 수정이 있음" && board.items[1].id == String(tip.prefix(7)) && board.items[1].state == .local)
+        expect(item.meta == ["main에 merge 요청","리뷰어 박승인(변경 요청), 이리뷰"] && item.rows.map(\.state) == ["1/2명","실패","아직 불가"] && item.rows[2].detail == "승인이 더 필요합니다." && item.short == 1 && item.approved == false && item.web != nil && item.commits.count == 2)
+        expect(item.threads.map(\.id) == ["d1","d2","d3"] && item.threads.map(\.resolved) == [false,nil,true] && item.unresolved == 1)
+        expect(item.threads[0].place == "src/a.txt · 3번째 줄" && item.threads[0].lines == [.init(number:2,text:"2"),.init(number:3,text:"3"),.init(number:4,text:"4")] && item.threads[2].place == "base.txt · 2번째 줄(삭제됨)" && item.threads[2].lines.map(\.text) == ["one","two","three"] && item.threads[0].notes.map(\.who) == ["박승인","나"])
+
+        func send(_ action:ReviewAction) async -> ReviewFailure? { await failure { try await server.send(action,to:item,project:"lib/app",token:token) } }
+        fake.on("POST \(path)/discussions/d1/notes",["id":20],201); fake.on("PUT \(path)/discussions/d1",["id":"d1"]); fake.mark()
+        var result = await send(.reply(item.threads[0],"답 \"1\"\n둘째 줄",resolve:nil)); expect(result == nil); fake.wrote("POST \(path)/discussions/d1/notes",["body":"답 \"1\"\n둘째 줄"])
+        result = await send(.resolve(item.threads[0],true)); expect(result == nil); fake.wrote("PUT \(path)/discussions/d1",["resolved":true])
+        result = await send(.resolve(item.threads[0],false)); expect(result == nil); fake.wrote("PUT \(path)/discussions/d1",["resolved":false])
+        result = await send(.reply(item.threads[0],"답",resolve:true)); expect(result == nil && fake.writes.map(\.line) == ["POST \(path)/discussions/d1/notes","PUT \(path)/discussions/d1"])
+        // 답글만 등록된 경우
+        fake.on("PUT \(path)/discussions/d1",["message":"403 \(token)"],403); fake.mark(); result = await send(.reply(item.threads[0],"답",resolve:true)); expect(result?.kind == .partial && result!.message.contains("답글은 보냈지만") && fake.writes.count == 2)
+        fake.on("POST \(path)/discussions/d1/notes",[:],403); fake.mark(); result = await send(.reply(item.threads[0],"답",resolve:true)); expect(result?.kind == .refused && fake.writes.count == 1)
+        // 승인은 화면에 표시한 커밋에만 적용된다.
+        fake.on("POST \(path)/approve",["id":7],201); fake.on("POST \(path)/unapprove",["id":7],201); fake.mark()
+        result = await send(.approve(true)); expect(result == nil); fake.wrote("POST \(path)/approve",["sha":before]); result = await send(.approve(false)); expect(result == nil); fake.wrote("POST \(path)/unapprove",[:])
+        fake.on("POST \(path)/approve",["message":"SHA does not match HEAD of source branch"],409); result = await send(.approve(true)); expect(result?.kind == .stale && fake.writes.count == 1)
+
+        // 올린 그대로인 MR, 다른 사람이 더 올린 MR, 승인 정보와 리뷰어를 볼 수 없는 버전, merge된 MR
+        fake.on("GET \(path)",request(["sha":tip])); fake.on("GET \(path)/commits",[["id":tip,"title":"둘째"],["id":one,"title":"첫"]])
+        fake.on("GET \(path)/approvals",[:],404); fake.on("GET \(path)/reviewers",[:],404); board = await load(lab,server); item = board.items[0]
+        expect(board.items.count == 1 && item.drift == nil && item.rows[0].state == "확인할 수 없음" && item.approved == nil && item.short == nil)
+        fake.on("GET \(path)",request(["sha":"aaaa"])); fake.on("GET \(path)/commits",[["id":"aaaa"],["id":tip],["id":one]]); board = await load(lab,server); expect(board.items[0].drift == "서버에 더 새로운 커밋이 있음")
+        fake.on("GET \(root)/merge_requests?source_branch=\(branch)",[[String:Any]]()); fake.on("GET \(root)/repository/commits/\(tip)/merge_requests",[request(["state":"merged"]),request(["iid":8,"state":"merged","target_branch":"dev"])])
+        fake.on("GET \(path)",request(["state":"merged","sha":tip,"merged_at":"2026-12-02T00:00:00Z"])); board = await load(lab,server); expect(board.items.count == 1 && board.items[0].state == .merged && board.items[0].rows.count == 2 && board.unresolved == 0,"\(board.items.map(\.id))")
+        // 한 번도 푸시하지 않은 amend 전의 커밋으로 열린 MR을 찾는다.
+        fake.on("GET \(root)/repository/commits/\(tip)/merge_requests",["message":"404 Commit Not Found"],404); fake.on("GET \(root)/repository/commits/\(before)/merge_requests",[request()]); fake.on("GET \(path)",request()); fake.on("GET \(path)/commits",[["id":before],["id":one]])
+        board = await load(lab,server); expect(board.items.first?.id == "!7" && board.items[0].drift == "올리지 않은 수정이 있음")
+        fake.on("GET \(path)/discussions",["message":token],401); board = await load(lab,server); expect(board.error?.contains("읽기 권한") == true && !board.error!.contains(token) && board.items.count == 2)
+        // SSH만 연결했거나 연동이 없으면 요청을 보내지 않는다.
+        fake.mark(); var ssh = server; ssh.ssh = true; board = await load(lab,ssh); expect(board.kind == nil && board.error == nil && board.items.count == 2 && board.unresolved == nil && board.source?.integration?.ssh == true && fake.lines.isEmpty)
+        board = await load(lab,nil); expect(board.kind == nil && board.error == nil && board.items.count == 2 && fake.lines.isEmpty)
+        print("GitLab 조회, 토론, 승인 현황, 답글, 해결, 승인, 부분 실패, 올리지 않은 amend 통과")
+    }
+
+    // GitHub
+    static func github() async throws {
+        let fake = try Fake(), server = Integration(name:"GitHub",kind:.github,address:fake.address); var lab = try Lab()
+        lab.config.repository = RepositoryLink(integration:server.id,project:"lib/app"); let tip = lab.commit(lab.folder,"a.txt","a\n","커밋"), root = "/api/v3/repos/lib/app", path = root + "/pulls/5"
+        func user(_ name:String) -> [String:Any] { ["login":name] }
+        func note(_ id:Any,_ who:String,_ mine:Bool = false) -> [String:Any] { ["fullDatabaseId":id,"body":"글 \(id)","createdAt":"2026-12-01T10:00:00Z","viewerDidAuthor":mine,"diffHunk":"@@ -1,2 +1,3 @@\n one\n+two","author":user(who)] }
+        func thread(_ id:String,_ done:Bool,_ notes:[[String:Any]]) -> [String:Any] { ["id":id,"isResolved":done,"path":"a.txt","line":2,"originalLine":2,"diffSide":"RIGHT","viewerCanReply":true,"viewerCanResolve":!done,"viewerCanUnresolve":done,"comments":["nodes":notes]] }
+        func pull(_ threads:[[String:Any]],_ values:[String:Any] = [:],next:String? = nil) -> [String:Any] {
+            let row: [String:Any] = ["title":"작업 PR","state":"OPEN","isDraft":false,"url":fake.address + "/lib/app/pull/5","headRefOid":tip,"baseRefName":"main","reviewDecision":"REVIEW_REQUIRED","mergeable":"MERGEABLE","mergeStateStatus":"BLOCKED","viewerDidAuthor":false,"statusCheckRollup":["state":"SUCCESS"],
+                "reviewRequests":["nodes":[["requestedReviewer":["name":"lib-team"]]]],"latestOpinionatedReviews":["nodes":[["fullDatabaseId":"900","state":"APPROVED","author":user("kim")]]],
+                "comments":["totalCount":1,"nodes":[["id":"IC1","body":"전체 글","createdAt":"2026-12-01T09:00:00Z","viewerDidAuthor":false,"author":user("kim")]]],"reviews":["totalCount":1,"nodes":[["id":"RV1","body":"","submittedAt":"2026-12-01T09:00:00Z"]]],
+                "reviewThreads":["pageInfo":["hasNextPage":next != nil,"endCursor":next ?? NSNull()] as [String:Any],"nodes":threads]]
+            return ["data":["viewer":user("me"),"repository":["pullRequest":row.merging(values) { $1 }]]]
+        }
+        fake.on("GET \(root)/pulls?head=lib:orch/",[["number":5,"state":"open","base":["ref":"main"]]]); fake.on("GET \(root)/commits/",[[String:Any]]()); fake.on("GET \(path)/commits",[["sha":tip,"commit":["message":"커밋\n\n설명"]]])
+        fake.on("POST /api/graphql",pull([thread("T1",false,[note("77","kim"),note(78,"me",true)]),thread("T2",true,[note(80,"kim")])]))
+        var board = await load(lab,server); expect(board.error == nil && board.items.count == 1,board.error ?? "\(fake.lines)")
+        expect(fake.server.requests.allSatisfy { $0.localizedCaseInsensitiveContains("authorization: bearer " + token) } && fake.writes.count == 1 && (fake.writes[0].body["variables"] as? NSDictionary) == ["owner":"lib","name":"app","number":5])
+        var item = board.items[0]
+        expect(item.id == "#5" && item.drift == nil && item.commits.map(\.title) == ["커밋"] && item.meta == ["main에 merge 요청","리뷰어 kim, lib-team"] && item.rows.map(\.state) == ["승인 필요","통과","아직 불가"] && item.approved == false && item.review.isEmpty && item.web != nil)
+        expect(item.threads.map(\.id) == ["T1","IC1","T2"] && item.unresolved == 1 && item.threads[0].lines == [.init(number:1,text:"one"),.init(number:2,text:"two")] && item.threads[0].notes.map(\.who) == ["kim","나"] && !item.threads[1].canReply && item.threads[1].resolved == nil)
+
+        func send(_ action:ReviewAction) async -> ReviewFailure? { await failure { try await server.send(action,to:item,project:"lib/app",token:token) } }
+        fake.on("POST \(path)/comments/77/replies",["id":90],201); fake.on("POST /api/graphql",["data":["resolveReviewThread":["thread":["isResolved":true]]]]); fake.mark()
+        var result = await send(.reply(item.threads[0],"답",resolve:nil)); expect(result == nil); fake.wrote("POST \(path)/comments/77/replies",["body":"답"])
+        result = await send(.resolve(item.threads[0],true)); expect(result == nil && fake.writes[0].line == "POST /api/graphql" && (fake.writes[0].body["query"] as! String).contains("resolveReviewThread(input:{threadId:$id})") && (fake.writes[0].body["variables"] as? NSDictionary) == ["id":"T1"])
+        // GraphQL은 권한이 없어도 200을 반환한다.
+        fake.on("POST /api/graphql",["data":NSNull(),"errors":[["type":"FORBIDDEN","message":token]]]); fake.mark(); result = await send(.reply(item.threads[0],"답",resolve:true)); expect(result?.kind == .partial && fake.writes.count == 2)
+        result = await send(.resolve(item.threads[0],true)); expect(result?.kind == .refused && result!.message.contains("권한"))
+        fake.on("GET \(path)",["head":["sha":tip],"state":"open"]); fake.on("POST \(path)/reviews",["id":1]); fake.mark(); result = await send(.approve(true)); expect(result == nil); fake.wrote("POST \(path)/reviews",["commit_id":tip,"event":"APPROVE"])
+        fake.on("GET \(path)",["head":["sha":"ffff"],"state":"open"]); result = await send(.approve(true)); expect(result?.kind == .stale && fake.writes.isEmpty)
+        // 내가 승인한 PR, 내가 만든 PR, 여러 쪽의 스레드
+        fake.on("POST /api/graphql",pull([],["latestOpinionatedReviews":["nodes":[["fullDatabaseId":901,"state":"APPROVED","author":user("me")]]],"reviewDecision":"APPROVED","mergeStateStatus":"CLEAN"])); board = await load(lab,server); item = board.items[0]; expect(item.approved == true && item.review == "901" && item.short == 0 && item.rows.map(\.state) == ["승인됨","통과","가능"])
+        fake.on("PUT \(path)/reviews/901/dismissals",["id":901]); fake.mark(); result = await send(.approve(false)); expect(result == nil); fake.wrote("PUT \(path)/reviews/901/dismissals",["message":"승인 취소","event":"DISMISS"])
+        fake.on("POST /api/graphql",pull([thread("T9",false,[note(1,"kim")])],["viewerDidAuthor":true],next:"C1")); fake.mark(); board = await load(lab,server); expect(board.items[0].approved == nil && board.items[0].threads.count == 6 && fake.writes.count == 5 && !board.items[0].limits.isEmpty && (fake.writes[1].body["variables"] as? NSDictionary)?["after"] as? String == "C1")
+        fake.on("POST /api/graphql",["errors":[["type":"NOT_FOUND","message":token]]]); board = await load(lab,server); expect(board.error != nil && !board.error!.contains(token))
+        print("GitHub 조회, 스레드, 답글, 해결, 승인, 승인 취소 통과")
+    }
+
+    /// 실패해도 요청은 한 번만 보내고, 등록되었는지 알 수 없는 경우를 구분한다.
+    static func failures() async throws {
+        let fake = try Fake(), elsewhere = try Fake(), server = Integration(name:"GitLab",address:fake.address); var item = ReviewItem(id:"!7",title:"",state:.open); item.number = 7; item.head = "abcd"
+        let thread = ReviewThread(id:"a/../b?c",notes:[ReviewNote(id:"1",who:"a",date:nil,text:"",mine:false)],resolved:false), path = "/api/v4/projects/lib%2Fapp/merge_requests/7"
+        func send(_ action:ReviewAction,_ target:Integration? = nil) async -> ReviewFailure? { fake.mark(); return await failure { try await (target ?? server).send(action,to:item,project:"lib/app",token:token,timeout:0.6) } }
+        for (key,action) in [("POST",ReviewAction.reply(thread,"답",resolve:nil)),("PUT",.resolve(thread,true)),("POST",.approve(true))] {
+            let cases: [(MockServer.Reply?,ReviewFailure.Kind?)] = [
+                (nil,.unknown),(.init(status:0),.unknown),(.init(status:200,body:Data("<html>login</html>".utf8)),.unknown),(MockServer.json(["message":token],status:500),.unknown),(MockServer.json(["message":token],status:502),.unknown),
+                (.init(status:307,headers:["Location: \(elsewhere.address)/stolen"]),.refused),(.init(status:302,headers:["Location: \(elsewhere.address)/stolen"]),.refused),(MockServer.json(["message":token],status:401),.refused),(MockServer.json(["message":token],status:403),.refused),
+                (MockServer.json([:],status:404),.refused),(MockServer.json([:],status:400),.refused),(MockServer.json([:],status:429),.refused),(MockServer.json([:],status:409),.stale),(MockServer.json([:],status:201),nil)]
+            for (reply,kind) in cases {
+                fake.set(key + " /",reply); let result = await send(action)
+                expect(result?.kind == kind && fake.writes.count == 1 && fake.lines.count == 1,"\(key) \(reply?.status ?? -1): \(String(describing:result)) \(fake.lines)")
+            }
+        }
+        expect(elsewhere.server.requests.isEmpty)
+        fake.set("POST /",MockServer.json([:])); _ = await send(.reply(thread,"답",resolve:nil)); expect(fake.writes[0].line == "POST \(path)/discussions/a%2F..%2Fb%3Fc/notes",fake.writes[0].line)
+        // 연결하지 못한 요청은 전송되지 않은 것이 확실하다.
+        let closed = Integration(name:"GitLab",address:"http://127.0.0.1:1"), result = await send(.approve(true),closed); expect(result?.kind == .refused)
+        // 조회도 redirect를 따라가지 않는다.
+        fake.set("GET /",.init(status:302,headers:["Location: \(elsewhere.address)/stolen"])); do { _ = try await server.read("/user",token:token); expect(false) } catch { expect(elsewhere.server.requests.isEmpty) }
+        print("제한 시간, 연결 끊김, 권한 오류, redirect 차단, 재시도 없음 통과")
+    }
+
+    static func store() async throws {
+        let fake = try Fake(), server = Integration(name:"GitLab",address:fake.address); var lab = try Lab(); lab.config.repository = RepositoryLink(integration:server.id,project:"lib/app")
+        let tip = lab.commit(lab.folder,"a.txt","a\n","커밋"), path = "/api/v4/projects/lib%2Fapp/merge_requests/7", id = lab.story.workID!
+        func title(_ text:String,_ head:String? = nil) { fake.on("GET \(path)",["iid":7,"title":text,"state":"opened","target_branch":"main","sha":head ?? tip]) }
+        func notes(_ list:[(Int,String)]) { fake.on("GET \(path)/discussions",[["id":"d1","notes":list.enumerated().map { ["id":$0.offset,"author":["id":$0.element.0],"body":$0.element.1,"resolvable":true,"resolved":false] }]]) }
+        fake.on("GET /api/v4/user",["id":1]); fake.on("GET /api/v4/projects/lib%2Fapp/merge_requests?source_branch=",[["iid":7,"state":"opened"]]); fake.on("GET \(path)/commits",[["id":tip]]); title("첫 제목"); notes([(2,"질문")])
+        // 첫 번째 확인만 비밀 값을 읽는 곳에서 멈춰 두었다가 나중에 진행시킨다.
+        let gate = Gate(), store = ReviewStore(timeout:0.6) { _ in await gate.pass(); return token }
+        func check() async { await store.check(lab.story,config:lab.config,integrations:[server]) }
+        func basis() -> ReviewBoard.Basis { .init(lab.story,lab.config,[server]) }
+        expect(store.due(lab.story,basis())); await gate.arm(); let late = Task { await check() }
+        expect(!store.due(lab.story,basis()) && store.runs[id] != nil)
+        await check(); expect(store.boards[id]?.items.first?.title == "첫 제목" && store.runs[id] == nil && !store.due(lab.story,basis()))
+        title("늦은 제목"); await gate.open(); await late.value; expect(store.boards[id]?.items.first?.title == "첫 제목" && store.boards.count == 1)
+        var moved = lab.story; moved.mergeCheck = MergeCheck(state:.partial,target:"main",merged:1,total:2); expect(store.due(moved,.init(moved,lab.config,[server])))
+
+        // 고르거나 입력하기만 해서는 아무것도 보내지 않는다.
+        var item = store.boards[id]!.items[0], key = ReviewStore.key(id,item,"d1"); let thread = item.threads[0]
+        fake.mark(); store.drafts[key] = ReviewDraft(text:"답글"); store.picks[ReviewStore.pick(id,item)] = ["Code-Review":1]; expect(fake.lines.isEmpty)
+        // 실패하면 작성한 글이 남고, 거절된 경우에는 다시 보낼 수 있다.
+        fake.on("POST \(path)/discussions/d1/notes",[:],403); await reply(); expect(store.notices[key]?.kind == .refused && store.drafts[key]?.text == "답글" && store.sending == nil && fake.lines.count == 1)
+        // 응답이 없으면 다시 조회하기 전에는 보내지 않는다. 조회해서 등록된 것을 확인하면 작성란을 비운다.
+        fake.set("POST \(path)/discussions/d1/notes",nil); fake.mark(); await reply(); await reply(); expect(store.notices[key]?.kind == .unknown && store.drafts[key]?.text == "답글" && fake.writes.count == 1)
+        store.dismiss(key); expect(store.notices[key]?.kind == .unknown); store.drafts[key] = ReviewDraft(text:" 답글\n")
+        fake.on("GET \(path)",[:],500); await check(); expect(store.boards[id]?.error != nil && store.boards[id]?.items.first?.title == "첫 제목" && store.notices[key]?.kind == .unknown); fake.mark(); await reply(); expect(fake.lines.isEmpty)
+        title("첫 제목"); await check(); expect(store.notices[key] == nil && store.drafts[key] != nil)
+        fake.set("POST \(path)/discussions/d1/notes",.init(status:0)); await reply(); notes([(2,"질문"),(1,"답글")]); await check(); expect(store.notices[key] == nil && store.drafts[key] == nil && store.boards[id]?.items[0].threads[0].notes.count == 2)
+        // 전송하면 진행 중이던 확인을 버리고 다시 조회한다. 전송하는 동안에는 다른 내용을 보내지 않는다.
+        title("새 제목"); fake.mark(); await reply(); expect(store.drafts[key] == nil && store.notices.isEmpty && store.boards[id]?.items[0].title == "새 제목" && fake.writes.count == 1); title("늦은 제목"); await gate.open(); await old.value; expect(store.boards[id]?.items[0].title == "새 제목")
+        // 승인하기 전에 새 커밋이 올라오면 알리고 다시 조회한다. 전에 고른 점수는 새 커밋에 쓰지 않는다.
+        expect(store.notices[key]?.kind == .stale && store.boards[id]?.items[0].head == "ffff" && store.picks[ReviewStore.pick(id,item)] != nil); item = store.boards[id]!.items[0]; expect(store.picks[ReviewStore.pick(id,item)] == nil); await check(); expect(store.notices.isEmpty)
+        // 연동이 바뀐 뒤 실패하면 다른 서버에서 받은 내용을 남기지 않는다.
+        var next = server; next.address = "http://127.0.0.1:1"; await store.check(lab.story,config:lab.config,integrations:[next]); expect(store.boards[id]?.error != nil && store.boards[id]?.date == nil && store.boards[id]?.items.allSatisfy { $0.number == 0 } == true)
+        print("늦게 도착한 응답, 전송 잠금, 실패한 글 유지, 다시 조회, 새 패치 세트 통과")
+    }
+}
+#endif

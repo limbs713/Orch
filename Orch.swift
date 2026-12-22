@@ -270,6 +270,7 @@ struct Workspace: View {
     @State var stage = DiagramState()
     @State var pair = 0
     @State var mergeRun = MergeRun()
+    @State var reviews = ReviewStore()
     @State var folders = savedFolders(UserDefaults.standard.object(forKey:foldersKey))
     var body: some View {
         HStack(spacing:0) {
