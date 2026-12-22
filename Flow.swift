@@ -281,6 +281,7 @@ extension Feature {
         answers = saved; deferred = pending
         history.append("\(question)  ·  \(hold ? "보류" : value ?? cancellation)")
         // Going back keeps the design, so a changed decision must not be approved together with it.
+        if changed { invalidate(after:0) }
     }
     /// Held requirements whose holds are all answered after review continue as a separate feature.
     mutating func spinOff(number:Int) -> Feature? {
@@ -703,6 +704,31 @@ extension Feature {
             assert(x.step == 2 && x.completedTasks == nil && x.implementationNote == nil && !x.failed && x.analysisError == nil && x.repairCount == 0 && !x.hasNextResult)
         }
         built.step = 4; built.goBack(); assert(built.step == 4 && built.completedTasks == [0,1])
+        // A changed decision drops results even without a design level
+        var loose = Feature.samples[0]; loose.step = 0; loose.decisions = [AnalysisDecision(question:"복사한 목록의 이름은?",choices:["원래 이름","이름 뒤에 번호"],requirementIDs:["FR-01-01"])]
+        let naming = loose.questions[0]
+        loose.decide(naming.0,answer:naming.1[0]); loose.edits = [0:loose.plans[0]]; loose.completedTasks = [0]; loose.implementationNote = "commit"
+        loose.decide(naming.0,answer:naming.1[0]); assert(!loose.managed && loose.edits != nil && loose.completedTasks == [0])
+        loose.decide(naming.0,answer:naming.1[1]); assert(loose.edits == nil && loose.completedTasks == nil && loose.implementationNote == nil)
+        var stale = m; stale.step = 0; stale.designLevel = 0
+        assert(stale.edits?.isEmpty == false); stale.decide("정렬 기준은?",answer:"날짜"); assert(stale.edits == nil)
+        // Hand edits: a contract edit drops the function design, a function edit keeps it
+        let detail = #"{"details":[{"fr":"FR-01-01","function":"find()","calls":["a:b"],"storage":"s","result":"r","risk":"k","mitigation":"m"},{"fr":"FR-02-01","function":"sort()","calls":["a:b"],"storage":"s","result":"r","risk":"k","mitigation":"m"}]}"#
+        var hand = m; hand.step = 2; try hand.acceptDesign(detail,stage:2)
+        var contract = hand; contract.step = 1
+        var changedPlan = contract.plans[0]; changedPlan.auth = "관리자"
+        contract.saveEdit(changedPlan,at:0)
+        assert(contract.designLevel == 1 && contract.plans[0].auth == "관리자" && contract.plans.allSatisfy { $0.function.isEmpty })
+        changedPlan = hand.plans[0]; changedPlan.function = "search()"
+        hand.saveEdit(changedPlan,at:0)
+        assert(hand.designLevel == 2 && hand.plans.map(\.function) == ["search()","sort()"])
+        var demo = Feature.samples[0]; demo.completedTasks = [0]; demo.implementationNote = "commit"
+        demo.saveEdit(demo.plans[0],at:0); assert(!demo.managed && demo.completedTasks == nil && demo.implementationNote == nil && demo.edits?[0] != nil)
+        // Rewriting requirements drops the pending proposal and keeps the requests, like reanalysis
+        var drafting = m; drafting.step = 0
+        let requests = drafting.amendments
+        assert(drafting.proposal != nil); drafting.saveDraft([drafting.allRequirements[0]])
+        assert(drafting.proposal == nil && drafting.amendments == requests && drafting.requirements.count == 1 && drafting.designLevel == 0 && drafting.edits == nil)
         print("Analysis checks passed")
     }
 }

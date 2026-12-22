@@ -81,6 +81,7 @@ struct FeatureDocuments {
         let date = String(Date().ISO8601Format().prefix(10))
         let reqs = f.requirements
         let indices = f.requirementIndices
+        let units = f.managed && f.step < 2 ? [] : f.checks(4)
         let integration = f.step >= 1 ? f.checks(5) : []
         let system = f.checks(6)
         let listName = "\(slug)_testcase.md"

@@ -157,6 +157,21 @@ extension Feature {
             history.append("\(stages[stage]) 변경 · \(stages[(stage+1)...6].joined(separator:", ")) 단계를 다시 확인해야 합니다.")
         }
     }
+    /// Saves a hand edit before invalidating, so later designs carried by the editor are cleared as well.
+    mutating func saveEdit(_ updated:Plan, at i:Int) {
+        let old = plans[i], key = requirementIndices[i]
+        if managed { snapshot("설계 직접 수정 전") }
+        // Unmanaged features have no invalidation, so the implementation record is dropped here.
+        else { completedTasks = nil; implementationNote = nil }
+        if edits == nil { edits = [:] }
+        edits?[key] = updated.edited(from:old)
+        if managed { invalidate(after:step) }
+        history.append("\(stages[step]) · \(updated.name) 수정")
+    }
+        snapshot("요구사항 직접 수정 전"); invalidate(after:0); designLevel = 0
+        // A pending proposal addresses requirements by number, which this edit can shift.
+        history.append("요구사항과 사용자 시나리오 \(rows.count)건 작성")
+    }
     func designPrompt(_ stage:Int) -> String {
         let ids = requirementIndices.map { requirementID(at:$0) }
         let schema = stage == 1 ? #"""
