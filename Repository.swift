@@ -424,6 +424,8 @@ enum Repository {
                 base = local.base
                 // 이전에 확인한 커밋 수. 모두 merge됐거나 브랜치가 그대로일 때만 지금도 유효하다.
                 let prior = story.mergeCheck.flatMap { $0.total > 0 && ($0.merged == $0.total || $0.tip == local.tip) ? $0 : nil }, merged = prior?.merged ?? 0, total = prior?.total ?? 0
+                // 이전 커밋 수를 유지할 때는 그 수를 확인한 때의 브랜치와 대상 브랜치도 유지한다.
+                if let first = local.files.first { finish(.dirty,story.mergeCheck?.target ?? "",merged:merged,total:total,note:first + (local.files.count > 1 ? " 외 \(local.files.count-1)개" : ""),seen:story.mergeCheck?.seen,tip:prior?.tip); continue }
                 if let base = local.base, try lines(local.root,["rev-list","--max-count=1",local.tip,"--not",base,"--"]).isEmpty { finish(.empty); continue }
                 guard safe(info.target), info.target != "orch/\(id)" else { throw PaneError("대상 브랜치를 정하지 못했습니다. 프로젝트 설정의 저장소 탭에서 지정해 주세요.") }
                     }
@@ -433,6 +435,12 @@ enum Repository {
                 let history = local.history()
                 if unrecorded {
                     // reflog가 만료됐거나 서버의 브랜치에 맞춘 스토리. 이전에 확인한 커밋이 있으면 그 커밋이 merge된 것이다.
+                    // 브랜치가 바뀌었으면 대상 브랜치가 같고, 그때 비교한 커밋이 지금도 대상 브랜치에 있어야 한다.
+                    let last = story.mergeCheck
+                    let valid = try last?.tip == local.tip || last?.target == info.target && (last?.seen ?? "").split(separator:",").map(String.init).allSatisfy { sha in
+                        try commit(local.root,sha) != nil && lines(local.root,["rev-list","--max-count=1",sha,"--not"] + targets + ["--"]).isEmpty
+                    }
+                    if total > 0, valid { finish(.merged,info.target,merged:total,total:total,seen:seen) }
                     continue
                 }
                 let asked = asks && !pending.isEmpty
@@ -492,9 +500,19 @@ extension Workspace {
     }
     /// 7단계의 merge 확인 결과
     @ViewBuilder var mergeStatus: some View {
+        if f.workPath != nil && connected && f.mergeCheck?.state != .failed {
             let check = f.mergeCheck, text = check?.summary ?? "merge 상태를 아직 확인하지 않았습니다."
             VStack(alignment:.leading,spacing:3) {
+                Text(text).lineLimit(2).foregroundStyle([.dirty,.partial].contains(check?.state) ? amber : ink)
                 if let check { Text(check.checkedAt).font(.caption).foregroundStyle(.secondary) }
+        }
+    }
+    @ViewBuilder var mergeFailure: some View {
+        if f.workPath != nil && connected, let check = f.mergeCheck, check.state == .failed {
+            VStack(alignment:.leading,spacing:3) {
+                Text(check.summary).foregroundStyle(.red).fixedSize(horizontal:false,vertical:true)
+                Text(check.checkedAt).font(.caption).foregroundStyle(.secondary)
+            }
         }
     }
     @ViewBuilder var mergeActions: some View {
@@ -1177,6 +1195,15 @@ private func preconditionFailure(line:UInt = #line) -> Never { precondition(fals
             Lab.git(lab.folder,["reflog","expire","--expire=all","--all"]); let moved = lab.remote.appendingPathExtension("moved"); try FileManager.default.moveItem(at:lab.remote,to:moved); await lab.apply(); expect(lab.story.mergeCheck,.failed); try FileManager.default.moveItem(at:moved,to:lab.remote)
             lab.write(lab.folder,"n.txt","n"); await lab.apply(); expect(lab.story.mergeCheck,.dirty); try FileManager.default.removeItem(at:lab.folder.appendingPathComponent("n.txt")); await lab.apply(); expect(lab.story.mergeCheck,.merged,1,1)
         }),
+        ("7e 대상 브랜치를 바꾸고 맞춤",{ try await gone(renamed:true) }),
+        ("7f 강제로 되돌린 대상 브랜치에 맞춤",{ try await gone(renamed:false) }),
+        ("7g 대상을 바꾸고 맞춘 뒤 미커밋 변경을 거침",{ try await gone(renamed:true,dirty:true) }),
+        ("7h 되돌린 대상에 맞춘 뒤 미커밋 변경을 거침",{ try await gone(renamed:false,dirty:true) }),
+        ("7i 서버의 상태로 merge를 확인한 뒤 맞춤",{
+            var lab = try Lab(); let server = try MockServer { _,_ in MockServer.json([["state":"merged","target_branch":"main"]]) }, item = Integration(name:"L",address:"http://127.0.0.1:\(server.port)"); lab.config.repository = RepositoryLink(integration:item.id,project:"g/p")
+            lab.commit(lab.folder,"a.txt","a\n"); lab.commit(lab.remote,"a.txt","edited\n"); lab.story.step = 6; lab.story.accept(await lab.run([item],20,{ _ in "tok" })!); expect(lab.story.mergeCheck,.merged,1,1); precondition(lab.story.mergeCheck?.seen == nil)
+            Lab.git(lab.folder,["fetch","-q","origin"]); Lab.git(lab.folder,["reset","-q","--hard","origin/main"]); lab.story.step = 7; lab.story.accept(await lab.run([item],20,{ _ in "tok" })!); expect(lab.story.mergeCheck,.merged,1,1)
+        }),
         ("8a 파일 이름을 바꾼 스토리의 squash",{
             let lab = try Lab(); lab.commit(lab.folder,"a.txt","a\n"); Lab.git(lab.folder,["mv","a.txt","b.txt"]); Lab.git(lab.folder,["commit","-qm","rename"]); expect(await lab.check(),.unmerged,0,2)
             lab.push(); lab.commit(lab.remote,"o.txt","o\n"); lab.squash(); expect(await lab.check(),.merged,2,2)
@@ -1224,6 +1251,15 @@ private func preconditionFailure(line:UInt = #line) -> Never { precondition(fals
             lab.story.accept(await lab.run([item],20,{ _ in "tok" })!); expect(lab.story.mergeCheck,.merged,2,99); precondition(server.requests.count == count)
         }),
     ]
+    /// merge를 확인한 뒤, 스토리의 변경이 없는 대상 브랜치에 맞춘 경우
+    static func gone(renamed:Bool,dirty:Bool = false,line:UInt = #line) async throws {
+        var lab = try Lab(); lab.commit(lab.folder,"a.txt","a\n"); lab.push(); if renamed { Lab.git(lab.remote,["checkout","-q","-b","dev"]); lab.config.repository = RepositoryLink(target:"dev") }
+        Lab.git(lab.remote,["merge","-q","--ff-only","story"]); lab.story.step = 6; await lab.apply(); expect(lab.story.mergeCheck,.merged,1,1)
+        if renamed { Lab.git(lab.remote,["checkout","-q","main"]); lab.config.repository = nil } else { Lab.git(lab.remote,["reset","-q","--hard","HEAD~1"]) }
+        lab.commit(lab.remote,"o.txt","o\n"); Lab.git(lab.folder,["fetch","-q","origin"]); Lab.git(lab.folder,["reset","-q","--hard","origin/main"]); precondition(!FileManager.default.fileExists(atPath:lab.folder.appendingPathComponent("a.txt").path))
+        if dirty { lab.write(lab.folder,"n.txt","n"); await lab.apply(); expect(lab.story.mergeCheck,.dirty); try FileManager.default.removeItem(at:lab.folder.appendingPathComponent("n.txt")) }
+        lab.story.step = 7; await lab.apply(); expect(lab.story.mergeCheck,.empty,0,0,line:line); precondition(lab.story.folder == .active)
+    }
     /// 변경 내역, 파일 목록, 함수 확인, 에이전트에게 주는 자료가 모두 같은 파일을 가리키는지
     static func same(_ lab:Lab,_ files:[String],missing:[String],line:UInt = #line) throws {
         let base = lab.story.baseCommit, found = Set(Worktree.changedFiles(lab.folder,base:base)).filter { FileManager.default.fileExists(atPath:lab.folder.appendingPathComponent($0).path) }, text = try Worktree.diff(lab.folder,base:base)

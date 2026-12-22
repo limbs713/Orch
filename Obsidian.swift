@@ -341,6 +341,7 @@ extension Workspace {
                         Text("Obsidian 저장 실패").bold().lineLimit(1)
                         Text(verbatim:error).font(.callout).lineLimit(2)
                     }.foregroundStyle(.red).help(error)
+                    Spacer()
                     Button("다시 저장") { archive(id) }.buttonStyle(OrchButton()).fixedSize()
                 }
             } else if vaultLink != nil && ProjectConfig.load(f.project).vaultFolder != nil {   // 폴더를 지정하기 전에 완료한 스토리
