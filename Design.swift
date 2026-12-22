@@ -114,6 +114,21 @@ extension Plan {
     }
 }
 
+/// 하위 필드를 소속된 객체 바로 뒤로 모으고 깊이를 매깁니다. 목록에 부모가 없으면 전체 이름으로 최상위에 둡니다.
+func paramTree(_ items:[APIParam]) -> [(item:APIParam,depth:Int,label:String)] {
+    func parent(_ key:String) -> String? {
+        var parts = key.components(separatedBy:".")
+        while parts.count > 1 { parts.removeLast(); let name = parts.joined(separator:"."); if keys.contains(name) { return name } }
+        return nil
+    }
+    func walk(_ owner:String?,_ depth:Int) -> [(item:APIParam,depth:Int,label:String)] {
+        items.indices.filter { parent(keys[$0]) == owner }.flatMap { i in
+            [(items[i],depth,owner.map { String(keys[i].dropFirst($0.count + 1)) } ?? items[i].name)] + (keys.firstIndex(of:keys[i]) == i ? walk(keys[i],depth + 1) : [])
+        }
+    }
+    return walk(nil,0)
+}
+
 func sentences(_ text:String) -> [String] {
 }
 
