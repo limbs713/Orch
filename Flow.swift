@@ -67,6 +67,7 @@ struct Feature: Codable {
     var technical: [QualityRequirement]?
     var outOfScope: [QualityRequirement]?
     var apiCommon: APICommon?
+    var apiObjects: [APIObject]?
     var decisions: [AnalysisDecision]?
     var implementationNote: String?
     var completedTasks: Set<Int>?

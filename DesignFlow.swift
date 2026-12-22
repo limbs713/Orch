@@ -63,11 +63,41 @@ struct DesignVersion: Codable {
 
 private struct ContractOutput: Decodable {
     struct Contract: Decodable {
+        struct Response: Decodable { let status:Int; let condition, body:String; let object: Lossy<String>?; let fields: Lossy<[Lossy<APIParam>]>? }
         let fr, endpoint, input, auth, model:String
         let responses:[Response]
+        let params: Lossy<[Lossy<APIParam>]>?
+        let summary, caution: Lossy<String>?
     }
     let architecture: ArchitectureData
     let common: Lossy<APICommon>?
+    let objects: Lossy<[Lossy<APIObject>]>?
+}
+/// 앞뒤 공백을 지우고 빈 값은 nil로 바꿉니다. 이름과 값은 화면에서 백틱을 붙이므로 에이전트가 붙인 백틱을 뗍니다.
+private func clean(_ text:String?,code:Bool = false) -> String? {
+    text?.trimmingCharacters(in:code ? .whitespacesAndNewlines.union(CharacterSet(charactersIn:"`")) : .whitespacesAndNewlines).nonEmpty
+}
+private func clean(_ items:[APIParam]?) -> [APIParam]? {
+    let rows = (items ?? []).compactMap { item -> APIParam? in
+        guard let name = clean(item.name,code:true) else { return nil }
+        let values = (item.values ?? []).compactMap { v in clean(v.value,code:true).map { APIParam.Value(value:$0,meaning:clean(v.meaning)) } }
+        return APIParam(name:name.hasPrefix("[].") ? String(name.dropFirst(3)) : name,location:clean(item.location),type:clean(item.type),description:clean(item.description),required:item.required,
+                        constraint:clean(item.constraint),requiredWhen:clean(item.requiredWhen),values:values.isEmpty ? nil : values)
+    }
+    return rows.isEmpty ? nil : rows
+}
+private extension Plan {
+    /// 템플릿 값이 있는 설계만 다음 단계의 자료와 버전 비교에 설명을 덧붙입니다.
+    var explanation: [String] {
+        guard templated else { return [] }
+        var lines = [summary,caution.map { "주의: " + $0 }].compactMap { $0 }
+        for item in params ?? [] { lines.append(item.place + " " + item.line) }
+        for r in responses {
+            if let object = r.object { lines.append("\(r.status) 응답 객체: " + object) }
+            for item in r.fields ?? [] { lines.append("\(r.status) 응답 필드 " + item.line) }
+        }
+        return lines
+    }
 }
 private struct DetailOutput: Decodable {
     struct Detail: Decodable {
@@ -101,6 +131,7 @@ extension Feature {
                 fields[id + " · 예외 처리"] = p.risk + "\n" + p.mitigation
             }
         }
+        for o in commonObjects { fields["공통 객체 · " + o.name] = ([o.description].compactMap { $0 } + o.fields.map(\.line)).joined(separator:"\n") }
         return fields
     }
     mutating func snapshot(_ label:String) {
@@ -112,6 +143,7 @@ extension Feature {
     mutating func invalidate(after stage:Int) {
         guard (0...2).contains(stage) else { return }
         let affected = (designLevel ?? 0) > stage || completedTasks?.isEmpty == false || results?.isEmpty == false || step > stage
+        if stage == 0 { edits = nil; architectureData = nil; apiCommon = nil; apiObjects = nil }
         if stage == 1 {
             edits = edits?.mapValues { p in
                 var contract = p
@@ -128,6 +160,10 @@ extension Feature {
     func designPrompt(_ stage:Int) -> String {
         let ids = requirementIndices.map { requirementID(at:$0) }
         let schema = stage == 1 ? #"""
+        {"architecture":{"components":[{"name":"화면","role":"작업 요청","kind":"화면","source":"src/pages/ItemPage.tsx"},{"name":"서비스","role":"처리","kind":"서비스","source":"신규"}],"links":[{"from":"화면","to":"서비스","action":"요청 전달","endpoints":["POST /items"]}]},"contracts":[{"fr":"FR-01-01","endpoint":"POST /items","input":"{}","summary":"새 항목을 등록합니다.","caution":"보관된 목록에는 등록할 수 없습니다.","auth":"허용 대상","model":"데이터 제약","params":[{"name":"title","in":"body","type":"string","required":true,"description":"항목의 제목입니다.","constraint":"길이는 1자 이상 100자 이하입니다."},{"name":"type","in":"body","type":"string","description":"항목의 종류입니다.","values":[{"value":"TASK","meaning":"할 일"},{"value":"NOTE","meaning":"메모"}]},{"name":"dueDate","in":"body","type":"string","description":"할 일을 마칠 날짜입니다.","constraint":"`yyyy-MM-dd` 형식입니다.","requiredWhen":"`type`이 `TASK`일 때만 필수입니다."}],"responses":[{"status":201,"condition":"등록 성공","body":"{}","object":"Item"},{"status":400,"condition":"필수 값 누락","body":"{}"}]}],"objects":[{"name":"Item","description":"등록된 항목의 정보를 담은 객체입니다.","fields":[{"name":"id","type":"string","description":"항목의 고유 ID입니다."}]}],"common":{"headers":"공통 요청 헤더","version":"API 버전 규칙"}}
+        실제 구성 요소와 역할, 상호 호출을 C4 컴포넌트 수준으로 표현하세요. 모든 구성 요소를 이름으로 연결하세요. 구성 요소마다 kind(화면, API, 서비스, 저장소, 외부 시스템 중 하나)와 source(작업 공간에서 확인한 실제 파일 경로나 모듈 이름, 확인하지 못했거나 새로 만들면 "신규")를 적고, 연결마다 관련된 API의 endpoint를 endpoints에 contracts의 endpoint 값 그대로 적으세요(없으면 생략). 각 API에 성공과 오류 응답을 모두 넣으세요. input과 body는 유효한 JSON을 문자열로 인코딩하고, 204·205의 body만 빈 문자열로 작성하세요. input은 {"path":{},"query":{},"body":{}}처럼 위치별로 묶고 쓰지 않는 위치는 생략하세요. common에는 작업 공간이나 요구사항에서 확인한 공통 요청 헤더와 API 버전 규칙만 문자열로 적고, 확인하지 못한 값은 지어내지 말고 생략하세요. contracts마다 params에 경로·쿼리·본문 파라미터를 모두 적으세요. in은 path, query, header, body 중 하나이고, 중첩 필드의 name은 card.number처럼 점으로 연결하고 소속된 객체(card)도 함께 적으세요.
+        설명은 다음 칸에 나누어 적고 모든 문장을 "~입니다" 또는 "~합니다"로 끝내세요. summary는 무엇을 하는 API인지 1~2문장으로 적고, caution은 호출하기 전에 꼭 알아야 할 제한이 있을 때만 적으세요. 파라미터와 응답 필드의 description에는 의미만 한두 문장(각 60자 안팎)으로 적으세요. 길이·범위·형식은 constraint에, 가능한 값은 values에 value(문자열)와 meaning(짧은 명사)으로, 특정 조건에서만 필수이면 그 조건은 requiredWhen에 분리하세요. summary, caution, description, constraint, requiredWhen 안의 코드 값과 필드 이름은 백틱(`)으로 감싸세요.
+        본문이 있는 성공 응답마다 fields에 params와 같은 형식(in과 required 제외)으로 응답 필드를 적으세요. 본문이 배열이면 항목 하나의 필드를 적으세요. 두 개 이상의 API가 같은 구조를 돌려주면 objects에 한 번만 정의하고, 응답에는 fields 대신 object에 그 이름만 적으세요. 객체를 목록으로 감싸 돌려주면 object와 함께 감싼 필드(items, nextCursor 등)만 fields에 적으세요. 확인하지 못한 값은 지어내지 말고 생략하세요.
         """# : #"""
         """#
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
@@ -146,6 +182,7 @@ extension Feature {
         guard stage == step, !reqs.isEmpty, (1...2).contains(stage) else { throw InvalidDesign() }
         let indices = requirementIndices
         var updated = [Int:Plan]()
+        var graph = architectureData, common = apiCommon, objects = apiObjects
         if stage == 1 {
             guard let result = try? JSONDecoder().decode(ContractOutput.self,from:data), result.contracts.count == reqs.count else { throw InvalidDesign() }
             let architecture = result.architecture
@@ -155,15 +192,25 @@ extension Feature {
             graph = architecture
             let headers = result.common?.value?.headers?.trimmingCharacters(in:.whitespacesAndNewlines).nonEmpty, version = result.common?.value?.version?.trimmingCharacters(in:.whitespacesAndNewlines).nonEmpty
             common = headers == nil && version == nil ? nil : APICommon(headers:headers,version:version)
+            objects = (result.objects?.value ?? []).reduce(into:[APIObject]()) { list, row in
+                guard let o = row.value, let name = clean(o.name,code:true), let fields = clean(o.fields), !list.contains(where:{ $0.name == name }) else { return }
+                list.append(APIObject(name:name,description:clean(o.description),fields:fields))
+            }
+            let known = Set(objects?.map(\.name) ?? [])
                 let parts = c.endpoint.split(separator:" ")
                       parts[1].hasPrefix("/"), !parts[1].contains(where: \.isWhitespace), present(c.model), present(c.auth), APIResponse.pretty(c.input) != nil else { throw InvalidDesign() }
                 let responses = try c.responses.map { r -> APIResponse in
                     let noBody = [204,205].contains(r.status)
                     guard (APIResponse.successes + APIResponse.failures).contains(r.status), present(r.condition),
                           noBody ? r.body.isEmpty : APIResponse.pretty(r.body) != nil else { throw InvalidDesign() }
+                    var response = APIResponse(status:r.status,condition:r.condition,body:APIResponse.pretty(r.body) ?? "")
+                    if response.success && !noBody { response.object = clean(r.object?.value,code:true).flatMap { known.contains($0) ? $0 : nil }; response.fields = clean(r.fields?.value?.compactMap(\.value)) }
+                    return response
                 }
                 guard let success = responses.first(where: \.success), responses.contains(where:{ !$0.success }) else { throw InvalidDesign() }
                 var p = Plan(reqs[i].name,c.endpoint,c.input,success.summary,c.auth,c.model,"",invalid:"",missing:"",risk:"",mitigation:"")
+                p.customResponses = responses; p.errors = responses.filter { !$0.success }.map(\.summary); p.params = clean(c.params?.value?.compactMap(\.value))
+                p.summary = clean(c.summary?.value); p.caution = clean(c.caution?.value)
                 updated[indices[i]] = p
             }
         } else {
@@ -175,6 +222,7 @@ extension Feature {
             }
         }
         invalidate(after:stage)
+        edits = updated; architectureData = graph; apiCommon = common; apiObjects = objects?.isEmpty == false ? objects : nil; designLevel = stage
         history.append("Architect · \(stages[stage]) \(updated.count)건 작성 완료")
         snapshot("\(stages[stage]) 작성")
     }

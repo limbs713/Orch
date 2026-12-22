@@ -2,8 +2,12 @@ import SwiftUI
 
 struct FMEA: Codable { var symptom, cause, severity: String? }
 struct APIParam: Codable {
+    struct Value: Codable { var value: String; var meaning: String? }
     var name: String; var location, type, description: String?; var required: Bool?
+    var constraint, requiredWhen: String?; var values: [Value]?
+    enum CodingKeys: String, CodingKey { case name, location = "in", type, description, required, constraint, requiredWhen, values }
 }
+struct APIObject: Codable { var name: String; var description: String?; var fields: [APIParam] }
 struct Plan: Codable {
     var name, endpoint, input, output, auth, model, function, risk, mitigation: String
     var errors: [String]
@@ -11,6 +15,7 @@ struct Plan: Codable {
     var customResponses: [APIResponse]?
     var fmea: FMEA?
     var params: [APIParam]?
+    var summary, caution: String?
 
     init(_ name:String, _ endpoint:String, _ input:String, _ output:String, _ auth:String,
          _ model:String, _ function:String, invalid:String, missing:String, risk:String, mitigation:String) {
@@ -31,6 +36,12 @@ struct FunctionDetail: Codable {
 }
 
 extension Plan {
+    func edited(from old:Plan) -> Plan {
+        var p = self; if risk != old.risk || mitigation != old.mitigation { p.fmea = nil }; if input != old.input { p.params = nil }
+        p.summary = summary?.trimmingCharacters(in:.whitespacesAndNewlines).nonEmpty; p.caution = caution?.trimmingCharacters(in:.whitespacesAndNewlines).nonEmpty
+        p.customResponses = customResponses?.map { r in var r = r; if old.responses.contains(where:{ $0.id == r.id && $0.body != r.body }) { r.object = nil; r.fields = nil }; return r }
+        return p
+    }
     var detail: FunctionDetail {
         if let customDetail { return customDetail }
         switch function.prefix(while: { $0 != "(" }) {
@@ -54,6 +65,8 @@ struct APIResponse: Codable, Identifiable {
     var status: Int
     var condition: String
     var body: String
+    var object: String?
+    var fields: [APIParam]?
     var success: Bool { status / 100 == 2 }
     var noBody: Bool { status == 204 || status == 205 }
     var code: String {
@@ -110,12 +123,85 @@ extension Plan {
         }
         return blocks
     }
+    /// 본문만 있는 예시를 {"body":{…}}로 감싼 경우 안쪽이 실제 본문입니다. body라는 필드를 설명한 API는 그대로 둡니다.
+    var unwrapped: Plan {
+        guard params?.contains(where:{ $0.key.components(separatedBy:".")[0] == "body" }) != true, let object = (try? JSONSerialization.jsonObject(with:Data(input.utf8))) as? [String:Any], object.count == 1,
+              let body = object["body"] as? [String:Any], let data = try? JSONSerialization.data(withJSONObject:body) else { return self }
+        var p = self; p.input = String(decoding:data,as:UTF8.self); return p
+    }
+    /// 설명한 파라미터 뒤에 요청 예시에만 있는 키를 이름과 타입만으로 덧붙입니다.
     var parameters: [APIParam] {
+        let blocks = unwrapped.requestBlocks, described = params ?? []
+        // 위치별로 묶지 않은 예시는 위치를 알 수 없으므로 이름만 비교한다.
+        let located = blocks.count > 1 || blocks.first?.0 != "요청 본문"
+        return described + blocks.flatMap { title,text -> [APIParam] in
+            guard let location = ["경로 매개변수":"path","쿼리 매개변수":"query","요청 헤더":"header","요청 본문":"body"][title] else { return [] }
+    }
+    /// 설명 템플릿의 값이 하나라도 있는 설계인지 확인합니다. 없으면 버전 비교와 내보낸 문서가 예전과 같아야 합니다.
+    var templated: Bool {
+        summary != nil || caution != nil || params?.contains { $0.constraint != nil || $0.requiredWhen != nil || $0.values != nil } == true || customResponses?.contains { $0.object != nil || $0.fields != nil } == true
+    }
+}
+
+extension APIParam {
+    /// 덧붙인 설명의 형식이 틀려도 이름과 의미는 남깁니다.
+    init(from decoder:Decoder) throws {
+        let c = try decoder.container(keyedBy:CodingKeys.self)
+        self.init(name:try c.decode(String.self,forKey:.name),location:try c.decodeIfPresent(String.self,forKey:.location),type:try c.decodeIfPresent(String.self,forKey:.type),
+                  description:try c.decodeIfPresent(String.self,forKey:.description),required:try c.decodeIfPresent(Bool.self,forKey:.required),
+                  constraint:try? c.decode(String.self,forKey:.constraint),requiredWhen:try? c.decode(String.self,forKey:.requiredWhen),values:try? c.decode([Value].self,forKey:.values))
+    }
+    var key: String { name.replacingOccurrences(of:"[]",with:"") }
+    var place: String { let l = (location ?? "").lowercased(); return l.hasPrefix("header") ? "header" : ["path","query"].contains(l) ? l : "body" }
+    var line: String {
+        let mark = [type,required == true && requiredWhen == nil ? "필수" : nil].compactMap { $0 }.joined(separator:", ").nonEmpty.map { "(\($0))" } ?? ""
+        return name + mark + ([description,choices,requiredWhen,constraint].compactMap { $0?.nonEmpty }.joined(separator:" ").nonEmpty.map { ": " + $0 } ?? "")
+    }
+    var choices: String? {
+        guard let values, !values.isEmpty else { return nil }
+        return values.map { "`\($0.value)`" + ($0.meaning.map { "(\($0))" } ?? "") }.joined(separator:", ") + (values.count == 1 ? "만 가능합니다." : " 중 하나입니다.")
+    }
+}
+
+/// JSON 예시의 키로 이름과 타입만 유도합니다. 객체와 객체 배열은 안쪽 필드까지 내려갑니다.
+func exampleParams(_ value:Any?,location:String? = nil,prefix:String = "") -> [APIParam] {
+    func kind(_ v:Any) -> String? {
+        if v is String { return "string" }; if v is [String:Any] { return "object" }; if v is [Any] { return "array" }
+        return (v as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() ? "boolean" : "number" }
+    }
+    guard let object = value as? [String:Any] ?? (value as? [Any])?.first as? [String:Any] else { return [] }
+    return object.keys.sorted().flatMap { [APIParam(name:prefix + $0,location:location,type:kind(object[$0]!))] + exampleParams(object[$0],location:location,prefix:prefix + $0 + ".") }
+}
+
+extension APIResponse {
+    /// 응답 본문을 설명하는 문장과 필드입니다. 공통 객체가 설명하는 필드는 목록에서 빼고, 객체가 들어 있는 위치를 예시에서 찾아 문장으로 알려 줍니다.
+    func explained(_ objects:[APIObject]) -> (intro:String?,object:APIObject?,fields:[APIParam]) {
+        let root = try? JSONSerialization.jsonObject(with:Data(body.utf8)), example = exampleParams(root), described = fields ?? []
+        let all = described + example.filter { item in !described.contains { $0.key == item.key } }
+        guard let found = objects.first(where:{ $0.name == object }) else { return (root is [Any] && !all.isEmpty ? "성공하면 아래 필드를 가진 항목의 배열이 돌아옵니다." : nil,nil,all) }
+        let own = Set(found.fields.map(\.key))
+        func covered(_ item:APIParam,_ prefix:String) -> Bool { item.key.hasPrefix(prefix) && own.contains(String(item.key.dropFirst(prefix.count))) }
+        func hits(_ prefix:String) -> Int { example.filter { covered($0,prefix) }.count }
+        let prefix = ([""] + example.filter { $0.type == "object" || $0.type == "array" }.map { $0.key + "." }).max { hits($0) < hits($1) } ?? ""
+        let holder = example.first { $0.key + "." == prefix }, name = "`\(found.name)` 객체"
+        let intro = holder.map { $0.type == "array" ? "`\($0.key)` 배열에 \(name)가 담겨 돌아옵니다." : "`\($0.key)`에 \(name)가 담겨 돌아옵니다." } ?? (root is [Any] ? "\(name)가 담긴 배열이 돌아옵니다." : "\(name)가 돌아옵니다.")
+        return ("성공하면 " + intro,found,all.filter { !covered($0,prefix) })
+    }
+}
+
+extension Feature {
+    /// 응답 본문을 고쳐서 아무 데서도 쓰지 않게 된 객체는 뺍니다. 다른 필드의 타입으로만 쓰는 객체는 남깁니다.
+    var commonObjects: [APIObject] {
+        guard let apiObjects else { return [] }
+        let used = plans.flatMap { $0.responses.compactMap(\.object) }
+        let fields = plans.flatMap { p in (p.params ?? []) + p.responses.flatMap { $0.fields ?? [] } } + apiObjects.flatMap(\.fields), types = fields.compactMap(\.type)
+        return apiObjects.filter { o in used.contains(o.name) || types.contains { $0.contains(o.name) } }
     }
 }
 
 /// 하위 필드를 소속된 객체 바로 뒤로 모으고 깊이를 매깁니다. 목록에 부모가 없으면 전체 이름으로 최상위에 둡니다.
 func paramTree(_ items:[APIParam]) -> [(item:APIParam,depth:Int,label:String)] {
+    let keys = items.map(\.key)
     func parent(_ key:String) -> String? {
         var parts = key.components(separatedBy:".")
         while parts.count > 1 { parts.removeLast(); let name = parts.joined(separator:"."); if keys.contains(name) { return name } }
@@ -421,19 +507,55 @@ extension Workspace {
     }
 
         return VStack(alignment:.leading,spacing:32) {
+            if p.summary != nil || p.caution != nil {
+                VStack(alignment:.leading,spacing:16) {
+                    if let summary = p.summary { specText(summary) }
+                    if let caution = p.caution { cautionBox(caution) }
+                }
+            }
             VStack(alignment:.leading,spacing:20) {
                 designField("인증·권한",p.auth)
+                designField("데이터와 제약 조건",p.model)
                 ForEach(notes.indices,id:\.self) { designField(notes[$0].0,notes[$0].1) }
             }
     private func specTitle(_ text:String) -> some View { Text(text).font(.system(size:15,weight:.bold)) }
+    private func specText(_ text:String) -> some View { Text(codeText(text)).lineSpacing(5).fixedSize(horizontal:false,vertical:true) }
+    private func cautionBox(_ text:String) -> some View {
+        HStack(spacing:0) {
+            Image(systemName:"exclamationmark.circle").font(.system(size:16)).foregroundStyle(amber).frame(width:46).frame(maxHeight:.infinity).background(amber.opacity(0.1)).accessibilityLabel("주의")
+            specText(text).padding(.horizontal,16).padding(.vertical,14).frame(maxWidth:.infinity,alignment:.leading)
+        }.fixedSize(horizontal:false,vertical:true).clipShape(RoundedRectangle(cornerRadius:9)).overlay(RoundedRectangle(cornerRadius:9).strokeBorder(amber.opacity(0.6)))
+    }
 
     private func paramList(_ params:[APIParam]) -> some View {
         VStack(alignment:.leading,spacing:28) {
             if params.isEmpty { Text("요청 파라미터 없음").foregroundStyle(.secondary) }
             ForEach([("path","Path 파라미터"),("query","Query 파라미터"),("header","Header 파라미터"),("body","Request Body 파라미터")],id:\.0) { location, title in
+                let items = params.filter { $0.place == location }
+            }
+        }
+    }
+    /// 요청 파라미터, 응답 필드, 공통 객체가 모두 이 목록을 씁니다. 순서는 의미, 가능한 값, 조건부 필수, 제약입니다.
+    private func fieldList(_ fields:[APIParam],required:Bool = false) -> some View {
+        let items = paramTree(fields)
+        return VStack(alignment:.leading,spacing:0) {
+            ForEach(items.indices,id:\.self) { k in
+                if depth == 0 { Divider() }
+                HStack(alignment:.top,spacing:8) {
+                if depth > 0 { Path { $0.move(to:CGPoint(x:1,y:0)); $0.addLine(to:CGPoint(x:1,y:9)); $0.addLine(to:CGPoint(x:10,y:9)) }.stroke(ink.opacity(0.35),lineWidth:1.5).frame(width:11,height:12).accessibilityHidden(true) }
+                    HStack(spacing:7) {
+                        Text(verbatim:items[k].label).bold()
+                        if required && item.required == true && item.requiredWhen == nil { Text("필수").foregroundStyle(.red); Text("·").foregroundStyle(.secondary) }
+                        if let type = item.type { Text(verbatim:type).foregroundStyle(green) }
+                    }
+                    ForEach([item.description,item.choices,required ? item.requiredWhen : nil,item.constraint].enumerated().filter { $0.element?.isEmpty == false },id:\.offset) { row, note in
                     }
                 }
             }
+        }
+    }
+    @ViewBuilder private func objectList(_ objects:[APIObject]) -> some View {
+        if !objects.isEmpty {
         }
     }
 
@@ -446,9 +568,23 @@ extension Workspace {
                         Text((success ? "성공" : "실패") + " \(indices.count)").font(.callout.bold()).foregroundStyle(color)
                             let response = entries[j]
                             let heading = HStack(spacing:10) { badge(APIResponse.label(response.status),color); Text(response.condition); Spacer() }
+                            if response.noBody { VStack(alignment:.leading,spacing:8) { heading; Text("응답 본문 없음").foregroundStyle(.secondary) }.padding(.leading,20) }
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder private func responseFields(_ response:APIResponse) -> some View {
+        let detail = response.explained(f.apiObjects ?? [])
+        if detail.intro != nil || !detail.fields.isEmpty {
+            VStack(alignment:.leading,spacing:18) {
+                if let intro = detail.intro { specText(intro) }
+                if let object = detail.object {
+                    DisclosureGroup {
+                    } label: { Text(object.name + " 객체 상세").bold() }.disclosureGroupStyle(OrchDisclosure())
+                }
+            }.padding(.bottom,10)
         }
     }
 
@@ -456,6 +592,15 @@ extension Workspace {
         return VStack(alignment:.leading,spacing:8) {
             Text(label).font(.callout.bold()).foregroundStyle(purple)
         }
+    }
+}
+
+func codeText(_ text:String) -> AttributedString {
+    let parts = text.components(separatedBy:"`")
+    return parts.indices.reduce(into:AttributedString()) { out, i in
+        let inside = i % 2 == 1, open = inside && i == parts.count - 1
+        var piece = AttributedString(open ? "`" + parts[i] : inside && parts[i].isEmpty ? "``" : parts[i])
+        out += piece
     }
 }
 

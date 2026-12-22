@@ -252,6 +252,9 @@ struct PlanEditor: View {
             Text("수정한 내용은 연결된 테스트 항목과 내보낼 문서에도 반영됩니다.")
             ScrollView {
                 VStack(alignment:.leading,spacing:10) {
+                        field("메서드와 경로",$plan.endpoint)
+                        field("설명",Binding(get:{ plan.summary ?? "" },set:{ plan.summary = $0 })); field("주의",Binding(get:{ plan.caution ?? "" },set:{ plan.caution = $0 }))
+                        field("인증·권한",$plan.auth)
                         field("요청",$plan.input); field("데이터 모델",$plan.model)
                         responseSection(true); responseSection(false)
                     } else {

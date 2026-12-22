@@ -140,10 +140,21 @@ struct FeatureDocuments {
         }
         totals.append(summary("합계", integration, system))
         docs["testcase/" + listName] = list + "\n\n## 통합·시스템 테스트 집계\n\n" + table("FR|Integration Test|System Test|P0|P1|P2|통과|실패|미실행", totals) + "\n"
+        func fieldTable(_ items: [APIParam], request: Bool = false) -> String {
+            table(request ? "이름|위치|타입|필수|설명|가능한 값|제약" : "이름|타입|설명|가능한 값|제약", paramTree(items).map { row -> [String] in
+                let i = row.item, type = i.type ?? "", notes = [i.description ?? "", i.choices ?? "", i.constraint ?? ""]
+                return (request ? [i.name, i.place, type, i.requiredWhen ?? i.required.map { $0 ? "필수" : "선택" } ?? ""] : [i.name, type]) + notes
+            })
+        }
+        func explanation(_ r: APIResponse) -> String {
+            let detail = r.explained(f.apiObjects ?? [])
+            return [detail.intro.map { cell($0) + (detail.object == nil ? "" : " 필드는 [공통 객체](#공통-객체)에서 설명합니다.") }, detail.fields.isEmpty ? nil : fieldTable(detail.fields)].compactMap { $0 }.map { "\n\n" + $0 }.joined()
+        }
         func responses(_ p: Plan, success: Bool) -> String {
             let items = p.responses.filter { $0.success == success }
             return items.isEmpty ? "등록된 응답이 없습니다." : items.map { r in
                 let body = r.body.isEmpty ? "본문 없음" : "```json\n\(r.body)\n```"
+                return "##### HTTP \(r.status) · \(cell(r.condition))\n\n\(body)" + (p.templated && success && !r.noBody ? explanation(r) : "")
             }.joined(separator: "\n\n")
         }
         let components = f.architectureData?.components ?? []
@@ -234,15 +245,22 @@ struct FeatureDocuments {
 
         """
             api += "\n\n## API summary\n\n\(endpoints)\n\n## Overview of the API\n\n인증과 권한은 각 API에 표시합니다. \(common)\n\n## Internal Notes\n\n입력과 응답은 설계 예시입니다.\n\n## Methods\n"
+                let intro = [p.summary.map(cell), p.caution.map { "> **주의**: " + cell($0) }].compactMap { $0 }.map { $0 + "\n\n" }.joined()
+                let params = p.templated ? (p.parameters.isEmpty ? nil : fieldTable(p.parameters, request: true)) : p.params.map { table("이름|위치|타입|필수|설명", $0.map { [$0.name, $0.location ?? "", $0.type ?? "", $0.required.map { $0 ? "필수" : "선택" } ?? "", $0.description ?? ""] }) }
+                let examples = (p.templated ? p.unwrapped : p).requestBlocks.map { title, value in
+                    title == "참고" ? "**참고**: \(cell(value))" : "**\(cell(title))**\n\n```json\n\(value)\n```"
+                }.joined(separator: "\n\n")
                 api += """
 
                 ### \(cell(p.endpoint))
 
+                \(intro)**인증·권한**: \(cell(p.auth))
 
                 \(cell(p.name))
 
                 #### 요청
 
+                \(params.map { $0 + "\n\n" } ?? "")\(examples)
 
                 #### 성공 응답
 
@@ -254,6 +272,8 @@ struct FeatureDocuments {
 
                 """
             }
+            if !f.commonObjects.isEmpty { api += "\n## 공통 객체\n" }
+            for o in f.commonObjects { api += "\n### \(cell(o.name))\n\n" + (o.description.map { cell($0) + "\n\n" } ?? "") + fieldTable(o.fields) + "\n" }
         } else { api += "(2단계에서 작성)\n" }
         docs[apiName] = api
         return docs
@@ -447,6 +467,53 @@ extension String { var nonEmpty: String? { isEmpty ? nil : self } }
             }
             let colored = jsonHighlight("{\"a\\\"b\": \"c\"}")
             precondition(colored.runs.map { String(colored[$0.range].characters) }.contains("\"a\\\"b\""))
+        }
+        do {
+            func fresh() -> Feature { var x = Feature.samples[0]; x.workID = UUID(); x.designLevel = 0; return x }
+            func answer(_ extra:String,_ response:String,_ objects:String = "") -> String {
+                #"{"architecture":{"components":[{"name":"화면","role":"요청"},{"name":"서버","role":"저장"}],"links":[{"from":"화면","to":"서버","action":"조회"}]},"contracts":[{"fr":"FR-01-01","endpoint":"POST /accounts","input":"{\"body\":{\"name\":\"A\",\"memo\":null}}","auth":"관리자","model":"계좌","# + extra + #""responses":[{"status":200,"condition":"조회","body":"{\"items\":[{\"id\":\"a\",\"owner\":{\"name\":\"b\"},\"rank\":1}],\"next\":null}""# + response + #"},{"status":201,"condition":"등록","body":"{\"id\":\"a\"}","fields":[{"name":"id","description":"계좌 ID입니다."}]},{"status":400,"condition":"누락","body":"{}"}]}]"# + objects + "}"
+            }
+            let account = #","objects":[{"name":"`Account`","description":" 계좌입니다. ","fields":[{"name":"id","type":"string","description":"고유 ID입니다."},{"name":"owner","type":"object"},{"name":"owner.name","type":"string"}]}]"#
+            let rich = answer(#""summary":" 계좌를 `등록`합니다. ","caution":"한 번만 | 호출합니다.","params":[{"name":"name","in":"body","type":"string","required":true,"description":"이름입니다.","constraint":"최대 10자입니다.","requiredWhen":"`A`일 때만 필수입니다.","values":[{"value":"`A`","meaning":"가"},{"value":"B"}]}],"#,#","object":"Account","fields":[{"name":"items","type":"array","description":"목록입니다."}]"#,account)
+            var a = fresh(); try a.acceptDesign(rich,stage:1)
+            let p = a.plans[0], name = p.parameters[0]
+            precondition(p.summary == "계좌를 `등록`합니다." && p.caution == "한 번만 | 호출합니다." && name.constraint == "최대 10자입니다." && name.requiredWhen == "`A`일 때만 필수입니다." && name.choices == "`A`(가), `B` 중 하나입니다.")
+            precondition(p.parameters.map(\.name) == ["name","memo"] && p.parameters[1].type == nil && a.apiObjects?.map(\.name) == ["Account"] && p.responses[0].object == "Account" && p.responses[2].fields == nil)
+            // 객체가 설명하는 필드는 빼고 예시에만 있는 키(items.rank, next)는 남긴다.
+            let listed = p.responses[0].explained(a.apiObjects ?? [])
+            precondition(listed.intro == "성공하면 `items` 배열에 `Account` 객체가 담겨 돌아옵니다." && listed.fields.map(\.name) == ["items","items.rank","next"] && listed.object?.description == "계좌입니다.")
+            func intro(_ body:String,_ object:String? = "Account") -> String? { APIResponse(status:200,condition:"",body:body,object:object).explained(a.apiObjects ?? []).intro }
+            precondition(intro("{\"id\":1}") == "성공하면 `Account` 객체가 돌아옵니다." && intro("[{\"id\":1}]") == "성공하면 `Account` 객체가 담긴 배열이 돌아옵니다." && intro("{\"data\":{\"a\":{\"id\":1}}}") == "성공하면 `data.a`에 `Account` 객체가 담겨 돌아옵니다.")
+            precondition(intro("[{\"x\":1}]",nil) == "성공하면 아래 필드를 가진 항목의 배열이 돌아옵니다." && intro("{\"x\":1}",nil) == nil && intro("{}",nil) == nil)
+            let spec = FeatureDocuments(f:a).files()["API_열람실-빈자리-보기.md"]!, fields = a.designFields
+            for part in ["계좌를 `등록`합니다.\n\n> **주의**: 한 번만 &#124; 호출합니다.\n\n**인증·권한**","|name|body|string|`A`일 때만 필수입니다.|이름입니다.|`A`(가), `B` 중 하나입니다.|최대 10자입니다.|","|items|array|목록입니다.|||","## 공통 객체\n\n### Account\n\n계좌입니다.\n\n|이름|타입|설명|가능한 값|제약|","|owner.name|string||||"] { precondition(spec.contains(part),part) }
+            precondition(fields["FR-01-01 · API"]!.contains("\n주의: 한 번만 | 호출합니다.\nbody name(string): 이름입니다. `A`(가), `B` 중 하나입니다. `A`일 때만 필수입니다. 최대 10자입니다.\n200 응답 객체: Account\n") && fields["공통 객체 · Account"]!.hasPrefix("계좌입니다.\nid(string): 고유 ID입니다."))
+            // 형식이 틀린 새 값은 그 값만 버리고, 없는 객체 이름은 무시하고 예시의 필드를 쓴다.
+            var b = fresh(); try b.acceptDesign(answer(#""summary":3,"caution":" ","params":[{"name":"name","description":"이름입니다.","constraint":1,"values":"A"},{"in":"body"}],"#,#","object":"None","fields":"oops""#,#","objects":[{"name":"X"},3]"#),stage:1)
+            let q = b.plans[0]
+            precondition(q.summary == nil && q.caution == nil && q.params?.count == 1 && q.params?[0].description == "이름입니다." && q.params?[0].constraint == nil && q.params?[0].values == nil && b.apiObjects == nil && q.responses[0].object == nil)
+            precondition(q.responses[0].explained([]).fields.map(\.name) == ["items","items.id","items.owner","items.owner.name","items.rank","next"])
+            // 본문을 고친 응답의 설명만 비우고, 쓰는 곳이 없어진 객체는 보여 주지 않는다.
+            var e = p; e.summary = "  "; e.customResponses?[0].body = "{\"x\":1}"; e = e.edited(from:p)
+            precondition(e.summary == nil && e.caution == p.caution && e.params?.count == 1 && e.customResponses?[0].object == nil && e.customResponses?[0].fields == nil && e.customResponses?[1].fields?.count == 1 && p.edited(from:p).customResponses?[0].object == "Account")
+            var moved = a; moved.edits?[0] = e
+            precondition(a.commonObjects.count == 1 && moved.commonObjects.isEmpty)
+            var c = a; c.invalidate(after:1); precondition(c.apiObjects?.count == 1); c.invalidate(after:0); precondition(c.apiObjects == nil)
+            let wrapped = Plan("n","POST /a","{\"body\":{\"a\":1}}","200 · {}","a","m","f",invalid:"",missing:"",risk:"",mitigation:"")
+            var named = wrapped; named.params = [APIParam(name:"body.a",location:"body")]
+            precondition(wrapped.parameters.map(\.name) == ["a"] && named.parameters.map(\.name) == ["body.a","body"])
+            // 새 값이 없는 설계는 버전 비교와 문서가 예전과 한 글자도 다르지 않아야 한다.
+            var old = fresh(); try old.acceptDesign(contract.replacingOccurrences(of:"\"model\":\"복제본\"",with:"\"model\":\"복제본\",\"params\":[{\"name\":\"id\",\"in\":\"path\",\"type\":\"integer\",\"required\":true,\"description\":\"원본 ID\"}]"),stage:1)
+            precondition(!old.plans[0].templated && old.designFields["FR-01-01 · API"] == "POST /clone\n{}\n관리자\n복제본" && !old.designFields.keys.contains { $0.hasPrefix("공통 객체") })
+            let before = "\n### POST /clone\n\n**인증·권한**: 관리자\n\n\(old.plans[0].name)\n\n#### 요청\n\n|이름|위치|타입|필수|설명|\n|---|---|---|---|---|\n|id|path|integer|필수|원본 ID|\n\n**요청 본문**\n\n```json\n{\n\n}\n```\n\n#### 성공 응답\n\n##### HTTP 201 · 완료\n\n```json\n{\n\n}\n```\n\n#### 오류 응답\n\n##### HTTP 400 · 누락\n\n```json\n{\n\n}\n```\n"
+            precondition(FeatureDocuments(f:old).files()["API_열람실-빈자리-보기.md"]!.hasSuffix(before))
+            // 새 프로퍼티가 없는 저장 데이터
+            let saved = try JSONDecoder().decode(Plan.self,from:Data(#"{"name":"n","endpoint":"GET /a","input":"{}","output":"","auth":"a","model":"m","function":"","risk":"","mitigation":"","errors":[],"params":[{"name":"id","in":"path"}],"customResponses":[{"id":"00000000-0000-0000-0000-000000000001","status":200,"condition":"","body":"{}"}]}"#.utf8))
+            precondition(saved.params?[0].name == "id" && saved.customResponses?[0].status == 200 && !saved.templated)
+            let again = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(a))
+            precondition(again.designFields == a.designFields && again.plans[0].params?[0].values?.count == 2 && again.apiObjects?[0].fields.count == 3)
+                let styled = codeText(text)
+            }
         }
         feature.step = 5; feature.results = ["FR.01.UNIT.001":"통과"]
         feature.invalidate(after:1)
