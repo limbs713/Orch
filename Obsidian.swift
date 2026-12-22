@@ -690,6 +690,7 @@ struct ObsidianSettings: View {
     @State private var token = ""
     @State private var checking = false
     @State private var failure:VaultError?
+    @MainActor private static var turn = UUID()   // 마지막으로 시작한 확인이나 연결 해제
     private var address:String { server.trimmingCharacters(in:.whitespacesAndNewlines) }
     private var reuse:Bool { link?.server == address }
     var body:some View {
@@ -718,6 +719,7 @@ struct ObsidianSettings: View {
             }
     }
     private func disconnect() {
+        Self.turn = UUID()
         catch { failure = VaultError(.other,error.localizedDescription) }
     }
     private func info(_ label:String,_ value:String) -> some View {
@@ -725,10 +727,14 @@ struct ObsidianSettings: View {
     }
     private func check() {
         let address = address, token = token.trimmingCharacters(in:.whitespacesAndNewlines)
+        let turn = UUID()
+        checking = true; failure = nil; Self.turn = turn
         Task { @MainActor in
             do {
                 let client = token.isEmpty ? try await VaultClient.saved() : try VaultClient(server:address,token:token)
                 let found = try await client.check()
+                // 확인하는 동안 설정을 닫았다가 다시 열어 연결을 바꾸거나 해제했으면 이전 확인의 결과를 저장하지 않는다.
+                guard turn == Self.turn else { checking = false; return }
                 if !token.isEmpty {
                     let login = Login(username:address,password:token)
                     try login.save(origin:VaultLink.origin); VaultClient.login = login

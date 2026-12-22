@@ -591,8 +591,17 @@ struct MergeWatch: ViewModifier {
 
 @MainActor enum RepositorySecrets {
     // 키체인 확인 창이 5분마다 반복해서 뜨지 않도록 앱을 실행하는 동안 결과를 보관한다. "지금 확인"이나 연동 수정으로 다시 읽는다.
+    /// 키체인 확인 창에 답하지 않으면 `limit`초 뒤에 실패한다.
+    static func read(_ item:Integration,limit:Double = 60,load:@escaping @Sendable (String) async throws -> Login? = { try await Login.loadDetached(origin:$0) }) async throws -> String? {
         // merge 확인과 리뷰 확인이 동시에 읽어도 확인 창은 한 번만 뜬다.
+        // 제한 시간이 지난 뒤에도 확인 창은 남아 있으므로, 다시 읽을 때는 새로 띄우지 않고 그 답을 기다린다.
+            // 토큰을 저장한 뒤 주소가 바뀌었으면 다른 서버로 보내지 않는다.
+            let login = try await load(item.origin), secret = login?.username == item.address ? login?.password : nil
+            return secret
+        }
         let task = Task { () throws -> String? in
+            do { return try await within(limit) { try await reading.value } }
+            catch { throw PaneError("키체인에서 ‘\(item.name)’ 연동의 \(item.kind.secret) 값을 읽지 못했습니다. 접근을 허용한 뒤 다시 확인해 주세요.") }
         }
         return try await task.value
     }
@@ -697,9 +706,15 @@ struct IntegrationSettings: View {
     private func verify(_ item:Integration) {
         checking = item.id
         Task { @MainActor in
+            var account = "", failure = ""
             RepositorySecrets.reset()
             do {
                 guard let token = try await RepositorySecrets.read(item) else { throw PaneError("수정에서 \(item.kind.secret) 값을 다시 입력해 주세요.") }
+                account = try await item.verify(token)
+            } catch { failure = error.localizedDescription }
+            // 확인하는 동안 설정을 닫았다가 다시 열어 목록을 바꿨을 수 있으므로, 지금 저장된 목록에서 이 연결의 결과만 바꾼다.
+            var all = Integration.load()
+            if let i = all.firstIndex(where:{ $0.id == item.id && $0.kind == item.kind && $0.address == item.address && $0.username == item.username && $0.ssh == item.ssh }) { all[i].account = account; all[i].error = failure; items = all; save() }
             checking = nil
         }
     }
@@ -1440,7 +1455,10 @@ struct Lab {
             // 다른 서버이면 키체인도 읽지 않는다
             Lab.git(lab.source,["remote","set-url","origin","https://git.example.com:8443/app.git"]); _ = try await Repository.config(lab.source,"origin",Integration(name:"L",address:"https://git.example.com")) { _ in preconditionFailure() }
         }),
+        ("14a 키체인 확인 창에 답하지 않음",{ try await unanswered() }),
     ]
+    @MainActor static func unanswered() async throws {
+    }
     static let story = "story\n\nChange-Id: I" + String(repeating:"a1b2",count:10)
     static func amend(_ lab:Lab,_ text:String,_ date:Int) { lab.write(lab.folder,"a.txt",text); Lab.git(lab.folder,["commit","-qa","--amend","--no-edit"],date:date) }
     /// 올린 뒤에 amend만 하고 다시 올리지 않은 상태에서, 올린 버전이 merge된 경우. 올린 커밋과 지금 커밋을 반환한다.
