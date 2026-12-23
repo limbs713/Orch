@@ -158,6 +158,8 @@ extension Workspace {
             if let instruction = original.jobInstructions?[stage] { prompt += "\n사용자가 추가한 지시: \(instruction)" }
             if stage == 0 && (agentic || todo) { prompt = prompt.replacingOccurrences(of:"도구를 사용하지 말고, ",with:"") }
             if let copy { let hints = prompt; prompt += await Task.detached { copy.prompt(stage,tools:agentic,hints:hints) }.value }
+            // 관련 코드를 찾는 검색어에 다른 저장소의 내용이 섞이지 않게 사본의 내용을 붙인 뒤에 넣는다.
+            prompt += original.analyses(stage,of:sources)
             prompt += rule.notice
             if let root, stage >= 3 {
                 await report("프로젝트 구조와 관련 소스 코드를 확인하고 있습니다.")
