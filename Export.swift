@@ -43,6 +43,10 @@ struct FeatureDocuments {
     let f: Feature
     var name: String? = nil   // 파일 이름에 쓸 이름. 없으면 지금 이름
     private var slug: String {
+        let words = (name ?? f.documentTitle).precomposedStringWithCanonicalMapping.lowercased().split { !$0.isLetter && !$0.isNumber }
+        // 태스크의 이름은 스토리 이름 뒤에 폴더 이름이 있어 더 길게 쓴다. 한글은 한 글자가 3바이트이므로 파일 이름의 길이 제한에 맞게 줄인다.
+        var name = String(words.joined(separator: "-").prefix(f.part == nil ? 44 : 90))
+        while f.part != nil && name.utf8.count > 190 { name.removeLast() }
         return name.isEmpty || name.utf8.count > 190 ? "feature" : name
     }
 
@@ -105,6 +109,7 @@ struct FeatureDocuments {
         }
         var totals = [[String]](), trace = [[String]](), risks = [[String]]()
         var list = """
+        # \(cell(f.documentTitle)) Functional Requirements — TC 전체 목록
 
         \(notice)
 
@@ -136,6 +141,7 @@ struct FeatureDocuments {
             list += "\n\n### System Test\n\n" + table("ID|테스트 목적|검증 내용|등급|실행 근거|결과", st.map {
                 [$0.id, $0.title, $0.expected, $0.priority, f.observations?[$0.id] ?? "미기록", f.result($0.id)]
             })
+            var detail = "# [\(cell(f.documentTitle))] \(fr) \(cell(req.name))\n\n\(notice)\n\n[TC 전체 목록](\(listName))"
             for c in ut + it + st {
                 detail += "\n\n## \(c.id) · \(cell(c.title))\n\n**Purpose**: \(cell(c.title))\n\n**Pre-condition**: \(cell(c.setup))\n\n**Constraints**: \(c.priority) · \(f.result(c.id))\n\n"
                 detail += table("Step|Test Step|Test Data|Expected Result", [["1", c.action, c.id.contains(".ITC.") ? endpoint : c.setup, c.expected]])
@@ -173,6 +179,7 @@ struct FeatureDocuments {
             return "- \(f.deferred?.contains(q) == true ? "보류" : "미결"): \(cell(q))"
         }
         docs[lldName] = """
+        # LLD (Low-Level Design) · \(cell(f.documentTitle))
 
         \(notice)
 
@@ -240,6 +247,7 @@ struct FeatureDocuments {
         \(section(2, table("고장모드|증상|원인|심각도(Critical/Major/Minor)|대책|확인(TC)", risks)))
 
         ## 13. System Context
+        \(cell(f.project)) · \(cell(f.documentTitle))
 
         ## 14. 용어 및 약어
         FR: 기능 요구사항 · ITC: 통합 테스트 · STC: 시스템 테스트
@@ -251,6 +259,7 @@ struct FeatureDocuments {
         \(pending.isEmpty ? "등록된 미결 사항이 없습니다." : pending.joined(separator: "\n"))
 
         """
+        var api = "# \(cell(f.documentTitle)) API · \(status(1))\n\n\(notice)\n\n"
             api += "\n\n## API summary\n\n\(endpoints)\n\n## Overview of the API\n\n인증과 권한은 각 API에 표시합니다. \(common)\n\n## Internal Notes\n\n입력과 응답은 설계 예시입니다.\n\n## Methods\n"
                 let intro = [p.summary.map(cell), p.caution.map { "> **주의**: " + cell($0) }].compactMap { $0 }.map { $0 + "\n\n" }.joined()
                 let params = p.templated ? (p.parameters.isEmpty ? nil : fieldTable(p.parameters, request: true)) : p.params.map { table("이름|위치|타입|필수|설명", $0.map { [$0.name, $0.location ?? "", $0.type ?? "", $0.required.map { $0 ? "필수" : "선택" } ?? "", $0.description ?? ""] }) }
@@ -389,6 +398,7 @@ extension String { var nonEmpty: String? { isEmpty ? nil : self } }
         var plan = Plan("계정 삭제","DELETE /accounts","{}","200 · {}","관리자","계정","f",invalid:"",missing:"",risk:"",mitigation:"")
         plan.customResponses = [APIResponse(status:204,condition:"삭제",body:""),APIResponse(status:400,condition:"입력 오류",body:"{\"code\":\"A\"}"),APIResponse(status:404,condition:"없음",body:"{\"code\":\"B\"}")]
         x.edits = [0:plan]
+        let workspace = Workspace(items:[x],unread:[],vaultLink:nil,folders:[:])
         // 비트맵의 색 값은 색 공간 변환으로 지정한 값과 달라지므로, 같은 방법으로 그린 견본을 기준으로 삼는다.
         guard let box = bitmap(Color(red:0.07,green:0.12,blue:0.22).frame(height:10),width:10)?.colorAt(x:5,y:5)?.usingColorSpace(.sRGB) else { preconditionFailure("견본을 그리지 못했습니다.") }
         for wide in [false,true] {
@@ -414,6 +424,7 @@ extension String { var nonEmpty: String? { isEmpty ? nil : self } }
             x.spunOff = Set((0..<10).filter { $0 != number - 1 }.map { x.requirementID(at:$0) })
             x.edits = [number - 1:Plan("지점 선택","\(method) /libraries/{libraryId}","{}","200 · {}","관리자","설정","f",invalid:"",missing:"",risk:"",mitigation:"")]
             // UserDefaults를 읽는 기본값은 모두 인자로 넘긴다.
+            let screen = Workspace(items:[x],unread:[],vaultLink:nil,folders:[:]).design(1,1,lazy:false)
             guard x.plans.count == 1, let image = bitmap(screen,width:683),
                   let tag = center(image,{ $0.blueComponent - $0.greenComponent > 0.3 }), let word = center(image,match) else { preconditionFailure("태그나 \(method)를 찾지 못했습니다.") }
             precondition(abs(tag - word) <= 1.5,"FR-\(number) 태그 가운데 \(tag), \(method) 가운데 \(word)")

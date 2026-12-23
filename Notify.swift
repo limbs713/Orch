@@ -59,6 +59,7 @@ struct NoticeStory: Equatable {
         guard let id = f.workID else { return nil }
         // 요구사항 추가 분석은 현재 단계를 바꾸지 않으므로 실행 중으로 보지 않는다. 기준은 resumeAgent와 같다.
         let working = busy && !(f.pendingJob != nil && f.lastStage == 0 && f.step > 0)
+        let place = "\(f.project) · \(f.documentTitle)", state = f.state(busy:working)
         // 화면의 버튼(testControls)과 같은 순서로 정한다. 만들거나 실행하다가 중단해도 예전 파일과 결과는 남아 있으므로, 확인이 필요한 상태에서는 비워 둔다.
         // 디스크의 파일은 보지 않는다. 작업 폴더에서 git stash나 git rebase를 하는 동안 파일이 잠시 없어지면 생성하라고 잘못 알리고, 파일이 돌아오면 같은 일을 다시 알리게 된다.
         // ponytail: 등록한 파일을 완전히 지우면 화면의 버튼은 "테스트 생성"인데 알림은 실행이나 이동을 안내할 수 있다. 문제가 되면 일정 시간 넘게 없을 때만 바꾼다.
@@ -420,6 +421,10 @@ func noticeCheck() throws {
 
     func command(_ text:String) -> Notice { Notice.command(testing,stage:3,request:"r1",command:text)! }
     let short = command("npm run build"), fifty = String(repeating:"a",count:50)
+    // 태스크의 위치에는 스토리와 태스크의 이름이 모두 있어 폴더 이름이 같은 두 태스크의 알림을 구분할 수 있다.
+    let parts = ["도서 신청","대출 연장"].map { name in edited(ready) { $0.workID = UUID(); $0.title = "backend"; $0.part = StoryPart(story:UUID(),storyTitle:name,quotes:[]) } }
+    assert(change([],parts).post.map(\.place).sorted() == ["테스트 · 대출 연장 · backend","테스트 · 도서 신청 · backend"] && Set(change([],parts).post.map(\.id)).count == 2)
+    assert(parts.map { Notice.command($0,stage:3,request:"r1",command:"ls")!.place } == ["테스트 · 도서 신청 · backend · 구현","테스트 · 대출 연장 · backend · 구현"])
     for text in [fifty + "b","ls\nrm -rf x","ls\u{200B}","ls\t-a","ls 가","ls \u{202E}x"] {
         let long = command(text)
     }

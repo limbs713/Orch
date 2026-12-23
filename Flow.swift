@@ -77,6 +77,7 @@ struct Feature: Codable {
     var vaultSavedAt: Date?   // Obsidian에 저장한 완료 시각
     var vaultError: String?
     var vaultTitle: String?   // Obsidian에 문서를 쓰기 시작한 이름. 이름을 바꿔도 이 이름의 폴더와 파일을 갱신한다.
+    var part: StoryPart?      // 스토리에서 나눈 태스크에만 있다.
     var managed: Bool { workID != nil || endpoint.hasPrefix("POST /demo/features/") || hasAnalysis }
     var ready: Bool { !requirements.isEmpty && (!managed || step == 0 || (designLevel ?? 0) >= min(step,2)) }
     var nonfunctional: [QualityRequirement]?
@@ -124,6 +125,7 @@ struct Feature: Codable {
     @discardableResult mutating func rename(_ text:String) -> Bool {
         let name = text.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !name.isEmpty, name != title else { return false }
+        if vaultSavedAt != nil { vaultTitle = vaultName }
         title = name; return true
     }
     mutating func revise(_ note: String) {
@@ -297,6 +299,9 @@ extension Feature {
         history.append("Analyst · 기능 요구사항 \(result.requirements.count)건과 사용자 시나리오 \(scenarioCount)건 분석 완료")
     }
     var shortTitle: String { title }
+    /// 문서의 제목과 파일 이름. 태스크의 이름은 폴더 이름이라 다른 스토리와 겹치므로 스토리 이름을 붙인다. 폴더 이름이 VaultPath.name의 80자 제한에서 잘리지 않도록 스토리 이름은 45자까지만 쓴다.
+    var documentTitle: String { part.map { "\($0.storyTitle.prefix(45)) · \(title)" } ?? shortTitle }
+    /// Obsidian에서 문서를 저장하는 폴더의 이름
     private var reviewDecisions: [AnalysisDecision] { decisions ?? [] }
     var questions: [(String,[String])] { reviewDecisions.map { ($0.question,$0.choices) } }
     var hasUnmappedHold: Bool {
@@ -360,6 +365,7 @@ extension Feature {
         }
         let decided = linked.filter { deferred?.contains($0.question) == true }.map { "\($0.question) → \(answers?[$0.question] ?? "")" }
         let item = branch(picked.map { rows[$0] },decisions:linked,answers:answers?.filter { a in linked.contains { $0.question == a.key } } ?? [:],number:number,
+                          history:"보류 결정: " + decided.joined(separator:", "))
         spunOff = (spunOff ?? []).union(ids)
         return item
     }
@@ -370,6 +376,8 @@ extension Feature {
         var item = Feature(project:project, title:"\(title) · \(rows[0].name)" + (rows.count > 1 ? " 외 \(rows.count-1)건" : ""), spec:scope.joined(separator:"\n"), endpoint:"POST /demo/features/\(number)",
         item.drafted = rows; item.decisions = decisions; item.answers = picked; item.deferred = []
         item.nonfunctional = nonfunctional; item.analysisSummary = rows[0].detail
+        // 태스크에서 분리하면 같은 스토리의 태스크이다. 상대 태스크의 명세는 설계할 때 새로 받는다.
+        item.part = part.map { StoryPart(story:$0.story,storyTitle:$0.storyTitle,quotes:rows.flatMap(\.references),needs:$0.needs,loose:$0.loose,origin:workID) }
         if item.unansweredCount == 0 { item.step = 1 }
         return item
     }
@@ -447,6 +455,7 @@ extension Feature {
         }
         var item: Feature?
             let decisions = proposal.decisions.enumerated().flatMap { i,list in list.map { AnalysisDecision(question:$0.question,choices:$0.choices,requirementIDs:[requirementID(at:i)]) } }
+            item = branch(proposal.added,decisions:decisions,answers:[:],number:number,history:"요구사항 추가")
         }
         for r in resolved { decide(r.question,answer:r.answer) }
         history.append("요구사항 추가 · 추가 \(proposal.added.count)건, 수정 \(changed.count)건\(resolved.isEmpty ? "" : ", 보류 결정 \(resolved.count)건") 반영")

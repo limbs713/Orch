@@ -287,6 +287,7 @@ actor VaultClient {
     // 쓰기 전에 기존 파일의 표식을 모두 확인합니다.
     private func store(_ f:Feature,in folder:String,began:@MainActor (Feature) -> Void) async throws {
         guard let id = f.workID else { throw VaultError(.other,"스토리의 작업 번호가 없어 저장할 수 없습니다.") }
+        let root = folder + "/Orch", name = VaultPath.name(f.vaultName), content = FeatureDocuments(f:f,name:f.vaultTitle).files().sorted { $0.key < $1.key }
         let all = try await list(root)
         for target in [name,"\(name) (\(id.uuidString.prefix(8).lowercased()))"] {
             let base = root + "/" + target
@@ -314,6 +315,7 @@ actor VaultClient {
 extension Feature {
     var needsArchive:Bool { managed && workID != nil && completedAt != nil && completedAt != vaultSavedAt }
     /// 문서를 쓰기 시작한 이름을 기억한다. 이후에 이름을 바꿔도 같은 폴더와 파일을 갱신한다.
+    mutating func wrote(as story:Feature) { vaultTitle = story.vaultName }
 }
 func completions(_ items:[Feature]) -> [UUID:Date] {
     items.reduce(into:[:]) { if let id = $1.workID { $0[id] = $1.completedAt } }
@@ -369,6 +371,8 @@ struct VaultReferences: Codable, Equatable {
     }
     // 단계별로 찾을 내용. 요구사항 단계에서는 원문을, 그 뒤에는 정리한 요구사항과 API를 씁니다.
     static func topic(_ f:Feature,_ stage:Int) -> [String] {
+        let title = f.part?.storyTitle ?? f.title   // 태스크의 이름은 폴더 이름이라 찾을 내용이 아니다.
+        if stage == 0 { return [title,f.amendments?.last ?? "",f.spec] }
     }
     // 단어 검색에 쓸 단어. 제목(첫 항목)의 단어를 먼저, 그다음 API 경로의 단어 3개까지, 나머지는 자주 나오는 순서로 고릅니다. 뒤에 붙은 조사와 어미를 떼면 활용형이 달라도 찾습니다.
     // ponytail: 형태소 분석 없이 자주 쓰는 조사와 어미만 뗍니다. 더 떼더라도 찾는 범위가 넓어질 뿐입니다. 정확도가 부족하면 형태소 분석기로 바꿉니다.
@@ -962,6 +966,7 @@ final class MockVault: @unchecked Sendable {
         print("목록, 검색, 읽기, 저장의 폴더 제한 확인 완료")
 
         // 연결하지 않은 프로젝트에서는 단계를 실행해도 요청하지 않습니다.
+        mock.clear(); let unlinked = try await Workspace(items:[story("연결 전")],unread:["저장 복원 실패"]).consult(story("연결 전"),stage:0) { text in preconditionFailure(text) }
         precondition(VaultLink.saved == nil && unlinked.isEmpty && mock.with { $0.log }.isEmpty)
         // 완료한 스토리 저장
         mock.with { $0.files = [:]; $0.log = [] }
@@ -1184,6 +1189,8 @@ final class MockVault: @unchecked Sendable {
         for _ in 0..<2 { began = Date(); let waiting = try await quiet(0.8); precondition(Date().timeIntervalSince(began) < 1 && waiting.error?.hasPrefix("키체인 확인을 기다리다가") == true) }
         try await Task.sleep(for:.seconds(1.2)); precondition(locked.count == 3 && VaultClient.ready); mock.clear()
         // 폴더를 지정하지 않은 프로젝트에서는 요청하지 않습니다. 연결하지 않은 경우는 위에서 확인했습니다.
+        let idle = try await Workspace(items:[topic],unread:["저장 복원 실패"]).consult(topic,stage:1) { text in preconditionFailure(text) }; precondition(idle.isEmpty && mock.with { $0.log }.isEmpty)
+        let active = try await Workspace(items:[topic],unread:["저장 복원 실패"]).consult(topic,stage:1) { _ in }; precondition(active.contains("주간 예보 정책") && !mock.calls("search_vault_smart").isEmpty); VaultClient.login = nil
         // 기록: 순서가 바뀌거나 삭제되어도 다른 스토리에 남기지 않고, 문서 내용은 저장하지 않습니다. 새 필드가 없는 데이터도 읽습니다.
         var list = [story("앞"),topic]; let before1 = list[0].history.count
         list.reverse(); list.refer(topic.workID,mixed.references,stage:1)

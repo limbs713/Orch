@@ -279,6 +279,8 @@ struct Workspace: View {
     @State var editIndex = 0
     @State var cause = 0
     @State var items = restore([Feature].self,key:key).value ?? []
+    @State var stories = restore([Story].self,key:storiesKey).value ?? []
+    @State var unread = unreadNotices()
     @State var index = 0
     @State var selected = 1
     @State var tab = 0
@@ -294,6 +296,17 @@ struct Workspace: View {
     @State var mergeRun = MergeRun()
     @State var reviews = ReviewStore()
     @State var folders = savedFolders(UserDefaults.standard.object(forKey:foldersKey))
+    var locked: Bool { !unread.isEmpty }
+    /// 불러온 내용으로 이어서 시작한다. 잠겨 있으면 작업을 시작할 수 없으므로 잠금을 푼 뒤에 부른다.
+    func resume() {
+        stories = stories.restored(from:items)
+        for i in items.indices {
+            resumeAgent(i)
+            if jobs[items[i].workID] == nil && items[i].analysisState == "분석 중" {
+                items[i].analysisState = "중단됨"; items[i].analysisError = "이전 분석이 중단됐습니다. 다시 시작해 주세요."
+            }
+        }
+    }
     var body: some View {
         HStack(spacing:0) {
             sidebar.frame(width:224).background(mist)
@@ -374,6 +387,7 @@ struct Workspace: View {
                 items[i].recoverTestFiles(); items[i].restoreProgress()
             }
             save()
+            if let notice = unread.first { modal = notice }
             focus(index)
         }
         .modifier(MergeWatch { checkMerges() })
@@ -417,6 +431,7 @@ struct Workspace: View {
                 }
             }
             Divider()
+            if locked { Button { show(unread.first ?? "") } label: { Label("저장되지 않는 상태  ›",systemImage:"exclamationmark.triangle") }.buttonStyle(.plain).foregroundStyle(amber) }
             Button { showAgents = true } label: {
                     .padding(9).background(showAgents ? purple.opacity(0.11) : .clear,in:RoundedRectangle(cornerRadius:7)).contentShape(Rectangle())
             }.buttonStyle(.plain)
@@ -509,6 +524,7 @@ struct Workspace: View {
                 if Analyst.current(0) == nil { Text("요구사항 담당 에이전트를 먼저 설정해 주세요.").foregroundStyle(amber) }
                 OrchInput(hint:"추가하거나 바꿀 요구사항을 적어 주세요.",text:$note,axis:.vertical,lineLimit:4...10)
             } else if modal == "저장 복원 실패" { Text("저장된 스토리 목록을 읽지 못했습니다. 원본은 따로 백업해 두었습니다. 지금은 빈 목록이 보이며 저장되지 않습니다.")
+            } else if modal == "스토리 복원 실패" { Text("스토리 정보를 읽지 못했습니다. 원본은 따로 백업해 두었습니다. 태스크에 남은 내용으로 스토리를 다시 만들 수 있습니다.") }
             HStack { Spacer(); Button("닫기") { modal = "" }.keyboardShortcut(.cancelAction)
                 if !["설계와 테스트 비교","검증 요약"].contains(modal) {
                 }
@@ -527,6 +543,10 @@ struct Workspace: View {
             guard tasks[f.workID] == nil else { break }
             items[index].amendments = (items[index].amendments ?? []) + [note.trimmingCharacters(in:.whitespacesAndNewlines)]
             startAnalysis(index,stage:0)
+        case "저장 복원 실패", "스토리 복원 실패":
+            unread = Array(unread.dropFirst())
+            if let next = unread.first { modal = next; return }
+            resume()
         default: break
         }
         save(); modal = ""
