@@ -1,12 +1,18 @@
+import Combine
 import SwiftUI
 
 #if !SOURCE_CHECK
 struct FolderBrowser: View {
+    /// connected는 이미 연결된 폴더이고, parent는 지금 지정한 상위 폴더이다.
+    let git:Bool, connected:Set<String>, parent:String?, cancel:()->Void, select:(String)->Void
     @State private var location:String
     @State private var folders:[URL] = []
     @State private var error = ""
     @State private var ready = false
+    /// 연 폴더가 저장소가 아닐 때 바로 아래에서 찾은 저장소
     @State private var found:[(path:String,linked:Bool)] = []
+    init(path:String,git:Bool = true,connected:Set<String> = [],parent:String? = nil,cancel:@escaping ()->Void,select:@escaping (String)->Void) {
+        self.git = git; self.connected = connected; self.parent = parent; self.cancel = cancel; self.select = select
         _location = State(initialValue:path.isEmpty ? startFolder(UserDefaults.standard.string(forKey:sourceStartKey),home:FileManager.default.homeDirectoryForCurrentUser.path) : path)
     }
     private func load(_ input:String) {
@@ -18,12 +24,20 @@ struct FolderBrowser: View {
             folders = try Worktree.subfolders(root)
             location = root.path; error = ""
             ready = !git || Worktree.linked(root.path) != nil
+            if git { found = Worktree.repositories(in:root) }
         } catch { folders = []; ready = false; self.error = "폴더를 열 수 없습니다. 경로와 읽기 권한을 확인해 주세요." }
     }
+    /// 상위 폴더로 지정하면 연결할 저장소. 연 폴더가 저장소이면 비어 있다.
+    private var repositories:[String] { ready ? [] : found.filter { !$0.linked }.map { ($0.path as NSString).lastPathComponent } }
     private var status:(text:String,ok:Bool) {
         if !git { return ("지금 열린 폴더를 선택합니다.",false) }
+        if connected.contains(location) { return ("이미 연결된 저장소입니다.",false) }
+        if location == parent { return ("이미 지정한 폴더입니다. 바로 아래의 저장소는 자동으로 포함합니다.",false) }
         if ready { return ("Git 저장소를 찾았습니다.",true) }
+        return repositories.isEmpty ? ("Git 저장소 또는 저장소를 모아 둔 폴더를 열어 주세요.",false) : ("이 폴더를 선택하면 Git 저장소 \(repositories.count)개를 연결합니다.",true)
     }
+    var body:some View {
+        let repositories = repositories, chosen = git && (connected.contains(location) || location == parent), marked = Set(found.filter { !$0.linked }.map { ($0.path as NSString).lastPathComponent })
         VStack(alignment:.leading,spacing:16) {
             Text(git ? "소스 폴더 선택" : "폴더 선택").font(.title2.bold())
             HStack {
@@ -38,6 +52,9 @@ struct FolderBrowser: View {
                         Button { load(folder.path) } label: {
                             HStack(spacing:12) {
                                 Image(systemName:"folder.fill").foregroundStyle(purple)
+                                Text(verbatim:folder.lastPathComponent).lineLimit(1)
+                                if marked.contains(folder.lastPathComponent) { pill("저장소",purple).fixedSize() }
+                                Spacer()
                                 Image(systemName:"chevron.right").font(.caption)
                             }.padding(.horizontal,14).frame(height:37).contentShape(Rectangle())
                         }.buttonStyle(.plain)
@@ -45,9 +62,21 @@ struct FolderBrowser: View {
                     if folders.isEmpty { Text(error.isEmpty ? "하위 폴더가 없습니다." : error).padding(24) }
                 }
             }.id(location).background(mist,in:RoundedRectangle(cornerRadius:12))
-            HStack {
-                Spacer(); Button("취소",action:cancel).keyboardShortcut(.cancelAction)
+            if !repositories.isEmpty && !chosen {
+                VStack(alignment:.leading,spacing:6) {
+                    Text(status.text).bold().foregroundStyle(green)
+                    Text(verbatim:repositories.joined(separator:", ")).lineLimit(3).help(repositories.joined(separator:"\n"))
+                    let linked = found.count - repositories.count
+                    if linked > 0 { Text("다른 저장소의 worktree \(linked)개는 연결하지 않습니다.") }
+                    if let parent { Text("지금 지정한 폴더 ‘\((parent as NSString).lastPathComponent)’ 대신 이 폴더를 지정합니다. 이미 연결한 저장소는 그대로 남습니다.").fixedSize(horizontal:false,vertical:true) }
+                }
             }
+            HStack {
+                if repositories.isEmpty || chosen { Text(status.text).foregroundStyle(status.ok ? green : ink) }
+                Spacer(); Button("취소",action:cancel).keyboardShortcut(.cancelAction)
+                Button("이 폴더 선택") { select(location) }.buttonStyle(OrchButton(.primary)).disabled(chosen || !ready && repositories.isEmpty)
+            }
+        }.buttonStyle(OrchButton()).onAppear { load(location) }
     }
 }
 
@@ -58,17 +87,53 @@ private func folderLabels(_ paths:[String]) -> [String] {
         return name.hasPrefix(last) ? name : "\(last) (\(name))"
     }
 }
+/// 지정한 상위 폴더와 연결된 저장소의 목록. 첫 저장소가 기본이다.
 struct FolderCards: View {
+    let select:(String)->Void, primary:(String)->Void, remove:(String)->Void, exclude:(String)->Void, restore:(String)->Void, release:()->Void
     var body:some View {
+        let paths = config.folders.map(\.path), names = folderLabels(paths)
+        VStack(alignment:.leading,spacing:8) {
+            if let parent = config.parent {
+                HStack(spacing:8) {
+                    label(parent,(parent as NSString).lastPathComponent,note:"바로 아래의 Git 저장소를 모두 연결합니다. 나중에 추가한 저장소도 자동으로 포함합니다.")
+                    Button("연결 해제",action:release).buttonStyle(OrchButton(.danger,small:true)).fixedSize()
+                }.padding(.horizontal,14).padding(.vertical,10).background(mist,in:RoundedRectangle(cornerRadius:12))
+            }
             ForEach(Array(zip(paths,names)),id:\.0) { path,name in
+                let chosen = paths.count > 1 && path == selected, inside = config.inParent(path)
                 HStack(spacing:8) {
                     if paths.count > 1 {
+                        Button { select(path) } label: { label(path,name,inside:inside) }.buttonStyle(.plain).accessibilityAddTraits(chosen ? .isSelected : [])
+                    } else { label(path,name,inside:inside) }
+                    if path == paths[0] { pill("기본",purple).fixedSize() } else { Button("기본으로 지정") { primary(path) }.buttonStyle(OrchButton(small:true)).fixedSize() }
+                    Button(inside ? "제외" : "연결 해제") { inside ? exclude(path) : remove(path) }.buttonStyle(OrchButton(.danger,small:true)).fixedSize()
+                }.padding(.horizontal,14).padding(.vertical,inside ? 5 : 10).background(chosen ? purple.opacity(0.07) : mist,in:RoundedRectangle(cornerRadius:12))
                     .overlay(RoundedRectangle(cornerRadius:12).strokeBorder(chosen ? purple : .clear,lineWidth:1.5))
+            }
+            if let excluded = config.excluded, !excluded.isEmpty {
+                Text("제외한 저장소").font(.system(size:12,weight:.semibold)).padding(.top,4).padding(.leading,4)
+                ForEach(excluded,id:\.self) { path in
+                    HStack(spacing:8) {
+                        Text(verbatim:(path as NSString).lastPathComponent).font(.system(size:14)).lineLimit(1).truncationMode(.middle).help(path); Spacer(minLength:0)
+                        Button("다시 포함") { restore(path) }.buttonStyle(OrchButton(small:true)).fixedSize()
+                    }.padding(.horizontal,14).padding(.vertical,5).background(RoundedRectangle(cornerRadius:12).strokeBorder(ink.opacity(0.12)))
+                }
             }
         }
     }
+    /// 상위 폴더 바로 아래의 저장소는 경로를 생략한다.
+    private func label(_ path:String,_ name:String,inside:Bool = false,note:String? = nil) -> some View {
         HStack(spacing:12) {
+            Image(systemName:"folder.fill").font(inside ? .body : .title3).foregroundStyle(purple).frame(width:20)
             VStack(alignment:.leading,spacing:3) {
+                HStack(spacing:8) {
+                    Text(verbatim:name).font(.system(size:14,weight:.bold)).lineLimit(1).truncationMode(.middle)
+                    if config.added?.contains(path) == true { pill("새로 포함",green).fixedSize() }
+                }
+                if !inside { Text(verbatim:path).font(.system(size:12)).lineLimit(1).truncationMode(.middle) }
+                if let note { Text(note).font(.system(size:12)).fixedSize(horizontal:false,vertical:true) }
+                // 상위 폴더를 찾을 수 없으면 그 아래의 저장소마다 같은 내용을 되풀이하지 않는다.
+                if let problem = problems[path], !inside || problems[config.parent ?? ""] == nil { Text(problem).font(.system(size:12,weight:.semibold)).foregroundStyle(.red) }
             }
             Spacer(minLength:0)
         }.contentShape(Rectangle()).help(path)
@@ -76,9 +141,11 @@ struct FolderCards: View {
 }
 
 struct ProjectSource: View {
+    let config: ProjectConfig
     /// 아래에 소스 검색 결과를 보여 줄 폴더. 연결된 폴더가 없으면 비어 있다.
     let path: String
     @State private var problems = [String:String]()
+    private var paths: [String] { config.folders.map(\.path) }
     @State private var expanded = Set<SourceScan.Kind>()
     @State private var refresh = 0
     @State private var scan: SourceScan?
@@ -87,9 +154,11 @@ struct ProjectSource: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if path.isEmpty && config.parent == nil {
                 VStack(spacing:12) {
                     Image(systemName:"folder.badge.plus").font(.system(size:28,weight:.medium)).foregroundStyle(purple)
                     Text("프로젝트 소스 연결").font(.system(size:17,weight:.bold))
+                    Text("소스가 있는 폴더를 선택해 주세요.\n백엔드와 프론트엔드처럼 여러 저장소를 모아 둔 폴더를 선택하면 모두 연결합니다.").font(.system(size:14)).lineSpacing(4).multilineTextAlignment(.center)
                     Button("폴더 선택",action:browse).buttonStyle(OrchButton(.primary)).padding(.top,6)
                 }.frame(maxWidth:.infinity).frame(height:214).background(mist,in:RoundedRectangle(cornerRadius:14))
                 HStack(spacing:8) {
@@ -97,9 +166,15 @@ struct ProjectSource: View {
                     Text("Orch는 마지막 커밋에서 스토리별 브랜치를 만들어 작업합니다.")
                 }.padding(.leading,4)
             } else {
+                cards(problems)
             }
             }
             // 연결이 끊긴 디스크는 응답이 늦을 수 있으므로 화면을 그릴 때 확인하지 않는다.
+            let config = config, paths = paths
+                var found = Dictionary(paths.map { ($0,Worktree.problem($0)) }) { first,_ in first }.compactMapValues { $0 }
+                for path in paths where config.inParent(path) && Worktree.missing(path) { found[path] = "폴더를 찾을 수 없습니다. 삭제했거나 이름을 바꾼 저장소이면 제외해 주세요." }
+                // 상위 폴더는 저장소가 아니므로 폴더가 있는지만 확인한다.
+            }.value
         }.task(id: [path, String(refresh)], priority: .utility) {
             scan = nil
             filter = ""
@@ -207,12 +282,59 @@ private struct SourceScan: Sendable {
 extension Workspace {
     var projectManager: some View {
         let old = settingsProject
+            close:{ modal = ""; AnalysisQueue.shared.prune() }, remove:{
                 let remaining = items.filter { $0.project != old }
                 let next = f.project == old ? 0 : items[..<index].filter { $0.project != old }.count
+    }
+    /// 상위 폴더를 지정한 프로젝트의 저장소 목록을 디스크와 맞춘다. 새로 추가한 저장소는 분석 대기열에 넣고 경로를 돌려준다.
+    @discardableResult func refreshFolders(_ project:String) async -> [String] {
+        guard !locked, let next = await ProjectConfig.refreshed(project,items:{ items }) else { return [] }
+        items = next.items; next.config.save(project); save(); reconnect(project)
+        AnalysisQueue.shared.add(next.added)
+        return next.added
+    }
+    /// 저장소를 옮긴 스토리의 worktree를 다시 연결한다. 리뷰 중인 스토리는 worktree를 준비하는 단계를 다시 거치지 않으므로 여기에서도 고친다.
+    private func reconnect(_ project:String) {
+        for story in items where story.project == project { if let path = story.workPath { try? Worktree.reconnect(path,to:story.config.path) } }
+    }
+}
+
+@MainActor final class AnalysisQueue: ObservableObject {
+    enum State: Equatable {
+        case idle, waiting, running, failed(String), stopped, noAgent
+        /// 기다리면 분석 결과가 생길 수 있는 상태
+        var isPending:Bool { self == .waiting || self == .running }
+    }
+    @Published private(set) var waiting = [String]()
+    /// 결과 없이 끝난 저장소. 이번 실행에서만 기억한다.
+    @Published private var ended = [String:State]()
+    /// 저장한 결과. 열려 있는 설정 화면이 고치고 있는 값에도 반영한다.
+
+        start()
+    }
+    func stop(_ path:String) { ended[path] = .stopped; remove([path]) }
+    private func remove(_ paths:[String]) {
+        waiting.removeAll(where:paths.contains)
+    }
+    /// 저장하지 않고 닫은 저장소처럼 저장된 어느 프로젝트에도 연결되지 않은 저장소를 뺀다. paths를 지정하면 그 가운데에서만 뺀다.
+    func prune(_ paths:[String]? = nil) {
+        let saved = Set(ProjectConfig.names.flatMap { ProjectConfig.load($0).folders.map(\.path) })
+    }
+    func pending(_ config:ProjectConfig) -> [String] {
+    }
+
+    private func start() {
+        }
+    }
+        for name in ProjectConfig.names {
+            var config = ProjectConfig.load(name), item = config.folder(path)
+            guard item.path == path else { continue }
+        }
     }
 }
 
 extension ProjectDefaults {
+    struct NoAgent: LocalizedError { var errorDescription:String? { "단계별 설정에서 요구사항 에이전트를 선택한 뒤 다시 분석해 주세요. 명령을 직접 입력해도 됩니다." } }
         try Task.checkCancellation()
         저장소 루트에서 실행할 기존 빌드 명령과 단위 테스트 명령을 찾으세요. 프로젝트가 정한 스크립트, 래퍼, 패키지 관리자와 커버리지 옵션을 우선하세요.
         각각 단일 명령만 사용하세요. 설치, 배포, 서버 실행, 셸 연산자, 환경 변수, 비밀값은 제외하세요.
@@ -275,11 +397,15 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
 
     let original:String, names:[String], count:Int, canDelete:Bool, busy:Bool
     @State var page = 0
+    /// using은 폴더를 사용하는 진행 중인 스토리의 수이고, refresh는 상위 폴더의 저장소 목록을 디스크와 맞춘다.
+    let using:([String])->Int, refresh:() async->Void
+    @ObservedObject private var queue = AnalysisQueue.shared
     @State private var name = ""
     @State private var config = ProjectConfig()
     @State private var confirm = false
     @State private var browse = false
     @State private var browseVault = false
+    @State private var asking:(title:String,message:String,button:String,action:()->Void)?
     @State private var selected = ""
     private var paths:[String] { config.folders.map(\.path) }
     /// 세 탭에서 함께 보고 있는 폴더. 연결된 폴더가 없으면 비어 있다.
@@ -288,7 +414,19 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
         let path = current   // 폴더를 바꾸는 동안 입력란이 이전 폴더의 값을 새 폴더에 쓰지 않게 한다.
         return Binding(get:{ config.folder(path) },set:{ if $0.path == path { config.set($0) } })
     }
+    private func connect(_ path:String) {
+        let first = config.path.isEmpty && config.parent == nil, new = config.connect(path)
+        if first && config.parent == nil { page = 1 }
     }
+    /// 진행 중인 스토리가 사용하는 폴더이면 먼저 묻는다.
+        let count = using(paths), action = { action(); queue.prune(paths) }
+        guard count > 0 else { return action() }
+        asking = (title,"진행 중인 스토리 \(count)개가 " + (exclude ? "이 저장소를 사용하고 있습니다. 제외하고" : "이 폴더의 저장소를 사용하고 있습니다. 연결을 해제하고") + " 저장하면 이 스토리는 구현과 테스트를 진행할 수 없습니다. "
+    }
+    private func cards(_ problems:[String:String]) -> FolderCards {
+        func name(_ path:String) -> String { (path as NSString).lastPathComponent }
+            exclude:{ path in ask([path],"‘\(name(path))’ 저장소를 제외할까요?",exclude:true) { config.exclude(path) } },
+            restore:connect,
     }
     private func makePrimary(_ path:String) {
         selected = current   // 기본 폴더가 바뀌어도 보고 있던 폴더를 유지한다.
@@ -297,6 +435,7 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
     var body:some View {
         Group {
             if browse {
+                FolderBrowser(path:config.parent.map { ($0 as NSString).deletingLastPathComponent } ?? (config.path as NSString).deletingLastPathComponent,connected:Set(paths),parent:config.parent,cancel:{ browse = false },select:connect)
             } else if browseVault {
             } else if confirm {
                 VStack(alignment:.leading,spacing:20) {
@@ -306,6 +445,8 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
                 }
             } else { editor }
         }.frame(width:680,height:confirm ? 160 : 512).padding(28).buttonStyle(OrchButton()).foregroundStyle(ink)
+            .orchConfirm(asking?.title ?? "",isPresented:Binding(get:{ asking != nil },set:{ if !$0 { asking = nil } }),message:asking?.message ?? "",confirm:asking?.button ?? "",role:.danger) { asking?.action() }
+            .clipShape(RoundedRectangle(cornerRadius:20))
             .background { RoundedRectangle(cornerRadius:20).fill(.white).shadow(color:ink.opacity(0.16),radius:28,y:12) }
     }
     private var editor:some View {
@@ -330,6 +471,7 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
                 }
             if duplicate { Text("이미 같은 이름의 프로젝트가 있습니다.").foregroundStyle(.red) }
             if let problem { Text(verbatim:problem).foregroundStyle(.red) }
+            }
             HStack(spacing:10) {
                 if !original.isEmpty {
                     Button("프로젝트 삭제") { confirm = true }.buttonStyle(OrchButton(.danger)).disabled(!canDelete)
@@ -361,9 +503,13 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
         }.buttonStyle(.plain).accessibilityValue(page == i ? "선택됨" : "")
     }
     private var environmentBar:some View {
+        let config = folder.wrappedValue, state = queue.state(current)
         return HStack(spacing:12) {
             Image(systemName:"cpu").foregroundStyle(purple)
             VStack(alignment:.leading,spacing:4) {
+                else if state == .waiting { Text("다른 저장소의 분석이 끝나면 이 저장소를 분석합니다.").bold() }
+                else if case .failed(let error) = state { Text(verbatim:error).foregroundStyle(.red) }
+                else if state == .noAgent { Text(ProjectDefaults.NoAgent().localizedDescription).foregroundStyle(.red) }
                 else if config.path.isEmpty { Text("소스 폴더를 연결하면 프로젝트 설정을 자동으로 불러옵니다.") }
                 else if let defaults = config.detected {
                     Text(verbatim:defaults.summary.isEmpty ? "프로젝트 분석 완료" : defaults.summary).bold()
@@ -371,6 +517,7 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
                 } else { Text("프로젝트에서 빌드와 테스트 설정을 불러올 수 있습니다.") }
             }
             Spacer()
+            if state.isPending { Button("분석 중지") { queue.stop(current) } }
             else if !config.path.isEmpty {
             }
         }.padding(12).background(mist,in:RoundedRectangle(cornerRadius:12))

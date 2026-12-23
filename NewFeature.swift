@@ -4,6 +4,7 @@ struct NewFeature: View {
     @Environment(\.dismiss) private var dismiss
     @State var project: String
     let number: Int
+    let refreshFolders: (String) async -> Void
     let openSettings: (String) -> Void
     let create: (Feature) -> Void
     /// 연결된 소스 폴더가 없을 때의 안내. 설정을 읽어야 하므로 프로젝트 이름이 바뀔 때만 구한다.
@@ -82,6 +83,9 @@ struct NewFeature: View {
                 Spacer(); Button("취소") { dismiss() }.keyboardShortcut(.cancelAction)
             }
         }.padding(24).frame(width:590).buttonStyle(OrchButton())
+        .task(id:projectName) {
+            await refreshFolders(projectName)
+        }
         .task(id:request) {
             guard let url = request else { return }
             do {
