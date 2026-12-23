@@ -9,6 +9,7 @@ struct ProjectConfig: Codable {
     var path = "", build = "", unit = "", integration = "", system = "", baseURL = ""
     var detected: ProjectDefaults?
     var repository: RepositoryLink?
+    var unconfirmed: [String]?
     var vaultFolder: String?   // 관련 문서로 사용할 Obsidian 폴더. 프로젝트 단위이므로 첫 폴더에만 둔다.
     var parent: String?        // 저장소를 모아 둔 상위 폴더. 바로 아래의 저장소를 모두 연결하고, 나중에 추가한 저장소도 포함한다.
     var excluded: [String]?    // 상위 폴더의 저장소 가운데 제외한 것의 경로
@@ -89,6 +90,21 @@ struct ProjectConfig: Codable {
         if unit.isEmpty || unit == detected?.unit { unit = next?.unit ?? "" }
         if baseURL.isEmpty || baseURL == detected?.baseURL { baseURL = next?.baseURL ?? "" }
         detected = next
+    }
+    private static func trimmed(_ command:String) -> String { command.trimmingCharacters(in:.whitespacesAndNewlines) }
+    /// 에이전트가 찾은 값을 반영하고, 이미 확인한 명령과 다른 명령은 확인 전으로 기록한다. 사용자가 입력한 값이 있어서 반영하지 않은 명령도 "기본값" 버튼으로 쓸 수 있으므로 함께 기록한다.
+    mutating func applyDetected(_ next:ProjectDefaults) {
+        applyDefaults(next)
+        unconfirmed = new.isEmpty ? nil : new.sorted()
+    }
+    func needsConfirmation(_ command:String) -> Bool { unconfirmed?.contains(Self.trimmed(command)) == true }
+    /// 지금 설정된 명령 가운데 사용자가 아직 확인하지 않은 것
+    var unconfirmedCommands:[(kind:String,command:String)] { zip(["빌드","단위 테스트","통합 테스트","시스템 테스트"],[build,unit,integration,system]).filter { needsConfirmation($1) }.map { (kind:$0,command:$1) } }
+        unconfirmed?.removeAll(where:shown.contains); if unconfirmed?.isEmpty == true { unconfirmed = nil }
+    }
+    /// 확인하지 않은 명령이 있어서 실행할 수 없는 이유
+    var confirmationNotice:String? {
+        let kinds = unconfirmedCommands.map { $0.kind + " 명령" }
     }
     private static let namesKey = "orch.project.names"
     static var names: [String] { defaults.stringArray(forKey:namesKey) ?? [] }
@@ -964,6 +980,29 @@ enum Worktree {
         kept = try refused(moved.path,d.worktree); precondition(kept && (try? fm.destinationOfSymbolicLink(atPath:file.path)) != nil,"심볼릭 링크를 고쳤습니다")
         try fm.removeItem(at:file); try fm.moveItem(at:real,to:file); _ = try Worktree.prepare(path:moved.path,id:UUID(uuidString:d.worktree.lastPathComponent)!)
         print("Renamed repositories, copies and worktree reconnection passed")
+    }
+    /// 에이전트가 찾은 명령은 사용자가 확인하기 전까지 확인 전으로 남는지 확인한다.
+    static func confirmations() throws {
+        let project = UUID().uuidString; defer { ProjectConfig.remove(project) }
+        func commands(_ config:ProjectConfig) -> [String] { config.unconfirmedCommands.map { $0.kind + ":" + $0.command } }
+        // 예전 데이터와 직접 입력한 명령은 확인한 것이고, 같은 명령을 다시 찾아도 그대로이다
+        var old = try JSONDecoder().decode(ProjectConfig.self,from:Data(#"{"path":"/w/app","build":"make","unit":"make test","integration":"","system":"","baseURL":"","detected":{"build":"make","unit":"make test","baseURL":"","summary":""}}"#.utf8))
+        precondition(commands(old).isEmpty && old.confirmationNotice == nil && !old.needsConfirmation("make") && !old.needsConfirmation(""))
+        old.applyDetected(ProjectDefaults(build:"make ",unit:"make test")); precondition(old.unconfirmed == nil,"확인한 명령을 다시 묻습니다: \(old.unconfirmed ?? [])")
+        // 다시 분석해서 바뀐 명령만 확인 전이 된다
+        old.applyDetected(ProjectDefaults(build:"make",unit:"make check")); precondition(commands(old) == ["단위 테스트:make check"],"\(commands(old))")
+
+        var config = ProjectConfig(path:"/w/app"); config.applyDetected(ProjectDefaults(build:"npm run build",unit:"npm test"))
+        // 확인하지 않은 채로 다시 분석하면 같은 명령도 확인 전으로 남는다
+        config.applyDetected(ProjectDefaults(build:"npm run build",unit:"npm test")); precondition(config.unconfirmedCommands.count == 2,"다시 분석하면 확인한 것이 됩니다")
+        // 폴더별로 저장하고 다시 읽는다. 사용자가 고친 명령은 확인한 것이 된다
+        config.add(["/w/web"]); config.set({ var item = config.folder("/w/web"); item.applyDetected(ProjectDefaults(build:"tsc")); return item }()); config.save(project)
+        var saved = ProjectConfig.load(project); precondition(saved.folders.map(commands) == [["빌드:npm run build","단위 테스트:npm test"],["빌드:tsc"]] && saved.folder("/w/web").confirmationNotice?.contains("‘web’의 빌드 명령은") == true)
+        saved.unit = "npm test -- --coverage"; precondition(commands(saved) == ["빌드:npm run build"])
+        // 사용자가 입력한 명령이 있어서 반영하지 않은 명령은 "기본값"으로 바꾸면 확인해야 한다
+        var typed = ProjectConfig(path:"/w/app",build:"make mine"); typed.applyDetected(ProjectDefaults(build:"make found")); precondition(typed.build == "make mine" && commands(typed).isEmpty)
+        precondition(ProjectConfig.load(project).folders.allSatisfy { $0.confirmationNotice == nil && !$0.needsConfirmation($0.build) })
+        print("Command confirmation passed")
     }
     @MainActor static func queue() async throws {
         let project = UUID().uuidString, place = Worktree.home.appendingPathComponent("queue"), all = ["a","b","c","d"].map { place.path + "/" + $0 }; defer { ProjectConfig.remove(project) }

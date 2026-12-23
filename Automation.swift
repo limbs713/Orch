@@ -190,7 +190,9 @@ extension Feature {
 
 enum Automation {
     static func baseline(feature:Feature,root:URL) async throws -> String? {
+        let config = feature.config, command = config.unit
         guard !command.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty else { return nil }
+        let (code,log) = try await execute(command,config:config,root:root,base:"",report:{ _ in })
         return code == 0 ? coverage(log) : nil
     }
 
@@ -208,6 +210,7 @@ enum Automation {
         }
         if stage >= 5, RequirementDraft.ticketURL(settings.baseURL) == nil { throw AutomationError(errorDescription:"프로젝트 설정에 테스트 서버 주소를 입력해 주세요.") }
         await report("\(stages[stage]) 실행 중")
+        let (code,output) = try await execute(command,config:settings,root:root,base:settings.baseURL,report:report)
         if code == 126 || code == 127 { throw AutomationError(errorDescription:"실행 명령을 찾지 못했거나 권한이 없습니다. 프로젝트 설정과 설치 상태를 확인해 주세요.\n" + output.suffix(500)) }
         return assess(feature:feature,stage:stage,code:code,output:output)
     }
@@ -264,6 +267,9 @@ enum Automation {
         return values.keys.sorted().map { "\($0) \(values[$0]!)%" }.joined(separator:"\n")
     }
 
+    /// 프로젝트 설정의 명령은 모두 여기에서 실행한다. 사용자가 확인하지 않은 명령은 실행하지 않는다.
+    private static func execute(_ command:String,config:ProjectConfig,root:URL,base:String,report:@escaping @Sendable (String) async -> Void) async throws -> (Int32,String) {
+        if config.needsConfirmation(command) { throw AutomationError(errorDescription:config.confirmationNotice) }
         try Task.checkCancellation(); try Worktree.validate(root)
         let fm = FileManager.default, process = Process(), home = fm.homeDirectoryForCurrentUser.path
         process.currentDirectoryURL = root; process.executableURL = URL(fileURLWithPath:"/bin/zsh"); process.arguments = ["-f","-o","pipefail","-c",command]
@@ -339,6 +345,16 @@ enum Automation {
         precondition(!Automation.assess(feature:f,stage:4,code:1,output:evidence.log).passed)
         var detached = f; detached.sourceFolder = "/removed/app"
         do { _ = try await Automation.run(feature:detached,root:root,stage:4,report:{_ in}); fatalError("detached folder") } catch { precondition(error.localizedDescription == detached.detachedNotice && error.localizedDescription.contains("‘app’"),error.localizedDescription) }
+        // 에이전트가 찾은 명령은 사용자가 확인하기 전에는 실행하지 않는다. 오류는 자동으로 다시 구현하는 종류가 아니다
+        let marks = ["built","tested"].map(root.appendingPathComponent), before = config; config.build = ""; config.unit = ""
+        config.applyDetected(ProjectDefaults(build:"touch built",unit:"touch tested && echo 'TOTAL 85%'")); config.save(project)
+        let waiting = f, runs:[() async throws -> Void] = [{ _ = try await Automation.run(feature:waiting,root:root,stage:3,report:{_ in}) },{ _ = try await Automation.run(feature:waiting,root:root,stage:4,report:{_ in}) },{ _ = try await Automation.baseline(feature:waiting,root:root) }]
+        for run in runs {
+            do { try await run(); fatalError("확인하지 않은 명령을 실행했습니다") } catch { precondition(error is AutomationError && error.localizedDescription == config.confirmationNotice,"\(error)") }
+        }
+        precondition(marks.allSatisfy { !fm.fileExists(atPath:$0.path) },"확인하지 않은 명령을 실행했습니다")
+        precondition(marks.allSatisfy { fm.fileExists(atPath:$0.path) }); for mark in marks { try fm.removeItem(at:mark) }
+        config = before; config.unit = "sleep 20"; config.save(project)
         let task = Task { try await Automation.run(feature:f,root:root,stage:4,report:{_ in}) }
         try await Task.sleep(nanoseconds:350_000_000); task.cancel()
         do { _ = try await task.value; fatalError("Expected cancellation") } catch is CancellationError {}

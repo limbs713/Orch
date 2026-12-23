@@ -497,7 +497,34 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
             }
         }
     }
+    @ViewBuilder private func confirmation(_ names:[String]) -> some View {
+        if !waiting.isEmpty {
+            VStack(alignment:.leading,spacing:12) {
+                HStack(alignment:.top,spacing:12) {
+                    VStack(alignment:.leading,spacing:4) {
+                    }
+                    Spacer()
+                }
+                ForEach(waiting,id:\.0.path) { item,name in
+                    HStack(alignment:.top,spacing:12) {
+                        VStack(alignment:.leading,spacing:6) {
+                            Text(verbatim:name).font(.system(size:14,weight:.bold)).help(item.path)
+                            ForEach(item.unconfirmedCommands,id:\.kind) { kind,command in
+                                HStack(alignment:.firstTextBaseline,spacing:10) {
+                                    Text(kind).font(.callout).frame(width:76,alignment:.leading)
+                                    Text(verbatim:command).font(.callout).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+                                }
+                            }
+                        }
+                        Spacer(minLength:0)
+                    }.padding(12).background(.white,in:RoundedRectangle(cornerRadius:9))
+                }
+            }.padding(12).background(amber.opacity(0.1),in:RoundedRectangle(cornerRadius:12)).overlay(RoundedRectangle(cornerRadius:12).strokeBorder(amber.opacity(0.4)))
+        }
+    }
+    private func tab(_ i:Int,_ title:String,_ icon:String,count:Int = 0) -> some View {
         Button { page = i } label: {
+            HStack(spacing:7) { Image(systemName:icon); Text(title); if count > 0 { pill("확인 \(count)",amber).fixedSize() } }.font(.system(size:14,weight:.semibold)).foregroundStyle(page == i ? purple : ink)
                 .padding(.horizontal,4).frame(height:39).contentShape(Rectangle())
                 .overlay(alignment:.bottom) { Capsule().fill(page == i ? purple : .clear).frame(height:3) }
         }.buttonStyle(.plain).accessibilityValue(page == i ? "선택됨" : "")

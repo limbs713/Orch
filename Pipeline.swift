@@ -97,6 +97,8 @@ extension Workspace {
         }
         var root:URL?, base = original.baseCommit
         if !resuming && stage == 3 && config.build.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty { throw PaneError("프로젝트 설정에서 빌드 명령을 입력해 주세요.") }
+        // 에이전트를 실행한 뒤에 막히면 사용량만 쓰게 되므로 먼저 확인한다. 이어받은 작업은 아래에서 에이전트를 멈추고 고친 파일을 되돌린 뒤에 알린다.
+        if !resuming, let notice { throw PaneError(notice) }
             let (path,start,branch) = try await Task.detached { () throws -> (URL,String?,String?) in
                 let id = try jobFeatureID(original), fresh = !FileManager.default.fileExists(atPath:Worktree.home.appendingPathComponent(id.uuidString).path)
                 return (path,original.baseCommit ?? Worktree.created(path,branch:"orch/" + path.lastPathComponent),branch)
@@ -149,8 +151,10 @@ extension Workspace {
         }
         let raw:String
         do {
+            if notice != nil { job.cancel() }   // 이미 끝난 작업의 결과는 버리지 않는다. 명령은 Automation이 실행하지 않는다.
             raw = try await AgentPanes.shared.run(current,prompt:prompt,originals:originals,resuming:resuming,report:report)
             try Task.checkCancellation()
+        } catch { await revert(); throw notice.map { PaneError($0) } ?? error }
         let answer = AnalysisJob.answer(raw)
         if let remark = AnalysisJob.remark(raw) { items[id].history.append("\(stages[stage]) · 에이전트가 결과와 함께 설명을 남겼습니다: " + remark) }
         if stage < 3 {
