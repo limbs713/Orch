@@ -676,13 +676,17 @@ extension Workspace {
                 if !indices.isEmpty {
                     VStack(alignment:.leading,spacing:14) {
                         Text((success ? "성공" : "실패") + " \(indices.count)").font(.callout.bold()).foregroundStyle(color)
+                        if !success { FailureList(entries:indices.map { entries[$0] },narrow:narrow) }
+                        else { ForEach(indices,id:\.self) { j in
                             let response = entries[j]
                             let heading = HStack(spacing:10) { badge(APIResponse.label(response.status),color); Text(response.condition); Spacer() }
                             if response.noBody { VStack(alignment:.leading,spacing:8) { heading; Text("응답 본문 없음").foregroundStyle(.secondary) }.padding(.leading,20) }
                             else {
                                 DisclosureGroup {
+                                    specColumns(narrow:narrow,indent:20) { responseFields(response) } code: { jsonBlock(response.body,title:"응답") }.padding(.vertical,4)
                                 } label: { heading }.disclosureGroupStyle(OrchDisclosure())
                             }
+                        } }
                     }
                 }
             }
@@ -717,6 +721,44 @@ extension Workspace {
             Text(label).font(.callout.bold()).foregroundStyle(purple)
             if list || lines.count > 1 { bulletList(lines) }
             else { Text(codeText(value)).lineSpacing(5) }
+        }
+    }
+}
+
+/// 왼쪽에 필드 설명, 오른쪽에 JSON을 둔다. 토글 안쪽은 들여쓴 만큼(indent) 왼쪽 열만 줄여서 요청과 응답의 JSON 상자를 세로로 맞춘다. 폭이 좁으면 위아래로 놓는다.
+@ViewBuilder private func specColumns(narrow:Bool,indent:CGFloat = 0,@ViewBuilder fields:() -> some View,@ViewBuilder code:() -> some View) -> some View {
+    if narrow { VStack(alignment:.leading,spacing:20) { fields(); code() }.frame(maxWidth:.infinity,alignment:.leading) }
+    else {
+        HStack(alignment:.top,spacing:36 - indent) {
+            VStack(alignment:.leading,spacing:20) { fields() }.padding(.trailing,indent).frame(maxWidth:.infinity,alignment:.leading)
+            VStack(alignment:.leading,spacing:14) { code() }.frame(minWidth:280,maxWidth:.infinity,alignment:.leading)
+        }
+    }
+}
+/// 실패 응답은 왼쪽 목록에서 고른 하나의 본문만 오른쪽에 보여 준다. 예전 데이터의 응답은 읽을 때마다 id가 바뀌므로 순서 번호로 기억한다.
+private struct FailureList: View {
+    let entries:[APIResponse], narrow:Bool
+    @State var selected = 0
+    var body: some View {
+        let current = entries.indices.contains(selected) ? selected : 0
+        specColumns(narrow:narrow) {
+            VStack(alignment:.leading,spacing:4) {
+                ForEach(entries.indices,id:\.self) { i in
+                    Button { selected = i } label: {
+                        let badge = pill(APIResponse.label(entries[i].status),.red).fixedSize()
+                        let condition = Text(entries[i].condition).multilineTextAlignment(.leading).fixedSize(horizontal:false,vertical:true)
+                        // 한 줄에 다 들어가지 않으면 긴 조건이 좁은 열에 몰리므로 배지 아래에 놓는다.
+                        ViewThatFits(in:.horizontal) {
+                            HStack(spacing:10) { badge; condition }
+                            VStack(alignment:.leading,spacing:6) { badge; condition }
+                        }.frame(maxWidth:.infinity,alignment:.leading).padding(10).background(i == current ? purple.opacity(0.12) : .clear,in:RoundedRectangle(cornerRadius:9)).contentShape(Rectangle())
+                    }.buttonStyle(.plain).textSelection(.disabled).accessibilityAddTraits(i == current ? .isSelected : [])
+                }
+            }
+        } code: {
+            let response = entries[current]
+            if response.body.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty { Text("응답 본문 없음").foregroundStyle(.secondary).padding(.vertical,10) }
+            else { jsonBlock(response.body,title:"응답 · \(response.status)") }
         }
     }
 }

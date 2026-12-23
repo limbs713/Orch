@@ -377,6 +377,36 @@ extension String { var nonEmpty: String? { isEmpty ? nil : self } }
         }
         return xs.isEmpty ? nil : Double(xs.min()! + xs.max()! + 1) / 4
     }
+    @MainActor private static func bitmap(_ screen:some View,width:CGFloat) -> NSBitmapImageRep? {
+        let renderer = ImageRenderer(content:screen.frame(width:width,alignment:.leading).foregroundStyle(ink).background(.white).environment(\.colorScheme,.light))
+        renderer.scale = 2
+        return renderer.cgImage.map { NSBitmapImageRep(cgImage:$0) }
+    }
+    // 실패 응답의 JSON은 아무것도 누르지 않아도 하나만 보이고, 넓은 배치에서는 오른쪽 절반에 놓인다.
+    @MainActor private static func checkFailures() {
+        var x = Feature.samples[0]; x.workID = UUID(); x.designLevel = 1; x.step = 1
+        x.drafted = [Requirement("기능","내용",Scenario("준비","동작","결과"))]
+        var plan = Plan("계정 삭제","DELETE /accounts","{}","200 · {}","관리자","계정","f",invalid:"",missing:"",risk:"",mitigation:"")
+        plan.customResponses = [APIResponse(status:204,condition:"삭제",body:""),APIResponse(status:400,condition:"입력 오류",body:"{\"code\":\"A\"}"),APIResponse(status:404,condition:"없음",body:"{\"code\":\"B\"}")]
+        x.edits = [0:plan]
+        // 비트맵의 색 값은 색 공간 변환으로 지정한 값과 달라지므로, 같은 방법으로 그린 견본을 기준으로 삼는다.
+        guard let box = bitmap(Color(red:0.07,green:0.12,blue:0.22).frame(height:10),width:10)?.colorAt(x:5,y:5)?.usingColorSpace(.sRGB) else { preconditionFailure("견본을 그리지 못했습니다.") }
+        for wide in [false,true] {
+            guard let image = bitmap(workspace.design(1,1,lazy:wide),width:1180) else { preconditionFailure("화면을 그리지 못했습니다.") }
+            var boxes = 0, last = -100, left = image.pixelsWide
+            for y in 0..<image.pixelsHigh {
+                let row = stride(from:0,to:image.pixelsWide,by:4).filter { px in
+                    guard let c = image.colorAt(x:px,y:y)?.usingColorSpace(.sRGB) else { return false }
+                    return abs(c.redComponent - box.redComponent) < 0.02 && abs(c.greenComponent - box.greenComponent) < 0.02 && abs(c.blueComponent - box.blueComponent) < 0.02
+                }
+                if row.count < 20 { continue }
+                if y - last > 8 { boxes += 1 }
+                last = y; left = min(left,row[0])
+            }
+            precondition(boxes == 1,"JSON 상자 \(boxes)개, 넓은 배치 \(wide)")
+            precondition(!wide || left > image.pixelsWide / 2,"JSON 상자의 왼쪽 끝 \(left) / \(image.pixelsWide)")
+        }
+    }
     @MainActor private static func checkAlignment() {
         for (number,method,match) in [(3,"GET",{ (c:NSColor) in c.greenComponent - c.redComponent > 0.3 }),(10,"DELETE",{ c in c.redComponent - c.greenComponent > 0.3 })] {
             var x = Feature.samples[0]; x.workID = UUID(); x.designLevel = 1; x.step = 1
@@ -384,12 +414,14 @@ extension String { var nonEmpty: String? { isEmpty ? nil : self } }
             x.spunOff = Set((0..<10).filter { $0 != number - 1 }.map { x.requirementID(at:$0) })
             x.edits = [number - 1:Plan("지점 선택","\(method) /libraries/{libraryId}","{}","200 · {}","관리자","설정","f",invalid:"",missing:"",risk:"",mitigation:"")]
             // UserDefaults를 읽는 기본값은 모두 인자로 넘긴다.
+            guard x.plans.count == 1, let image = bitmap(screen,width:683),
                   let tag = center(image,{ $0.blueComponent - $0.greenComponent > 0.3 }), let word = center(image,match) else { preconditionFailure("태그나 \(method)를 찾지 못했습니다.") }
             precondition(abs(tag - word) <= 1.5,"FR-\(number) 태그 가운데 \(tag), \(method) 가운데 \(word)")
         }
     }
     @MainActor static func main() throws {
         checkAlignment()
+        checkFailures()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
         defer { try? FileManager.default.removeItem(at:root) }
