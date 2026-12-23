@@ -292,6 +292,8 @@ extension [Feature] {
             if let old = self[i].sourceFolder, let found = moves[old], found.count == 1, !unclear.contains(old) { self[i].follow(old,to:found.first!) }
         }
     }
+    /// 이 폴더를 사용하는 완료되지 않은 스토리의 수. 같은 스토리의 태스크는 하나로 센다. first는 프로젝트의 첫 폴더이다.
+    func using(_ paths:[String],project:String,first:String) -> Int { Set(filter { $0.project == project && $0.completedAt == nil && paths.contains($0.sourceFolder ?? first) }.map { $0.part?.story ?? $0.workID ?? UUID() }).count }
 }
 
 /// 분석하는 에이전트가 읽는 소스 폴더의 사본. 실제 폴더에는 Git이 무시하는 설정 파일처럼 에이전트가 읽으면 안 되는 파일이 있어서 사본만 읽게 한다.

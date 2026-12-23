@@ -1497,6 +1497,11 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         // 프로젝트를 삭제할 때 알리는 스토리의 수는 사이드바의 줄 수와 같다. 태스크가 여럿이어도, 아직 나누기 전이어도 스토리 하나이다.
         var elsewhere = story(); elsewhere.project = "Q"; let counted = live(items,stories + [elsewhere]), usual = live(Feature.samples)
         precondition(["P","Q",plain.project,"없음"].map(counted.storyCount) == [2,1,1,0] && Set(Feature.samples.map(\.project)).allSatisfy { name in usual.storyCount(name) == Feature.samples.count { $0.project == name } })
+        // 저장소의 연결을 해제할 때 알리는 스토리의 수도 태스크가 아니라 스토리로 센다. 다른 스토리와 기존 스토리, workID가 없는 스토리는 따로 센다.
+        var ended = piece(a.id,"batch"), old = plain, sample = Feature.samples[0]; ended.completedAt = Date(); old.project = "P"; old.sourceFolder = back; sample.project = "P"
+        let tasks = [one,two,ended], several = tasks + [piece(empty.id,"backend"),old,sample,sample]
+        func using(_ list:[Feature]) -> [Int] { [[back,front],[back],[front],[batch],folders].map { list.using($0,project:"P",first:back) } }
+        precondition(using(tasks) == [1,1,1,0,1] && using(several) == [5,5,1,0,5] && several.using(folders,project:"Q",first:back) == 0,"\(using(tasks)) \(using(several))")
         // 태스크를 추가할 수 있는 저장소와 API를 줄 수 있는 태스크
         let mine = items.compactMap(\.sourceFolder)
         precondition([[],mine,mine + [batch]].map { live(items,stories,folders:$0).addBlock(a) } == ["연결된 저장소가 없습니다.","모든 저장소에 태스크가 있습니다.",nil])
