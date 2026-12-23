@@ -215,7 +215,37 @@ func paramTree(_ items:[APIParam]) -> [(item:APIParam,depth:Int,label:String)] {
     return walk(nil,0)
 }
 
+/// 마침표 뒤 공백과 줄바꿈에서만 문장을 나눕니다. 1.5나 America/New_York처럼 공백이 없는 마침표와 "1. 항목", "2026. 1. 5."의 번호는 유지합니다.
 func sentences(_ text:String) -> [String] {
+    text.replacingOccurrences(of:#"(?m)(?<!(?:^|[.] )\d{1,2})(?<!(?<!\d)\d{4}(?=[.] \d{1,2}[.]))[.] "#,with:".\n",options:.regularExpression)
+        .components(separatedBy:"\n").map { $0.trimmingCharacters(in:.whitespaces) }.filter { !$0.isEmpty }
+}
+/// 함수 이름과 호출 경로에 붙은 "[신규 제안]", "(신규)" 같은 표시를 뗍니다.
+func unmarked(_ name:String) -> String {
+    name.replacingOccurrences(of:#"[ \t]*[\[(]\s*신규(?:\s*(?:제안|생성|추가|작성|파일|함수|메서드|클래스))?\s*[\])]"#,with:"",options:.regularExpression).trimmingCharacters(in:.whitespaces)
+}
+extension Plan {
+    /// 저장된 값은 그대로 두고, 화면·문서·다음 단계의 프롬프트에 쓸 때 표시와 중복 번호, 작성 과정의 설명을 정리한 값을 돌려줍니다.
+    var tidy: Plan {
+        var p = self; p.function = unmarked(function)
+        guard let detail = customDetail else { return p }
+        func cut(_ s:String,_ pattern:String) -> String { s.replacingOccurrences(of:pattern,with:"",options:.regularExpression).trimmingCharacters(in:.whitespaces) }
+        // 배지와 같은 번호만 뗀다. 다음 번호가 이어지면 본문 안의 열거이므로 그대로 둔다.
+        func number(_ s:String,_ n:Int) -> String { cut(s,#"^\s*\(?\#(n)[.)](?:\s+|(?=[가-힣]))(?!.*\s\(?\#(n+1)[.)]\s)"#) }
+        // "NEW(신규)로 저장", "[신규] 버튼", "상태가 [신규 제안]이면"은 설계 내용이므로 코드 이름 옆과 본문의 처음과 끝에 붙은 표시만 뗀다.
+        let mark = #"[\[(]신규 제안[\])]"#, short = #"[\[(]신규[\])]"#, code = #"\s*(?=`?[A-Za-z_][\w/.]*[:(/.])"#
+        func tags(_ s:String) -> String { cut(s,"^\(mark)\\s*|(?<=[A-Za-z0-9_`)])\\s*\(mark)|\(mark)\(code)|\\s+\(mark)$|^\(short)\(code)|(?<=[.])\\s*\(short)$") }
+        let steps = detail.steps.enumerated().map { i, step -> String in
+            let parts = step.components(separatedBy:" · "), n = i + 1
+            func body(_ s:String) -> String { number(tags(number(s,n)),n) }
+            let cleaned = parts.count > 1 ? [number(unmarked(number(parts[0],n)),n),body(parts.dropFirst().joined(separator:" · "))] : [body(step)]
+            return cleaned.filter { !$0.isEmpty }.joined(separator:" · ").nonEmpty ?? step
+        }
+        let stored = tags(detail.storage), lines = sentences(stored)
+        let kept = lines.filter { line in !(["신규 제안","확인하지 못"].allSatisfy { line.contains($0) } && ["함수명","파일 경로"].contains { line.contains($0) } && !line.contains("트랜잭션")) }
+        p.customDetail = FunctionDetail(steps.joined(separator:"\n"),kept.count < lines.count && !kept.isEmpty ? kept.joined(separator:"\n") : stored,detail.result)
+        return p
+    }
 }
 
 /// JSON 구문 색을 입힙니다. JSON이 아닌 글도 글자를 잃지 않고 그대로 돌려줍니다.
@@ -398,6 +428,7 @@ struct ArchitectureMap: View {
                     pill(c.group,tint(c))
                     Text(c.name).font(.system(size:17,weight:.bold)).fixedSize(horizontal:false,vertical:true).padding(.top,2)
                     Text(c.role).font(.system(size:13)).lineSpacing(5).fixedSize(horizontal:false,vertical:true)
+                    if let source = c.source?.nonEmpty, source != "신규" { Text("참조 · " + source).font(.system(size:12)).lineSpacing(4).fixedSize(horizontal:false,vertical:true).foregroundStyle(.secondary) }
                     let related = Set(graph.links.filter { $0.from == c.name || $0.to == c.name }.flatMap { $0.endpoints ?? [] }.flatMap { requirements[$0] ?? [] }).sorted()
                     if !related.isEmpty { Text("관련 요구사항").font(.system(size:12,weight:.semibold)).padding(.top,4); pills(related,purple) }
                 }
@@ -524,10 +555,12 @@ extension Workspace {
         }
     }
     private func functionDesign(_ p:Plan,_ page:Int) -> some View {
+        let p = p.tidy, detail = p.detail
         let steps = detail.steps
         return VStack(alignment:.leading,spacing:12) {
             Text(p.function).font(.body.bold()).foregroundStyle(purple)
             if page == 0 {
+                Text("호출 순서").font(.caption.bold())
                 ForEach(steps.indices,id:\.self) { i in
                     HStack { Image(systemName:"arrow.turn.down.right").foregroundStyle(purple); Text(steps[i].components(separatedBy:" · ")[0]).font(.body) }
                 }
@@ -539,6 +572,7 @@ extension Workspace {
                         badge(String(i+1),purple)
                         VStack(alignment:.leading,spacing:4) {
                             if parts.count > 1 { Text(parts[0]).font(.callout.bold()).foregroundStyle(purple) }
+                            bulletList(sentences(parts.count > 1 ? parts.dropFirst().joined(separator:" · ") : steps[i]))
                         }
                     }
                 }
@@ -670,9 +704,19 @@ extension Workspace {
         }
     }
 
+    private func bulletList(_ lines:[String]) -> some View {
+        VStack(alignment:.leading,spacing:8) {
+            ForEach(lines.indices,id:\.self) { i in
+                HStack(alignment:.firstTextBaseline,spacing:8) { Text("•").foregroundStyle(.secondary); Text(codeText(lines[i])).lineSpacing(5).fixedSize(horizontal:false,vertical:true) }
+            }
+        }
+    }
+    private func designField(_ label:String, _ value:String, list:Bool = false) -> some View {
         let lines = sentences(value)
         return VStack(alignment:.leading,spacing:8) {
             Text(label).font(.callout.bold()).foregroundStyle(purple)
+            if list || lines.count > 1 { bulletList(lines) }
+            else { Text(codeText(value)).lineSpacing(5) }
         }
     }
 }

@@ -42,6 +42,7 @@ extension Feature {
             } else if contracts.indices.contains(i) {
                 let p = contracts[i]
                 if stage == 4 {
+                    let p = p.tidy
                     add("예외 처리",p.risk,p.function,p.mitigation,2)
                 } else {
                     for (j,response) in p.responses.enumerated() {

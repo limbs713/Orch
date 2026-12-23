@@ -99,8 +99,18 @@ private extension Plan {
         return lines
     }
 }
+/// 문자열 대신 문장 배열로 와도 받습니다.
+private struct JoinedText: Decodable {
+    let value:String
+    init(from decoder:Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        value = try (try? c.decode([String].self))?.joined(separator:"\n") ?? c.decode(String.self)
+    }
+}
 private struct DetailOutput: Decodable {
     struct Detail: Decodable {
+        let fr, function, result, risk, mitigation:String
+        let storage:JoinedText
         let calls:[String]
         let symptom, cause, severity: Lossy<String>?
     }
@@ -191,8 +201,15 @@ extension Feature {
         설명은 다음 칸에 나누어 적고 모든 문장을 "~입니다" 또는 "~합니다"로 끝내세요. summary는 무엇을 하는 API인지 1~2문장으로 적고, caution은 호출하기 전에 꼭 알아야 할 제한이 있을 때만 적으세요. 파라미터와 응답 필드의 description에는 의미만 한두 문장(각 60자 안팎)으로 적으세요. 길이·범위·형식은 constraint에, 가능한 값은 values에 value(문자열)와 meaning(짧은 명사)으로, 특정 조건에서만 필수이면 그 조건은 requiredWhen에 분리하세요. summary, caution, description, constraint, requiredWhen 안의 코드 값과 필드 이름은 백틱(`)으로 감싸세요.
         본문이 있는 성공 응답마다 fields에 params와 같은 형식(in과 required 제외)으로 응답 필드를 적으세요. 본문이 배열이면 항목 하나의 필드를 적으세요. 두 개 이상의 API가 같은 구조를 돌려주면 objects에 한 번만 정의하고, 응답에는 fields 대신 object에 그 이름만 적으세요. 객체를 목록으로 감싸 돌려주면 object와 함께 감싼 필드(items, nextCursor 등)만 fields에 적으세요. 확인하지 못한 값은 지어내지 말고 생략하세요.
         """# : #"""
+        {"details":[{"fr":"FR-01-01","function":"함수명(매개변수) → 반환 타입","calls":["파일 경로:함수명 · 처리 내용과 분기 조건"],"storage":"트랜잭션 범위와 DB 처리","result":"정상 처리 결과","risk":"예외 조건","mitigation":"대응 방법","symptom":"예외 발생 시 사용자에게 보이는 증상","cause":"예외의 원인","severity":"Critical, Major, Minor 중 하나"}]}
+        승인된 API를 변경하지 마세요. 프로젝트에서 확인한 파일과 실제 함수명을 우선 사용하고, 새로 만들 파일과 함수도 같은 형식으로 이름만 적으세요. 이름에 "신규"나 "제안" 같은 표시를 붙이지 마세요. symptom, cause, severity는 설계 자료나 작업 공간에서 근거를 확인한 항목만 적고, 확인하지 못하면 지어내지 말고 생략하세요.
+        calls에는 함수 하나를 한 항목으로 실행 순서대로 적으세요. 화면에서 순서대로 1부터 번호를 붙이므로 번호를 직접 쓰지 마세요. 처리 내용은 동작이나 조건마다 한 문장으로 나누고 마침표로 끝내세요.
+        storage의 첫 문장에는 트랜잭션의 범위를 calls의 순서 번호로 적으세요. 예: "3~5를 하나의 트랜잭션으로 처리합니다. 5에서 실패하면 3과 4에서 저장한 내용도 되돌립니다." 번호는 이 항목의 calls에 실제로 있어야 합니다. 범위에는 데이터를 저장·수정·삭제하는 단계를 모두 넣고, 같은 트랜잭션에서 잠그거나 다시 확인해야 하는 조회 단계도 넣으세요. 트랜잭션이 필요 없으면 그 이유를 한 문장으로 적으세요. 예: "조회만 하므로 트랜잭션이 필요 없습니다." 저장소와 제약 조건은 그다음 문장에 적으세요.
+        모든 값에는 설계 내용만 적으세요. 기존 코드를 확인하지 못했다거나 이름을 임의로 정했다는 등 작성 과정에 대한 설명은 넣지 마세요.
         """#
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        var tidied = self; tidied.edits = edits?.mapValues(\.tidy)
+        var fields = tidied.designFields
         // After a released hold, the earlier API stays in edits as reference until every active requirement is designed again.
         let context = String(decoding:(try? encoder.encode(fields)) ?? Data(),as:UTF8.self)
         return """
@@ -243,9 +260,14 @@ extension Feature {
             let contracts = plans
             guard let output = try? JSONDecoder().decode(DetailOutput.self,from:data), output.details.count == reqs.count, contracts.count == reqs.count else { throw InvalidDesign() }
             for (i,d) in output.details.enumerated() {
+                guard d.fr == requirementID(at:indices[i]), !d.calls.isEmpty, d.calls.allSatisfy(present), [d.function,d.storage.value,d.result,d.risk,d.mitigation].allSatisfy(present) else { throw InvalidDesign() }
                 var p = contracts[i]; p.function = d.function; p.risk = d.risk; p.mitigation = d.mitigation
+                // 항목 안의 줄바꿈은 단계 번호를 트랜잭션 범위와 어긋나게 하므로 공백으로 바꾼다. 항목이 하나면 줄마다 한 단계다.
+                let calls = d.calls.count > 1 ? d.calls.map { $0.replacingOccurrences(of:"\n",with:" ") } : d.calls
+                p.customDetail = FunctionDetail(calls.joined(separator:"\n"),d.storage.value,d.result)
                 let fm = FMEA(symptom:clean(d.symptom?.value),cause:clean(d.cause?.value),severity:["critical":"Critical","major":"Major","minor":"Minor"][clean(d.severity?.value)?.lowercased() ?? ""])
                 p.fmea = fm.symptom == nil && fm.cause == nil && fm.severity == nil ? nil : fm
+                updated[indices[i]] = p.tidy
             }
         }
         invalidate(after:stage)

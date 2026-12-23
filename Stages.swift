@@ -35,6 +35,7 @@ extension Workspace {
                 let p = plans[i]
                 Divider()
                 Toggle(isOn:.constant(f.completedTasks?.contains(i) == true)) { HStack { badge(f.activeRequirementID(at:i),purple).fixedSize(); Text(p.name).bold() } }.toggleStyle(OrchToggle()).disabled(true)
+                Text(p.tidy.function).font(.body).foregroundStyle(purple)
                 Text(p.mitigation)
             }
             Divider()
@@ -212,6 +213,9 @@ struct PlanEditor: View {
     @State private var detail: FunctionDetail
     @State private var responses: [APIResponse]
     init(plan:Plan,stage:Int,save:@escaping (Plan)->Void) {
+        let shown = stage == 2 ? plan.tidy : plan
+        _plan = State(initialValue:shown)
+        _detail = State(initialValue:shown.detail)
         _responses = State(initialValue:plan.responses)
         self.stage = stage; self.save = save
     }
@@ -274,6 +278,7 @@ struct PlanEditor: View {
                         responseSection(true); responseSection(false)
                     } else {
                         field("함수 이름 · 매개변수 · 반환 타입",$plan.function)
+                        field("처리 순서와 분기 조건 · 번호 없이 한 줄에 한 단계씩 입력하세요",$detail.calls)
                         field("정상 처리 결과",$detail.result)
                         field("예외 조건",$plan.risk); field("예외 처리",$plan.mitigation)
                     }

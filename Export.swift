@@ -83,6 +83,7 @@ struct FeatureDocuments {
         let notice = "> 내보낸 날짜: \(date) (UTC) · \(cell(f.project)) · \(f.historyTitle)"
         let reqs = f.requirements
         let indices = f.requirementIndices
+        let plans = f.plans.map(\.tidy)
         let units = f.managed && f.step < 2 ? [] : f.checks(4)
         let integration = f.step >= 1 ? f.checks(5) : []
         let system = f.checks(6)
@@ -199,6 +200,7 @@ struct FeatureDocuments {
 
         ## 3. 도메인별 상세 설계
         \(section(2, table("함수|호출 순서와 분기|DB 처리|정상 처리 결과|예외 조건|대응", plans.map { p in
+            [p.function,p.detail.steps.enumerated().map { "\($0.offset+1). \($0.element)" }.joined(separator:"\n"),p.detail.storage,p.detail.result,p.risk,p.mitigation]
         })))
 
         ## 4. 호출 흐름 (Call Flows)
@@ -560,6 +562,57 @@ extension String { var nonEmpty: String? { isEmpty ? nil : self } }
         feature.invalidate(after:1)
         precondition(feature.designLevel == 1 && feature.plans[0].function.isEmpty && feature.versions?.count == 2 && feature.results == nil)
         do { try feature.syncDocs(root:root); preconditionFailure() } catch {}
+        // 상세 설계의 "신규 제안" 표시, 중복 번호, 작성 과정 설명을 정리한다. 실패 항목은 모아서 한 번에 알린다.
+        do {
+            var failed = [String]()
+            func expect(_ ok:Bool,_ label:String) { if !ok { failed.append(label) } }
+            var base = Feature.samples[0]; base.workID = UUID(); base.designLevel = 0; try base.acceptDesign(contract,stage:1); base.step = 2
+            let function = "findRoute(from: Place, to: Place) → WalkRoute [신규 제안]"
+            let calls = ["[신규 제안] campus/route/RouteCache:find · 1. 오늘 계산한 길이 있으면 그 길을 바로 돌려줍니다.",
+                         "[신규 제안] campus/route/WalkPlanner:plan · 2. 계단이 가장 적은 길을 계산합니다. 5초 안에 끝나지 않으면 504 ROUTE_TIMEOUT을 반환합니다.",
+                         "[신규 제안] campus/route/RouteCache:keep · 3. 계산한 길을 자정까지 보관합니다."]
+            let storage = "계산한 길은 메모리에만 두고 자정에 지웁니다. 기존 코드와 스키마를 확인하지 못해, 이 문서의 파일 경로와 함수명은 모두 신규 제안이며 저장소 이름은 설계 자료를 따릅니다."
+            let cleanStorage = "계산한 길은 메모리에만 두고 자정에 지웁니다."
+            func answer(_ function:String,_ calls:[String],_ storage:Any) throws -> String {
+                let row:[String:Any] = ["fr":"FR-01-01","function":function,"calls":calls,"storage":storage,"result":"복제","risk":"경합","mitigation":"잠금"]
+                return String(decoding:try JSONSerialization.data(withJSONObject:["details":[row]]),as:UTF8.self)
+            }
+            var fresh = base; try fresh.acceptDesign(try answer(function,calls,storage),stage:2)
+            let detail = fresh.plans[0].detail
+            expect(fresh.plans[0].function == "findRoute(from: Place, to: Place) → WalkRoute","1 function")
+            expect(detail.steps.count == 3 && detail.steps[1] == "campus/route/WalkPlanner:plan · 계단이 가장 적은 길을 계산합니다. 5초 안에 끝나지 않으면 504 ROUTE_TIMEOUT을 반환합니다." && detail.steps[2] == "campus/route/RouteCache:keep · 계산한 길을 자정까지 보관합니다.","1 steps")
+            expect(detail.storage == cleanStorage,"1 storage")
+            var old = base; var plan = old.plans[0]; plan.function = function; plan.risk = "경합"; plan.mitigation = "잠금"
+            plan.customDetail = FunctionDetail(calls.joined(separator:"\n"),storage,"복제"); old.edits = [old.requirementIndices[0]:plan]; old.designLevel = 2
+            let units = old.checks(4).map { [$0.setup,$0.action,$0.expected].joined(separator:"\n") }.joined(separator:"\n")
+            let lld = FeatureDocuments(f:old).files()["LLD_열람실-빈자리-보기.md"]!, prompt = old.codePrompt(3,failure:nil)
+            for (name,text) in [("checks",units),("LLD",lld),("codePrompt",prompt)] {
+                expect(text.contains("WalkPlanner") && !text.contains("신규 제안"),"2 \(name) 신규 제안")
+                expect(!text.contains("· 1. ") && !text.contains("· 3. "),"2 \(name) 중복 번호")
+            }
+            expect(old.designFields["FR-01-01 · 함수"] == [function,calls.joined(separator:"\n"),storage,"복제"].joined(separator:"\n"),"2 designFields 원문")
+            var listed = base; do { try listed.acceptDesign(try answer("f()",["a.swift:f"],["1~1을 처리합니다.","저장소입니다."]),stage:2); expect(listed.plans[0].detail.storage == "1~1을 처리합니다.\n저장소입니다.","3 storage 배열") } catch { expect(false,"3 storage 배열 거부") }
+            for empty:Any in ["",[String](),["  "]] { var bad = base; do { try bad.acceptDesign(try answer("f()",["a.swift:f"],empty),stage:2); expect(false,"3 빈 storage") } catch {} }
+            var broken = base; try broken.acceptDesign(try answer("f()",["a.swift:f · 첫째입니다.\n둘째입니다.","b.swift:g · 셋째입니다."],"DB"),stage:2)
+            expect(broken.plans[0].detail.steps == ["a.swift:f · 첫째입니다. 둘째입니다.","b.swift:g · 셋째입니다."],"4 단계 수")
+            let keep = ["상태를 NEW(신규)로 저장합니다.","[신규] 버튼을 누르면 등록 화면을 엽니다.","1.5배와 `yyyy.MM.dd`, a.b.c를 확인합니다.",
+                        "시작일이 2026. 1. 5. 이후인지 확인합니다.","(1) 자리가 있으면 저장하고 (2) 없으면 409를 반환합니다.","우선순위는 다음과 같습니다. 1. 오늘 행사 2. 내일 행사입니다.","상태가 [신규 제안]이면 담당자를 지정합니다."]
+            var kept = base; try kept.acceptDesign(try answer("f()",keep.map { "a.swift:f · " + $0 },keep.joined(separator:" ")),stage:2)
+            expect(kept.plans[0].detail.steps == keep.map { "a.swift:f · " + $0 } && kept.plans[0].detail.storage == keep.joined(separator:" "),"5 설계 내용 유지")
+            let request = base.designPrompt(2)
+            for (i,text) in ["측정한 기온을 1분마다 저장하며, 기존 스키마를 확인하지 못해 테이블 이름은 신규 제안입니다. 7일이 지난 기온은 지웁니다.","파일 경로와 신규 제안 상태를 proposal 테이블에 저장합니다. 이력은 남기지 않습니다."].enumerated() {
+                var stored = base; try stored.acceptDesign(try answer("f()",["a.swift:f"],text),stage:2); expect(stored.plans[0].detail.storage == text,"5 storage 보존 \(i+1)")
+            }
+            var tight = base; try tight.acceptDesign(try answer("f()",["a.swift:f · 1.필수값을 확인합니다."],"DB"),stage:2)
+            expect(tight.plans[0].detail.steps == ["a.swift:f · 필수값을 확인합니다."],"5 붙은 번호 제거")
+            expect(sentences("시작일이 2026. 1. 5. 이후인지 봅니다. 끝입니다.").count == 2 && sentences("1. A합니다. 2. B합니다.") == ["1. A합니다.","2. B합니다."] && sentences("최대 100. 기본 20. 중복 불가").count == 3 && sentences("대출 기간(2026. 1. 5.~2026. 12. 31.)을 확인합니다. 끝입니다.") == ["대출 기간(2026. 1. 5.~2026. 12. 31.)을 확인합니다.","끝입니다."],"5 sentences")
+            let again = old.designPrompt(2)
+            expect(again.contains("WalkPlanner") && !again.contains("신규 제안") && !again.contains("· 1. "),"7 재설계 designPrompt")
+            expect(["번호를 직접 쓰지 마세요","작성 과정에 대한 설명은 넣지 마세요","잠그거나 다시 확인해야 하는 조회 단계도"].allSatisfy { request.contains($0) },"7 designPrompt 규칙")
+            expect(lld.contains("1. campus/route/RouteCache:find · 오늘") && lld.contains("3. campus/route/RouteCache:keep · 계산한"),"6 LLD 번호")
+            expect(request.contains("3~5를 하나의 트랜잭션으로 처리합니다.") && !request.contains("새로 만들 항목은 명시하세요"),"7 designPrompt")
+            precondition(failed.isEmpty,"상세 설계 정리 실패: " + failed.joined(separator:", "))
+        }
         print("설계 검증, 인계, 버전 보존, 재검토, 문서 동기화 확인 완료")
     }
 }

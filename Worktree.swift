@@ -394,6 +394,8 @@ enum Worktree {
         precondition(repair.contains("changed") && repair.contains("added") && repair.contains("collection-test-marker") && repair.contains("playwright-test-marker"))
         let missing = try Worktree.verifyFunctions(["changed()", "absent(arg)"],root:root)
         precondition(missing == ["absent"])
+        let marked = try Worktree.verifyFunctions(["(신규) changed()","absent [신규 제안](arg)"],root:root)
+        precondition(marked == ["absent"],"신규 표시가 붙은 함수 이름을 잘못 찾았습니다: \(marked)")
         let changes = try Worktree.diff(root), original = try String(contentsOf:source.appendingPathComponent("main.swift"),encoding:.utf8)
         precondition(changes.contains("+changed") && changes.contains("+added") && original.hasPrefix("sample"))
         // 사용자가 중간에 커밋해도 기준 커밋부터의 변경을 본다
