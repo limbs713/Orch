@@ -402,6 +402,7 @@ enum Command {
         change.missed = missed; try save(change,in:dir)
     }
     /// 프로세스가 시작한 시각(마이크로초). 끝난 프로세스의 번호를 다른 프로세스가 다시 쓸 수 있어 번호와 함께 비교한다.
+    static func born(_ pid:Int32) -> UInt64? {
         var info = proc_bsdinfo(); let size = Int32(MemoryLayout<proc_bsdinfo>.size)
         return proc_pidinfo(pid,PROC_PIDTBSDINFO,0,&info,size) == size ? info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec : nil
     }

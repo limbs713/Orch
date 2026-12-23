@@ -804,6 +804,13 @@ enum Worktree {
         return files
     }
         try validate(root)
+        do {
+                // Edit와 Write는 파일을 폴더로 바꾸거나 폴더를 파일로 바꾸지 않으므로 사용자가 바꾼 것이다. 복원하면 그 자리에 있는 사용자의 파일이 지워진다.
+                kept.append(path); return true
+            }
+        } catch { notes.append(error.localizedDescription) }
+        if !kept.isEmpty { notes.append("같은 자리에 사용자가 만든 폴더나 파일이 있어 되돌리지 않은 파일이 있습니다: " + kept.sorted().joined(separator:", ") + ".") }
+        let lost = try unknown(touched,root).subtracting(kept)
     }
     /// 스냅샷에 기록되지 않아 작업 전 상태를 알 수 없는 파일.
     private static func unknown(_ touched:[String],_ root:URL) throws -> Set<String> {
@@ -857,6 +864,10 @@ enum Worktree {
     }
     /// 복원을 모두 끝낸 뒤에 추가된 파일을 지운다. 파일마다 Git을 실행하면 200개에 약 30초가 걸리므로 묶어서 처리하고, 묶음이 크면 그동안 사용자가 고친 파일을 덮어쓰므로 100개나 약 20MB까지만 묶는다.
     /// skip은 묶음을 복원하기 바로 전과 파일을 지우기 바로 전에 부른다. true이면 그 파일을 그대로 둔다. 되돌린 파일은 done에 넣는다.
+        let list = fm.temporaryDirectory.appendingPathComponent("orch-paths-\(UUID().uuidString)"), index = fm.temporaryDirectory.appendingPathComponent("orch-index-\(UUID().uuidString)")
+        defer { for url in [list,index] { try? fm.removeItem(at:url) } }
+        // `git restore`는 작업 폴더만 복원해도 index를 잠그므로, 사용자가 Git을 실행하는 중에도 복원하도록 사본을 쓴다. index가 없으면 사본 없이 빈 index로 복원한다.
+        try? fm.copyItem(at:URL(fileURLWithPath:git(root,["rev-parse","--path-format=absolute","--git-path","index"]).trimmingCharacters(in:.newlines)),to:index)
         let changed = found.filter { $0.status != "A" }, kept = Set(changed.map { key($0.path,root) })
         let added = found.filter { $0.status == "A" && !kept.contains(key($0.path,root)) }.map(\.path)
         try Data(changed.map { $0.old + "\n" }.joined().utf8).write(to:list)
@@ -874,6 +885,7 @@ enum Worktree {
             if part.isEmpty { continue }
             // 인자로 넘기면 한글 이름의 유니코드 정규화가 바뀌어 찾지 못할 수 있으므로 표준 입력으로 넘긴다.
             try Data(part.map { ":(literal)" + $0 }.joined(separator:"\u{0}").utf8).write(to:list)
+            try git(root,["restore","--source=\(snapshot)","--worktree","--pathspec-from-file=-","--pathspec-file-nul"],index:index,input:list)
             done += part
         }
         // 복원해서 다시 폴더가 된 경로를 구분하도록 폴더의 이름도 구한다(-t).
@@ -1191,6 +1203,21 @@ enum Worktree {
         try expect(["한글 폴더",korean],["한글 폴더":"user\n"],"폴더 자리에 명령이 만든 파일을 사용자가 고침")
         try start(); try agent { try git(source,"clone","-q",source.path,url("clone").path) }; try user(["clone/a.txt":"user\n"])
         try expect(["clone"],["clone/a.txt":"user\n"],"명령이 만든 저장소를 사용자가 고침")
+        // 명령 기록이 없는 되돌리기도 마찬가지이다. 나머지를 모두 되돌리고, 일부를 지우지 못해도 되돌리지 않은 파일을 함께 알린다.
+        try start(); for path in ["a.txt","b.txt","c.txt","dir/x.txt",korean,"new.txt","locked/new.txt","token.txt"] { try agent(path) { if path != "token.txt" { try user([path:"edit\n"]) } } }
+        for path in ["a.txt","c.txt","dir","한글 폴더"] { try fm.removeItem(at:url(path)) }; try fm.createDirectory(at:url("c.txt"),withIntermediateDirectories:false)
+        try user(["a.txt/mine.txt":"user\n","a.txt/(1).log":"user\n","dir":"user\n","mine/x.txt":"user\n"]); try fm.createSymbolicLink(atPath:url("한글 폴더").path,withDestinationPath:"mine"); try mode("locked",0o555)
+        let own = ["a.txt/mine.txt","a.txt/(1).log","dir","mine/x.txt"].map(text), link = try? fm.destinationOfSymbolicLink(atPath:url("한글 폴더").path)
+        precondition(own == Array(repeating:"user\n",count:4) && link == "mine" && text("b.txt") == "b\n" && text("new.txt") == nil,"사용자가 만든 파일을 지우거나 나머지를 되돌리지 않음: \(own) \(link ?? "없음") \(problem)")
+
+        // 사용자가 Git을 실행하는 중이라 index가 잠겨 있어도 되돌린다. 저장소의 index와 잠금, git status의 결과는 바뀌지 않는다.
+        for recorded in [false,true] {
+            try start(); let place = URL(fileURLWithPath:try Worktree.git(root,["rev-parse","--path-format=absolute","--git-path","index"]).trimmingCharacters(in:.newlines)), hold = URL(fileURLWithPath:place.path + ".lock")
+            func status() throws -> String { try Worktree.git(root,["--no-optional-locks","status","--porcelain","-z"]) }
+            try user(["c.txt":"user\n"]); try mark(); let before = try (Data(contentsOf:place),status()); try agent("a.txt") { try user(["a.txt":"edit\n"]) }; try agent("new.txt") { try user(["new.txt":"edit\n"]) }; try Data("lock".utf8).write(to:hold)
+            let after = try (Data(contentsOf:place),status()), held = try String(contentsOf:hold,encoding:.utf8); try fm.removeItem(at:hold)
+            precondition(text("a.txt") == "a\n" && text("new.txt") == nil && text("c.txt") == "user\n" && before == after && held == "lock","index가 잠긴 저장소, 명령 기록 \(recorded): \(problem)\n\(before.1)\n\(after.1)")
+        }
 
         // 되돌리는 동안 사용자가 고친 파일도 그대로 둔다. first가 되돌아온 것을 보고 뒤의 파일을 고친다.
         func during(_ first:String,_ value:String?,_ files:[String:String]) -> DispatchSemaphore {
@@ -1348,6 +1375,8 @@ enum Worktree {
         let index = URL(fileURLWithPath:try Worktree.git(root,["rev-parse","--path-format=absolute","--git-path","index"]).trimmingCharacters(in:.newlines)), intact = try Data(contentsOf:index)
         try Data("broken".utf8).write(to:index); precondition(delete("new.txt") == nil); try intact.write(to:index)
         precondition(text("out/u.txt") == "ignored\n" && text("b.txt") == "b\n" && text("dir/x.txt") == "x\n" && text("real/x.txt") == "user\n" && text("folder/mine.txt") == "user\n" && text("new.txt") == "command\n")
+        // index가 없어도 복원하고, 저장소에 index를 만들지 않는다.
+        try fm.removeItem(at:index); try user(["a.txt":"command\n"]); precondition(delete("new.txt",["a.txt"]) == ["a.txt","new.txt"] && text("a.txt") == "a\n" && text("new.txt") == nil && !fm.fileExists(atPath:index.path)); try intact.write(to:index)
         print("Command change tracking and revert passed")
     }
     /// 소스 폴더 여러 개의 저장 형식과, worktree를 만든 스토리가 그 폴더를 계속 쓰는지 확인한다.

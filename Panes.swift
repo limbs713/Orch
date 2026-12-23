@@ -43,6 +43,25 @@ struct AnalysisJob: Codable, Identifiable {
         let fm = FileManager.default
         for url in (try? fm.contentsOfDirectory(at:jobs,includingPropertiesForKeys:nil)) ?? [] {
             guard let folder = try? Command.folder(url.path), let id = UUID(uuidString:String(folder.lastPathComponent.dropFirst(5))), !ids.contains(id) else { continue }
+            if ["done","cancel"].contains(where:{ fm.fileExists(atPath:folder.appendingPathComponent($0).path) }) {
+                if running(in:folder) == nil { try? fm.removeItem(at:folder); continue }
+                // 워커가 먼저 죽었으면 에이전트만 남아 있다. 폴더를 지우면 찾을 수 없으므로 끝낸 뒤에 지운다. 앱의 시작이 늦어지지 않도록 기다리지 않는다.
+                Task.detached(priority:.utility) { endAgent(in:folder,tries:50); if running(in:folder) == nil { try? FileManager.default.removeItem(at:folder) } }
+        }
+    }
+    /// 작업 폴더에 기록한 에이전트가 아직 실행 중이면 그 번호. 끝난 에이전트의 번호를 다른 프로세스가 다시 쓸 수 있으므로 시작 시각까지 같아야 한다.
+    private static func running(in directory:URL) -> Int32? {
+        let saved = ((try? String(contentsOf:directory.appendingPathComponent("agent"),encoding:.utf8)) ?? "").split(separator:" ")
+        guard saved.count == 2, let pid = Int32(saved[0]), pid > 1, let started = UInt64(saved[1]), Command.born(pid) == started else { return nil }
+        return pid
+    }
+    /// 워커가 먼저 죽어 남은 에이전트를 끝낸다. 사용자가 실행한 다른 Claude Code를 끝내지 않도록 이름으로 찾지 않고, 신호를 보내기 직전마다 기록과 비교한다.
+    /// 워커의 `end()`처럼 SIGTERM을 보내고 0.1초씩 tries번 기다린 뒤에 SIGKILL을 보낸다. 그동안 호출한 스레드를 막는다.
+    static func endAgent(in directory:URL,tries:Int) {
+        for (signal,tries) in [(SIGTERM,tries),(SIGKILL,10)] {
+            guard let pid = running(in:directory) else { return }
+            kill(pid,signal)
+            for _ in 0..<tries where running(in:directory) != nil { Thread.sleep(forTimeInterval:0.1) }
         }
     }
     /// 차례가 왔을 때 지금 선택한 에이전트로 다시 만든 작업. 기다리는 동안 설정이 바뀌었으면 예전 에이전트로는 실행할 수 없다. 시작 시각도 지금으로 바뀐다.
@@ -247,6 +266,11 @@ actor AgentPanes {
     }
     func run(_ job:AnalysisJob,prompt:String,originals:[String:String] = [:],resuming:Bool = false,report:@Sendable (String) async -> Void) async throws -> String {
         // 오류로 끝내기 전에 워커를 멈추고 끝날 때까지(최대 10초, 명령 실행을 허용한 작업은 15초) 기다린다. 그래야 되돌리기가 에이전트의 쓰기와 겹치지 않는다.
+        // 워커가 먼저 죽었으면 done이 생기지 않으므로 남은 에이전트를 직접 끝낸다.
+        func stop() async {
+            job.cancel(); for _ in 0..<(job.rules == nil ? 40 : 60) where !fm.fileExists(atPath:job.file("done").path) { try? await Task.detached { try await Task.sleep(for:.milliseconds(250)) }.value }
+            if !fm.fileExists(atPath:job.file("done").path) { await Task.detached { AnalysisJob.endAgent(in:job.directory,tries:job.rules == nil ? 10 : 50) }.value }
+        }
         do { try prepare() } catch where resuming { await stop(); throw error }
         let pane: String
         if resuming {
@@ -258,6 +282,10 @@ actor AgentPanes {
         try Task.checkCancellation()
         guard let exe = Bundle.main.executableURL else { throw PaneError("Orch 실행 파일을 찾지 못했습니다.") }
         pane = try tmux(["split-window","-d","-P","-F","#{pane_id}","-t",target,"-c",job.directory.path,exe.path,"--orch-worker",job.id.uuidString])
+        do {
+            guard pane.hasPrefix("%"), Int(pane.dropFirst()) != nil else { throw PaneError("패널 번호를 확인하지 못했습니다.") }
+            try Data(pane.utf8).write(to:job.file("pane"))
+        } catch { await stop(); throw error }   // 워커는 이미 시작했다.
         _ = try? tmux(["select-layout","-t",target,"tiled"])
         }
         #if PANE_CHECK
@@ -290,6 +318,8 @@ actor AgentPanes {
 
 extension AnalysisJob {
     static func worker(_ token:String) {
+        // 패널이 닫혀도 살아남아 취소를 확인하고 에이전트를 끝낸다. SIG_IGN은 exec 뒤의 자식 프로세스가 물려받을 수 있으므로 빈 함수를 쓴다.
+        signal(SIGHUP) { _ in }
         guard let id = UUID(uuidString:token) else { return }
         let directory = folder(id)
         guard let data = try? Data(contentsOf:directory.appendingPathComponent("job")),
@@ -342,6 +372,8 @@ extension AnalysisJob {
         task.standardError = try FileHandle(forWritingTo:file("stderr"))
         guard !stopped() else { throw CancellationError() }
         try task.run()
+        // 워커가 먼저 죽으면 앱이 이 기록으로 에이전트를 찾아 끝낸다. 쓰지 못해도 워커가 끝낼 수 있으므로 계속한다.
+        if let born = Command.born(task.processIdentifier) { try? Data("\(task.processIdentifier) \(born)".utf8).write(to:file("agent"),options:.atomic) }
         log("작업 내용을 전달했습니다. 응답을 기다리고 있습니다.")
         // 명령 실행을 허용한 작업은 Claude Code가 실행 중인 명령의 프로세스까지 정리하도록 더 기다린다.
         func end() {
@@ -395,6 +427,7 @@ extension AnalysisJob {
         let fm = FileManager.default, agent = Analyst(account:UUID(),cli:"Claude Code",model:"m",effort:"High",server:"",api:false)
         precondition(jobs.path.hasPrefix(fm.temporaryDirectory.path) && jobs.lastPathComponent.hasSuffix("-Jobs"))
         defer { try? fm.removeItem(at:jobs) }
+        let hangup = signal(SIGHUP,SIG_DFL); defer { signal(SIGHUP,hangup) }   // worker를 이 프로세스에서 부르므로 끝나면 되돌린다.
         func exists(_ url:URL) -> Bool { fm.fileExists(atPath:url.path) }
         func make(rules:Command.Rules? = .init(root:"/w"),create:Bool = true) throws -> AnalysisJob {
             var job = AnalysisJob(agent:agent,stage:3)
@@ -521,6 +554,41 @@ extension AnalysisJob {
         }
         let seconds = Date().timeIntervalSince(clock)
         precondition(r.error?.contains("응답을 받지 못했습니다") == true && seconds > 2.7,"\(seconds) \(r)")
+
+        // 패널이 닫혀 워커가 SIGHUP을 받아도 살아남아 취소를 확인하고 에이전트를 끝낸다.
+        r = try run("touch ready; \(start); kill -HUP $PPID; (sleep 0.4; touch cancel) & exec sleep 30"); precondition(r.calls == [all] && r.error == "작업을 취소했습니다.","\(r)")
+
+        // 워커가 먼저 죽으면 앱이 기록한 번호와 시작 시각으로 에이전트를 찾아 끝낸다. 실행할 때 남긴 기록은 실제 자식 프로세스의 것이고, 다시 시작하면 바뀐다.
+        func text(_ job:AnalysisJob,_ name:String) -> String { ((try? String(contentsOf:job.file(name),encoding:.utf8)) ?? "").trimmingCharacters(in:.newlines) }
+        r = try run("touch ready; \(start); echo $$ > s; mv s self; exec sleep 30") { job in
+            Thread.detachNewThread {
+                for _ in 0..<3000 where !["self","agent"].allSatisfy({ exists(job.file($0)) }) { Thread.sleep(forTimeInterval:0.01) }
+                let pid = text(job,"self"); try! Data("\(pid) \(Command.born(Int32(pid)!) ?? 0)".utf8).write(to:job.file("expected")); endAgent(in:job.directory,tries:50)
+            }
+        }
+        precondition(r.calls == [all] && r.error?.contains("종료 코드 15)") == true && text(r.job,"agent") == text(r.job,"expected"),"\(r) \(text(r.job,"agent")) \(text(r.job,"expected"))")
+        r = try run("echo $$ > first; \(start); exec sleep 30",second:"echo $$ > self; sleep 0.3; \(start); \(finish)")
+        precondition(r.calls == [all,fallback] && r.error == nil && text(r.job,"agent").hasPrefix(text(r.job,"self") + " ") && text(r.job,"first") != text(r.job,"self"),"\(r) \(text(r.job,"agent"))")
+        func sleeper(_ body:String = "") throws -> (process:Process,pid:Int32,born:UInt64) {
+            let p = Process(), ready = source.appendingPathComponent(UUID().uuidString); p.executableURL = URL(fileURLWithPath:"/bin/sh"); p.arguments = ["-c",body + "touch '\(ready.path)'; exec sleep 30"]; try p.run()
+            for _ in 0..<3000 where !exists(ready) { Thread.sleep(forTimeInterval:0.01) }
+            return (p,p.processIdentifier,Command.born(p.processIdentifier)!)
+        }
+        func recorded(_ text:String?) throws -> AnalysisJob { let job = try make(); if let text { try Data(text.utf8).write(to:job.file("agent")) }; return job }
+        for (body,expected) in [("",SIGTERM),("trap '' TERM; ",SIGKILL)] {
+            let (p,pid,born) = try sleeper(body); try endAgent(in:recorded("\(pid) \(born)").directory,tries:10); let alive = Command.born(pid) != nil; p.waitUntilExit()
+            precondition(!alive && p.terminationReason == .uncaughtSignal && p.terminationStatus == expected,"\(expected): \(alive) \(p.terminationStatus)")
+        }
+        // 번호를 다시 쓴 프로세스와 읽을 수 없는 기록에는 신호를 보내지 않는다.
+        let (other,pid,born) = try sleeper(); defer { other.terminate(); other.waitUntilExit() }
+        for text in [nil,"","x","\(pid)","\(pid) ","\(pid) x","\(pid) \(born + 1)","\(pid) \(born - 1)","\(pid) \(born) 1","-\(pid) \(born)","0 \(born)","1 \(born)","-1 \(born)","99999999999 \(born)"] as [String?] {
+            try endAgent(in:recorded(text).directory,tries:1); Thread.sleep(forTimeInterval:0.05); precondition(other.isRunning && Command.born(pid) == born,"다른 프로세스를 끝냄: \(text ?? "기록 없음")")
+        }
+        // 정리할 때도 에이전트를 끝낸 뒤에 폴더를 지우고, 끝날 때까지 기다리지 않는다.
+        let (stray,number,time) = try sleeper("trap '' TERM; "), alone = try recorded("\(number) \(time)"), reused = try recorded("\(pid) \(born - 1)"); for job in [alone,reused] { job.cancel() }
+        let began = Date(); clean(keeping:[]); let spent = Date().timeIntervalSince(began); precondition(spent < 2 && exists(alone.directory) && !exists(reused.directory),"\(spent)")
+        stray.waitUntilExit(); for _ in 0..<500 where exists(alone.directory) { Thread.sleep(forTimeInterval:0.01) }
+        precondition(stray.terminationStatus == SIGKILL && !exists(alone.directory) && other.isRunning && Command.born(pid) == born,"\(stray.terminationStatus)")
     }
 }
 #endif
