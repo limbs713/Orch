@@ -353,6 +353,7 @@ struct SourceCopy: Sendable {
 
 enum Worktree {
     private static let fm = FileManager.default
+    #if WORKTREE_CHECK || REPOSITORY_CHECK || REVIEW_CHECK || AGENT_CHECK || AGENT_COMMAND_CHECK || STORY_CHECK
     /// 검사 프로그램이 따로 실행한 hook도 같은 폴더를 쓰도록 이름을 환경 변수로 받을 수 있다.
     static let home = fm.temporaryDirectory.appendingPathComponent(ProcessInfo.processInfo.environment["ORCH_CHECK_HOME"] ?? UUID().uuidString)
     #else
