@@ -513,11 +513,13 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
             }
         }
     }
+    /// 사용자가 아직 확인하지 않은 명령. 사용자가 읽고 정할 수 있도록 명령은 자르지 않는다.
     @ViewBuilder private func confirmation(_ names:[String]) -> some View {
         if !waiting.isEmpty {
             VStack(alignment:.leading,spacing:12) {
                 HStack(alignment:.top,spacing:12) {
                     VStack(alignment:.leading,spacing:4) {
+                        Text("실행할 명령을 확인해 주세요.").bold()
                     }
                     Spacer()
                 }

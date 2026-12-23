@@ -96,6 +96,7 @@ extension Workspace {
             if Analyst.current(f.step) == nil { Button("에이전트 설정") { show("설정") }.buttonStyle(OrchButton()) }
         } else {
             let passed = f.blocker == nil && f.testError == nil
+            let config = f.config, command = f.step == 4 ? config.unit : f.step == 5 ? config.integration : config.system, notice = f.detachedNotice ?? (config.needsConfirmation(command) ? config.confirmationNotice : nil)
             let needsSetup = notice != nil || (f.step == 4 ? config.unit.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty : RequirementDraft.ticketURL(config.baseURL) == nil)
             Text(message).lineLimit(2).help(message)
             Spacer()
