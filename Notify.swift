@@ -5,12 +5,14 @@ let noticesKey = "orch.notices.v1"
 
 // 설정을 rawValue로 저장하므로 case 이름을 바꾸지 않는다.
 enum NoticeKind: String, CaseIterable {
+    case command, approval, decision, next, problem, progress, done
     var todo: Bool { self != .progress && self != .done }   // 사용자가 할 일. 처음에는 할 일만 켠다.
     var title: String {
         switch self {
         case .command: "명령 실행 승인"
         case .approval: "단계 승인"
         case .decision: "결정할 사항"
+        case .next: "다음 단계 진행"
         case .problem: "실패와 확인 필요"
         case .progress: "단계와 테스트 완료"
         case .done: "스토리 완료"
@@ -21,13 +23,16 @@ enum NoticeKind: String, CaseIterable {
         case .command: "에이전트가 명령을 실행하기 전에 허용할지 물으면 알립니다."
         case .approval: "요구사항과 설계 결과, 추가한 요구사항의 변경 내용을 승인해야 하면 알립니다."
         case .decision: "요구사항을 분석한 뒤 직접 답해야 할 질문이 있으면 알립니다."
+        case .next: "구현이나 테스트가 끝나고 버튼을 눌러야 이어지면 알립니다."
         case .problem: "작업이나 테스트가 실패해서 확인해야 하면 알립니다."
+        case .progress: "단계가 끝나거나 테스트를 통과하면 알립니다. 할 일로 알린 것은 다시 알리지 않습니다."
         case .done: "모든 단계를 마치고 스토리를 완료로 옮기면 알립니다."
         }
     }
 }
 struct Notice: Equatable {
     let kind: NoticeKind, story: UUID, stage: Int
+    var request: String? = nil      // 명령 승인 요청의 식별자. 요구사항 추가의 검토와 실패는 "amendment", 다음 단계 진행은 "<단계>.<버튼>"
     let title, place, body: String
     // 진행 소식은 단계와 관계없이 하나만 남겨 새 소식이 예전 소식을 대신한다. 같은 내용을 다시 알리지 않도록 개수나 문구는 넣지 않는다.
     var id: String { kind.todo ? "\(story).\(kind.rawValue).\(request ?? String(stage))" : "\(story).\(kind.rawValue)" }
@@ -54,6 +59,9 @@ struct NoticeStory: Equatable {
         guard let id = f.workID else { return nil }
         // 요구사항 추가 분석은 현재 단계를 바꾸지 않으므로 실행 중으로 보지 않는다. 기준은 resumeAgent와 같다.
         let working = busy && !(f.pendingJob != nil && f.lastStage == 0 && f.step > 0)
+        // 화면의 버튼(testControls)과 같은 순서로 정한다. 만들거나 실행하다가 중단해도 예전 파일과 결과는 남아 있으므로, 확인이 필요한 상태에서는 비워 둔다.
+        // 디스크의 파일은 보지 않는다. 작업 폴더에서 git stash나 git rebase를 하는 동안 파일이 잠시 없어지면 생성하라고 잘못 알리고, 파일이 돌아오면 같은 일을 다시 알리게 된다.
+        // ponytail: 등록한 파일을 완전히 지우면 화면의 버튼은 "테스트 생성"인데 알림은 실행이나 이동을 안내할 수 있다. 문제가 되면 일정 시간 넘게 없을 때만 바꾼다.
         // 다시 요청할 때까지 값이 남아 있으므로, 다른 작업이 끝날 때마다 다시 알리지 않도록 실행 중인지는 따지지 않는다.
         var list = commands.compactMap { Notice.command(f,stage:$0.stage,request:$0.request,command:$0.command) }
         func add(_ kind:NoticeKind,_ stage:Int,_ title:String,_ body:String,request:String? = nil) {
@@ -69,6 +77,12 @@ struct NoticeStory: Equatable {
                 add(.decision,0,"결정할 사항 \(open.count)건에 답해 주세요","\(stages[0]) · " + brief(open[0]) + (open.count > 1 ? " 외 \(open.count-1)건" : ""))
             } else if f.step < 3 && f.ready && f.waiting && f.blocker == nil {
                 add(.approval,f.step,"\(stages[f.step]) 결과를 승인해 주세요","승인하면 \(stages[f.step+1]) 단계를 시작합니다.")
+            } else if let next {
+                // 단계 안에서 상태가 바뀌면 예전 알림을 지우고 새로 알리도록 식별자에 버튼을 넣는다.
+                let name = stages[f.step], (title,body) = switch next {
+                case .run: ("\(name)를 실행해 주세요","테스트 파일이 준비되어 있습니다. 실행 설정을 확인하고 ‘테스트 실행’을 눌러 주세요.")
+                }
+                add(.next,f.step,title,body,request:"\(f.step).\(next.rawValue)")
             }
         }
         todo = list
@@ -78,6 +92,7 @@ struct NoticeStory: Equatable {
         func add(_ kind:NoticeKind,_ stage:Int,_ title:String,_ body:String,request:String? = nil) {
             list.append(Notice(kind:kind,story:id,stage:stage,request:request,title:title,place:place,body:body))
         }
+        else if next == .run && old.next != .run && step == old.step { add(.progress,step,"\(stages[step]) 파일을 만들었습니다","테스트를 실행할 수 있습니다.") }
         // 다시 요청하기 전까지 값이 남아 있으므로 할 일로 세지 않는다.
         return list
     }
@@ -89,6 +104,9 @@ func noticeChanges(from old:[NoticeStory]?,to new:[NoticeStory],viewing:UUID?,on
     let before = Dictionary(old.map { ($0.id,$0) },uniquingKeysWith:{ first,_ in first }), known = Set(old.flatMap(\.todo).map(\.id))
     var seen = Set<UUID>(), post = [Notice]()
     for story in new where seen.insert(story.id).inserted && story.id != viewing {
+        let fresh = story.todo.filter { !known.contains($0.id) && on.contains($0.kind) }, asked = fresh.contains { $0.kind == .next }
+        // 같은 일을 할 일로 알리면 진행 소식으로 다시 알리지 않는다.
+        post += fresh + (before[story.id].map(story.news) ?? []).filter { on.contains($0.kind) && !(asked && $0.kind == .progress) }
     }
     // 소식은 할 일과 달리 처리할 것이 없으므로 스토리를 보거나 삭제하면 지운다.
     let read = Set(before.keys).subtracting(seen).union(viewing.map { [$0] } ?? []).flatMap { ["\($0).progress","\($0).done","\($0).problem.amendment"] }
@@ -325,26 +343,78 @@ func noticeCheck() throws {
     // 종류별 설정. 끄면 알리지 않고 이미 보낸 것은 지운다. 다시 켜도 예전 일을 한꺼번에 알리지 않는다.
     assert(change([fresh],[ready],on:base.subtracting([.approval])).post.isEmpty && change([ready],[ready],on:base.subtracting([.approval])).clear == [approval] && change([ready],[ready]).post.isEmpty)
     assert(openNotices([NoticeStory(ready,busy:false)!],on:base).map(\.id) == [approval] && openNotices([NoticeStory(ready,busy:false)!],on:[.problem]).isEmpty)
+    assert(base == [.command,.approval,.decision,.next,.problem] && enabledNotices(["approval":false,"done":true,"sound":false,"없는 종류":true]) == [.command,.decision,.next,.problem,.done])
+    // 종류를 추가하기 전에 저장한 값은 그대로 두고, 저장하지 않은 종류만 기본값을 쓴다.
+    assert(enabledNotices(["command":true,"approval":false,"decision":true,"problem":false,"progress":true,"done":false]) == [.command,.decision,.next,.progress] && enabledNotices(["next":false]) == base.subtracting([.next]))
 
+    // 테스트 단계: 사용자가 버튼을 눌러야 이어지는 상태를 할 일 하나로 알린다. 등록한 파일이 디스크에 없어도 결과가 같다.
+    func passing(_ f:Feature) -> Feature { edited(f) { f in for test in f.checks(f.step) { f.record(test.id,passed:true,note:"ok") }; f.unitEvidence = "통과"; f.qualityConfirmed = true } }
+    func todo(_ f:Feature,busy:Bool = false) -> [Notice] { NoticeStory(f,busy:busy)!.todo }
+    let sample = Feature.samples[2], quiet = all.subtracting([.next])
     let built = edited(sample) { $0.workID = id; $0.designLevel = 2; $0.edits = Dictionary(uniqueKeysWithValues:zip(sample.requirementIndices,sample.plans)); $0.step = 3 }
+    let testing = edited(built) { $0.step = 4 }, files = edited(testing) { $0.testFiles = [4:["a_test.py"],5:["b_test.py"],6:["c_test.py"]] }, tested = passing(files), later = edited(tested) { $0.step = 5 }
+    let generate = "\(id).next.4.generate", run = "\(id).next.4.run", move = "\(id).next.4.move"
+    assert(files.testRoot == nil && tested.testRoot == nil && [built,testing,files,tested,later].map { todo($0).map(\.id) } == [[],[generate],[run],[move],["\(id).next.5.run"]])
+    // 구현이 끝나면 생성, 파일을 만들면 실행, 통과하면 이동을 알린다. 같은 일을 진행 소식으로 다시 알리지 않는다.
+    made = change([built],[testing],on:all,was:true)
+    assert(made.post.map(\.id) == [generate] && made.post[0].stage == 4 && made.post[0].title == "단위 테스트를 생성해 주세요" && made.post[0].body == "구현이 끝났습니다. ‘테스트 생성’을 누르면 담당 에이전트가 테스트 파일을 작성합니다.")
     made = change([testing],[files],on:all,was:true)
+    assert(made.post.map(\.id) == [run] && made.post[0].title == "단위 테스트를 실행해 주세요" && made.post[0].body == "테스트 파일이 준비되어 있습니다. 실행 설정을 확인하고 ‘테스트 실행’을 눌러 주세요.")
+    made = change([files],[tested],on:all,was:true)
+    assert(made.post.map(\.id) == [move] && made.post[0].title == "통합 테스트 단계로 이동해 주세요" && made.post[0].body == "단위 테스트를 통과했습니다. ‘통합 테스트로 이동’을 누르면 이어집니다.")
+    assert(change([tested],[tested],on:all,was:true).post.map(\.id) == [move] && change([built],[testing],was:true).post.map(\.id) == [generate])
+    assert(todo(edited(later) { $0.testFiles = [:] })[0].body == "‘테스트 생성’을 누르면 담당 에이전트가 테스트 파일을 작성합니다." && todo(passing(edited(tested) { $0.step = 6 }))[0].title == "리뷰 단계로 이동해 주세요")
+    assert(change([files],[edited(tested) { $0.amendmentError = "형식이 맞지 않습니다." }],on:all,was:true).post.map(\.kind) == [.next,.problem])   // 진행 소식만 뺀다.
+    // 버튼을 누르면 지우고 세지 않는다. 같은 상태의 반복과 보고 있는 스토리는 알리지 않는다.
+    for (f,step) in [(testing,generate),(files,run),(tested,move)] {
+        assert(change([f],[f],on:all,busy:true) == ([],[step]) && openNotices([NoticeStory(f,busy:true)!],on:all).isEmpty && change([f],[f],on:all) == ([],[]) && change([f],[f],viewing:id,was:true).post.isEmpty,step)
+    }
+    made = change([tested],[later],on:all)
+    assert(made.post.map(\.id) == ["\(id).next.5.run"] && made.clear == [move])
+    // 실패, 직접 중단, 리뷰, 완료에는 만들지 않는다.
+    let defect = edited(files) { $0.failed = true; $0.testError = "테스트가 실패했습니다." }, review = edited(tested) { $0.step = 7 }, finished = edited(review) { $0.complete() }
+    made = change([files],[defect],on:all,was:true)
+    assert(made.post.map(\.id) == ["\(id).problem.4"] && made.post[0].title == "단위 테스트 단계를 확인해 주세요" && todo(edited(files) { $0.failed = true })[0].body == "테스트 실패")
+    for f in [files,tested] { for text in ["작업을 중단했습니다.","테스트를 중단했습니다."] { assert(change([f],[edited(f) { $0.testError = text }],on:all,was:true) == ([],[]) && change([f],[edited(f) { $0.analysisError = text }],on:all,was:true) == ([],[])) } }
+    assert(todo(review).isEmpty && todo(finished).isEmpty)
+
+    // 할 일을 끄고 진행 소식을 켜면 소식으로 알린다. 모두 같은 식별자를 써서 새 소식이 예전 소식을 대신한다.
+    made = change([built],[testing],on:quiet,was:true)
+    assert(made.post.map(\.id) == ["\(id).progress"] && made.post[0].stage == 3 && made.post[0].title == "구현 단계가 끝났습니다" && change([built],[files],on:quiet).post == made.post)
+    made = change([testing],[files],on:quiet,was:true)
+    assert(made.post.map(\.id) == ["\(id).progress"] && made.post[0].stage == 4 && made.post[0].title == "단위 테스트 파일을 만들었습니다" && made.post[0].body == "테스트를 실행할 수 있습니다.")
+    made = change([files],[tested],on:quiet,was:true)
+    assert(made.post.map(\.id) == ["\(id).progress"] && made.post[0].title == "단위 테스트를 통과했습니다" && made.post[0].body == "통합 테스트 단계로 이동할 수 있습니다." && change([tested],[tested],on:quiet,was:true).post == made.post)
+    assert(change([files],[defect],on:quiet,was:true).post.map(\.kind) == [.problem] && change([tested],[later],on:quiet).post.isEmpty && change([files],[files],on:quiet).post.isEmpty)
+    assert(change([review],[finished],on:all).post.map(\.id) == ["\(id).done"] && change([review],[finished]).post.isEmpty && change([finished],[finished],on:all) == ([],[]))
     // 앞 단계로 돌아가는 것은 소식이 아니다.
+    assert(change([finished],[testing],on:quiet).post.isEmpty && change([testing],[built],on:all) == ([],[generate]))
 
     // 요구사항 추가: 검토할 내용은 할 일이고, 실패는 한 번만 알린다. 다른 작업을 실행했다가 끝나도 다시 알리지 않는다.
+    let proposed = edited(built) { $0.proposal = Amendment(added:ready.requirements,decisions:[],modified:[:]) }
+    made = change([built],[proposed])
     assert(made.post.map(\.id) == ["\(id).approval.amendment"] && made.post[0].body == "요구사항 · 추가 1건, 수정 0건" && made.post[0].stage == 0)
+    assert(change([proposed],[built]).clear == ["\(id).approval.amendment"] && NoticeStory(edited(ready) { $0.proposal = proposed.proposal },busy:false)?.todo.map(\.id) == [approval])
     assert(change([proposed],[proposed],busy:true) == ([],[]) && change([proposed],[proposed],was:true) == ([],[]) && NoticeStory(edited(finished) { $0.proposal = proposed.proposal },busy:false)?.todo.map(\.id) == ["\(id).approval.amendment"])
     // 추가한 요구사항을 분석하는 동안에도 현재 단계는 그대로이므로 시작할 때 지우거나 끝날 때 다시 알리지 않는다.
+    let designed = edited(built) { $0.step = 1 }
+    assert(NoticeStory(designed,busy:false)?.todo.map(\.id) == ["\(id).approval.1"])
+    for f in [designed,defect,testing,files,tested] {
         let adding = edited(f) { $0.pendingJob = UUID(); $0.lastStage = 0 }
         assert(change([f],[adding],on:all,busy:true) == ([],[]) && change([adding],[f],on:all,was:true) == ([],[]) && NoticeStory(adding,busy:true)?.busy == true)
     }
     assert(change([designed],[edited(designed) { $0.pendingJob = UUID(); $0.lastStage = 1 }],busy:true).clear == ["\(id).approval.1"] && change([ready],[edited(ready) { $0.pendingJob = UUID(); $0.lastStage = 0 }],busy:true).clear == [approval])
+    let refused = edited(built) { $0.amendmentError = "요구사항 추가를 취소했습니다. 형식이 맞지 않습니다." }
+    made = change([built],[refused])
     assert(made.post.map(\.id) == ["\(id).problem.amendment"] && made.post[0].body == "요구사항 · 요구사항 추가를 취소했습니다. 형식이 맞지 않습니다." && openNotices([NoticeStory(refused,busy:false)!],on:all).isEmpty)
     assert(change([refused],[refused],busy:true).post.isEmpty && change([refused],[refused],was:true).post.isEmpty && change([refused],[refused]).clear.isEmpty)
+    assert(change([built],[edited(built) { $0.amendmentError = "요구사항 추가를 취소했습니다. 작업을 중단했습니다." }]).post.isEmpty)
 
     // 순서가 바뀌거나 같은 식별자가 두 번 있어도 결과가 같다. 스토리를 보면 소식을, 삭제하면 할 일까지 지운다.
     let other = edited(failed) { $0.workID = UUID() }, second = other.workID!, news = ["\(id).done","\(id).problem.amendment","\(id).progress"]
     assert(change([ready,other],[other,ready]) == ([],[]) && change([ready,ready],[ready,ready]) == ([],[]) && change([ready,testing],[ready,testing],on:all) == ([],[]))
     assert(change([ready,other],[other]) == ([],(news + [approval]).sorted()) && change([ready,other],[ready,other],viewing:id) == ([],news))
+    assert(Set(news).isSuperset(of:[made.post[0].id] + change([files],[tested],on:quiet).post.map(\.id) + change([review],[finished],on:all).post.map(\.id)))
     assert(change([edited(fresh) { $0.workID = second },fresh],[ready,other]).post.map(\.id) == [approval,"\(second).problem.0"])
 
     func command(_ text:String) -> Notice { Notice.command(testing,stage:3,request:"r1",command:text)! }
