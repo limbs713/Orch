@@ -1057,12 +1057,15 @@ extension Workspace {
         else if let id = f.workID, f.workPath != nil, connected {
                 // 설정을 닫거나 merge 확인이 끝나면 바뀐 내용이 있는지 확인한다. 화면을 벗어나도 확인은 계속한다.
                 .task(id:[id.uuidString,"\(f.mergeCheck?.date.timeIntervalSince1970 ?? 0)",modal]) { if modal.isEmpty { checkReviews(id) } }.id(id)
+        } else { Text(f.detachedNotice ?? "연결된 저장소와 작업 폴더가 없어 확인할 리뷰가 없습니다. 프로젝트 설정에서 소스 폴더를 연결해 주세요.") }
     }
     func checkReviews(_ id:UUID?,force:Bool = false) {
+        guard let id, let story = items.first(where:{ $0.workID == id }), force || reviews.due(story,.init(story,story.config,Integration.load())) else { return }
         Task { @MainActor in await runReviews(id) }
     }
     private func runReviews(_ id:UUID) async {
         guard let story = items.first(where:{ $0.workID == id }) else { return }
+        await reviews.check(story,config:story.config,integrations:Integration.load())
     }
 }
 

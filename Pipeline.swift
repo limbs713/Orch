@@ -69,6 +69,7 @@ extension Workspace {
             if let restart {
         }
     }
+        let config = original.config
         let report: @Sendable (String) async -> Void = { text in
         }
         var root:URL?, base = original.baseCommit

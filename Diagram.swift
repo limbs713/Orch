@@ -261,6 +261,7 @@ struct DiagramFollower: GeometryEffect {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var service = ""
     var body: some View {
+        let expanded = state.expanded, source = ReviewService(f.config)
         VStack(alignment:.leading,spacing:16) {
             HStack {
                 title; Spacer()
@@ -277,6 +278,7 @@ struct DiagramFollower: GeometryEffect {
 // 프로젝트의 저장소에 사용하는 연동의 서비스 이름. 원격 주소를 읽을 때 Git을 실행하므로 화면을 그리는 동안에는 구하지 않는다.
 struct ReviewService: Equatable, Sendable {
     let path: String, link: RepositoryLink?, integrations: [Integration]
+    init(_ config:ProjectConfig) {
         path = config.path; link = config.repository; integrations = Integration.load()
     }
     var name: String {

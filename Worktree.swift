@@ -9,7 +9,22 @@ struct ProjectConfig: Codable {
     var path = "", build = "", unit = "", integration = "", system = "", baseURL = ""
     var detected: ProjectDefaults?
     var repository: RepositoryLink?
+    var vaultFolder: String?   // 관련 문서로 사용할 Obsidian 폴더. 프로젝트 단위이므로 첫 폴더에만 둔다.
+    /// 두 번째부터의 소스 폴더. 이전 버전에서도 첫 폴더를 읽을 수 있도록 첫 폴더는 위의 값에 그대로 둔다.
+    var more: [ProjectConfig]?
 
+    /// 연결된 소스 폴더와 폴더별 설정. 첫 폴더가 기본이다.
+    var folders: [Self] {
+        get { var first = self; first.more = nil; return path.isEmpty ? [] : [first] + (more ?? []) }
+        set {
+            self = first
+        }
+    }
+    /// 폴더 하나의 설정. nil이면 첫 폴더이고, 연결이 해제된 폴더이면 path가 비어 있다.
+    func folder(_ path:String?) -> Self {
+        var found = path == nil || path == self.path ? self : more?.first { $0.path == path } ?? Self()
+        return found
+    }
     mutating func applyDefaults(_ next:ProjectDefaults?) {
         if build.isEmpty || build == detected?.build { build = next?.build ?? "" }
         if unit.isEmpty || unit == detected?.unit { unit = next?.unit ?? "" }
@@ -32,6 +47,23 @@ struct ProjectConfig: Codable {
         defaults.removeObject(forKey:"orch.source.\(project)")
         defaults.removeObject(forKey:"orch.config.\(project)")
         defaults.set(names.filter { $0 != project },forKey:namesKey)
+    }
+}
+
+extension Feature {
+    /// 스토리의 설정. 스토리가 쓰는 폴더의 설정은 모두 여기에서 읽는다.
+    var config: ProjectConfig { ProjectConfig.load(project).folder(sourceFolder) }
+    /// 스토리에서 사용하던 폴더의 연결이 해제되었을 때의 안내
+    /// 기존 코드를 읽을 수 없는 이유
+        guard let folder, config.folder(folder).path.isEmpty else { return nil }
+    }
+    }
+}
+extension [Feature] {
+        for i in indices where self[i].project == old {
+            self[i].project = name
+        }
+        }
     }
 }
 
@@ -351,6 +383,7 @@ enum Worktree {
         precondition(!["main.swift","test.sh","hidden","sample"].contains(where:environment.contains))
         ProjectConfig(path:source.path,build:"build").save(project)
         precondition(ProjectConfig.names.contains(project) && ProjectConfig.load(project).build == "build")
+        let root = try Worktree.prepare(path:source.path,id:id), again = try Worktree.prepare(path:source.path,id:id)
         precondition(root.path == again.path)
         let snapshot = try Worktree.context(root), context = snapshot.text
         precondition(context.contains("sample") && !context.contains("abc"))
@@ -378,6 +411,40 @@ enum Worktree {
         precondition(!fm.fileExists(atPath:root.appendingPathComponent("safe.txt").path))
         do { try Worktree.apply(["other":"invalid"],root:source); fatalError("wrong root") } catch {}
         print("Project settings, isolated branch, reuse, source filters, tracked/untracked diff and path guards passed")
+    }
+    /// 소스 폴더 여러 개의 저장 형식과, worktree를 만든 스토리가 그 폴더를 계속 쓰는지 확인한다.
+    static func folders() throws {
+        // 폴더를 하나만 저장하던 이전 버전의 형식
+        struct Old: Codable { var path, build, unit, integration, system, baseURL: String; var detected: ProjectDefaults?, repository: RepositoryLink?, vaultFolder: String? }
+        func json(_ value:some Encodable) throws -> NSDictionary { try JSONSerialization.jsonObject(with:JSONEncoder().encode(value)) as! NSDictionary }
+        let project = UUID().uuidString, renamed = UUID().uuidString
+        defer { ProjectConfig.remove(project); ProjectConfig.remove(renamed) }
+        let text = #"{"path":"/w/app","build":"make","unit":"custom test","integration":"postman","system":"playwright","baseURL":"http://localhost:1","detected":{"build":"make","unit":"make test","baseURL":"","summary":"Go"},"repository":{"target":"dev"},"vaultFolder":"docs"}"#
+        let old = try JSONDecoder().decode(ProjectConfig.self,from:Data(text.utf8)), original = try JSONSerialization.jsonObject(with:Data(text.utf8)) as! NSDictionary, same = try json(old)
+        precondition(old.folders.count == 1 && same == original,"예전 설정이 바뀌었습니다: \(same)")
+        var config = old
+        config.save(project)
+        let back = ProjectConfig.load(project), saved = try json(config), loaded = try json(back)
+        let previous = try json(JSONDecoder().decode(Old.self,from:JSONEncoder().encode(back)))
+        precondition(previous == original,"이전 버전에서 첫 폴더의 설정을 읽지 못했습니다: \(previous)")
+
+        var made = Feature.samples[0]; made.project = project; let new = made; made.workPath = "/worktree"
+        let fields = try json(made); precondition(fields["sourceFolder"] == nil)
+        made = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(made))
+        precondition(made.sourceFolder == nil && made.config.path == "/w/app" && made.config.build == "make" && made.config.more == nil && made.sourceNotice == nil)
+        var items = [made,new]
+        items.moveProject(project,to:project,folder:"/w/app",next:"/w/app"); precondition(items.allSatisfy { $0.sourceFolder == nil })
+        var lone = items; lone.moveProject(project,to:project,folder:"/w/app",next:""); precondition(lone.map(\.sourceFolder) == ["/w/app",nil])
+        // 기본 폴더와 프로젝트 이름을 함께 바꾼다
+        var next = back; next.folders.swapAt(0,1)
+        items.moveProject(project,to:renamed,folder:back.path,next:next.path); next.save(renamed); ProjectConfig.remove(project)
+        precondition(next.folders.map(\.path) == ["/w/web","/w/app"] && next.vaultFolder == "docs" && items.allSatisfy { $0.project == renamed && $0.sourceNotice == nil })
+        precondition(items.map(\.config.path) == ["/w/app","/w/web"] && items.map(\.config.build) == ["make","npm run build"] && items.map { $0.config.repository?.target } == ["dev","main"] && items.map(\.config.vaultFolder) == ["docs","docs"],"스토리의 폴더가 바뀌었습니다: \(items.map(\.config.path))")
+        let notice = "이 스토리에서 사용하던 소스 폴더 ‘app’의 연결이 해제되었습니다. 프로젝트 설정에서 다시 연결해 주세요."
+        precondition(items[0].config.path.isEmpty && items[0].config.build.isEmpty && items[0].config.vaultFolder == "docs" && items[0].detachedNotice == notice && items[0].sourceNotice == notice && items[1].sourceNotice == nil)
+        next.folders = []; next.save(renamed)
+        precondition(items[0].sourceNotice == notice && items[1].detachedNotice == nil && items[1].sourceNotice?.hasPrefix("연결된 소스 폴더가 없어 기존 코드를 확인하지 않고 분석합니다.") == true)
+        print("Source folders, older formats and story folders passed")
     }
 }
 #endif

@@ -186,7 +186,9 @@ enum Automation {
     }
 
     static func run(feature:Feature,root:URL,stage:Int,report:@escaping @Sendable (String) async -> Void) async throws -> RunEvidence {
+        let settings = feature.config
         guard (3...6).contains(stage) else { throw AutomationError(errorDescription:"실행할 단계를 확인해 주세요.") }
+        if let notice = feature.detachedNotice { throw AutomationError(errorDescription:notice) }
         var command = [settings.build, settings.unit, settings.integration, settings.system][stage-3].trimmingCharacters(in:.whitespacesAndNewlines)
         if command.isEmpty {
             switch stage {
@@ -303,6 +305,7 @@ enum Automation {
         config.save(project)
         var f = Feature.samples[0]; f.project = project; f.step = 3
         f.drafted = [Requirement("건강 확인","정상 응답",Scenario("실행","조회","정상"))]
+        let root = try Worktree.prepare(path:source.path,id:id)
         let files = try f.generatedFiles(#"{"files":{"app.py":"def add(a,b): return a+b"}}"#,stage:3)
         try Worktree.apply(files,root:root)
         let build = try await Automation.run(feature:f,root:root,stage:3,report:{_ in})
@@ -325,6 +328,8 @@ enum Automation {
         precondition(!Automation.assess(feature:f,stage:4,code:0,output:evidence.log).passed)
         precondition(!Automation.assess(feature:f,stage:4,code:0,output:"TOTAL 98%").passed)
         precondition(!Automation.assess(feature:f,stage:4,code:1,output:evidence.log).passed)
+        var detached = f; detached.sourceFolder = "/removed/app"
+        do { _ = try await Automation.run(feature:detached,root:root,stage:4,report:{_ in}); fatalError("detached folder") } catch { precondition(error.localizedDescription == detached.detachedNotice && error.localizedDescription.contains("‘app’"),error.localizedDescription) }
         let task = Task { try await Automation.run(feature:f,root:root,stage:4,report:{_ in}) }
         try await Task.sleep(nanoseconds:350_000_000); task.cancel()
         do { _ = try await task.value; fatalError("Expected cancellation") } catch is CancellationError {}

@@ -551,6 +551,7 @@ enum Repository {
     /// 스토리마다 merge 상태를 확인한다. 같은 저장소의 같은 브랜치는 한 번만 fetch하고, 완료된 스토리는 fetch하지 않는다.
         var results = [UUID:Outcome](), fetched = [String:Result<String,Error>]()
         for story in stories {
+            guard let id = story.workID, story.workPath != nil, let config = configs[id], !config.path.isEmpty else { continue }
             let source = URL(fileURLWithPath:config.path)
             var base = story.baseCommit
             do {
@@ -669,6 +670,7 @@ extension Workspace {
         if mergeRun.active { mergeRun.waiting.formUnion(ids ?? []); return }
         guard !locked, ids != nil || Date().timeIntervalSince(mergeRun.last) > 30 else { return }
         guard !stories.isEmpty else { return }
+        let configs = Dictionary(stories.compactMap { story in story.workID.map { ($0,story.config) } }) { $1 }, integrations = Integration.load()
         mergeRun.active = true
         if ids == nil { mergeRun.last = Date() }
         Task { @MainActor in
@@ -679,12 +681,15 @@ extension Workspace {
             guard !locked, !results.isEmpty else { return }
             for story in stories {
                 // 확인하는 동안 삭제되거나, 순서가 바뀌거나, 작업이 시작되고 끝나거나, 프로젝트의 저장소 설정이 바뀌었을 수 있다.
+                let used = configs[id], now = items[i].config
+                guard now.path == used?.path, now.repository == used?.repository,
                       items[i].project == story.project, items[i].step == story.step, items[i].history.count == story.history.count else { continue }
                 items[i].accept(outcome)
             }
             save()
         }
     }
+    var connected: Bool { !f.config.path.isEmpty }
     /// 7단계의 merge 확인 결과
     @ViewBuilder var mergeStatus: some View {
         if f.workPath != nil && connected && f.mergeCheck?.state != .failed {
@@ -1248,6 +1253,7 @@ struct Lab {
         let counter = Lab.root.appendingPathComponent("count"), wrapper = Lab.root.appendingPathComponent("upload")
         try "#!/bin/sh\necho x >> '\(counter.path)'\nexec git-upload-pack \"$@\"\n".write(to:wrapper,atomically:true,encoding:.utf8); try FileManager.default.setAttributes([.posixPermissions:0o755],ofItemAtPath:wrapper.path)
         Lab.git(lab.source,["config","remote.origin.uploadpack",wrapper.path])
+        let both = await Repository.check([lab.story,second],configs:[lab.story.workID!:lab.config,id:lab.config],integrations:[],secret:{ _ in nil }), count = try String(contentsOf:counter,encoding:.utf8)
         precondition(both.count == 2 && both.values.allSatisfy { $0.check.state == .unmerged } && count == "x\n","\(both) \(count)")
         print("fetch 전후의 브랜치, 원격 추적 브랜치, 태그, FETCH_HEAD, 설정 유지와 대상 브랜치 기본값 통과")
     }
