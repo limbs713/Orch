@@ -96,6 +96,8 @@ struct ProjectConfig: Codable {
             if now.repository == nil && now.detected == nil { if typed { now.repository = item.repository } else { now = item } }
             set(now)
         }
+        // 모두 해제했다가 다시 연결했으면 저장된 기본 폴더를 첫 폴더로 되돌린다. 이미 연결되어 있던 폴더가 첫 폴더이면 사용자가 정한 것이므로 바꾸지 않는다.
+        if path != saved.path && paths.contains(path) && paths.contains(saved.path) { folders = [folder(saved.path)] + folders.filter { $0.path != saved.path } }
     }
     /// 상위 폴더의 저장소 하나를 연결하지 않게 한다. 다시 포함하려면 connect를 쓴다.
     mutating func exclude(_ path:String) { folders.removeAll { $0.path == path }; excluded = (excluded ?? []) + [path]; added?.removeAll { $0 == path } }
@@ -1109,6 +1111,24 @@ enum Worktree {
             precondition(draft.build == "npm run custom" && draft.unit == "npm test" && draft.repository?.target == "dev" && draft.confirmationNotice == nil && documented(draft) && waiting == [back,group.path + "/web"],"\(order): 설정을 되살리지 않았습니다: \(result) \(waiting)")
             precondition(items[0].config.path == front && items[0].sourceNotice == nil,"\(order): 스토리의 저장소가 바뀌었습니다: \(items[0].config.path)")
         }
+        // 저장하지 않은 화면에서 상위 폴더를 잘못 골랐다가 바로잡거나 폴더를 모두 해제했다가 추가해도 저장된 기본 폴더와 설정이 바로 추가한 결과와 같다
+        let orders:[(name:String,saved:ProjectConfig,edit:(inout ProjectConfig) -> Void,expected:[String])] = [
+            ("추가했다가 해제하고 다시 추가",saved,{ _ = $0.connect(group.path); $0.release() },["frontend","backend","web"]),
+            ("다른 상위 폴더를 골랐다가 바로잡음",saved,{ $0.folders = []; _ = $0.connect(other.path); $0.release() },["frontend","backend","web"]),
+            ("두 폴더를 첫 폴더부터 해제하고 추가",pair,{ $0.folders.removeFirst(); $0.folders.removeFirst() },["frontend","web","backend"]),
+            ("두 폴더를 마지막 폴더부터 해제하고 추가",pair,{ $0.folders.removeLast(); $0.folders.removeLast() },["frontend","backend","web"])]
+        for order in orders {
+            order.saved.save(project); var items = [story], draft = order.saved, plain = order.saved; _ = plain.connect(group.path)
+            order.edit(&draft); let waiting = draft.restore(draft.connect(group.path),from:order.saved)
+            items.moveProject(project,to:project,folder:order.saved.path,next:draft.path,before:order.saved.folders.map(\.path),after:draft.folders.map(\.path)); draft.save(project)
+            let result = try draft.folders.map(json).sorted(), expected = try plain.folders.map(json).sorted()
+            precondition(items[0].config.path == front,"\(order.name): 스토리의 저장소가 바뀌었습니다: \(items[0].config.path)")
+        }
+        // 사용자가 다른 폴더를 기본으로 지정했으면 저장된 기본 폴더를 제외했다가 다시 포함해도 바꾸지 않는다
+        var base = saved; _ = base.connect(group.path); var chosen = base; chosen.folders = [chosen.folder(web)] + chosen.folders.filter { $0.path != web }
+        chosen.exclude(front); _ = chosen.restore(chosen.connect(front),from:base)
+        for path in [back,front,web] { chosen.exclude(path) }; for path in [web,front] { _ = chosen.restore(chosen.connect(path),from:base) }
+        precondition(names(chosen) == ["web","frontend"],"먼저 다시 포함한 기본 폴더가 바뀌었습니다: \(names(chosen))")
         // 같은 저장소이면 다른 경로로 연결해도 되살리고, 해제한 뒤 새로 입력한 값은 그대로 쓴다
         var same = gone; same.build = "typed"; _ = same.connect(tree.path)
         precondition(same.path == tree.path && same.build == "typed" && same.unit == "npm test" && same.repository?.target == "dev" && same.detected?.summary == "npm" && same.confirmationNotice == nil && same.vaultFolder == "docs" && documented(same),"같은 저장소의 설정을 되살리지 않았습니다: \(same)")
