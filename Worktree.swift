@@ -70,6 +70,7 @@ extension [Feature] {
         let repositories = Dictionary((before + after).map { ($0,Worktree.repository($0)) }) { first,_ in first }
         for i in indices where self[i].project == old {
             self[i].project = name
+            // 원래 스토리에서 분리되어 worktree가 아직 없거나 worktree를 지운 스토리는 기록한 폴더로 비교한다.
             func same(_ paths:[String]) -> String? {
                 let found = repository == nil ? [] : paths.filter { repositories[$0] == repository }
                 return found.first { $0 == current } ?? found.first
@@ -374,7 +375,9 @@ enum Worktree {
         }
         try files.removeAll { path in
             let name = (path as NSString).lastPathComponent.lowercased(), kind = (name as NSString).pathExtension
+            guard ["yml","yaml","properties","toml","ini","conf","cfg","tfvars"].contains(kind) || (kind == "json" && name.hasPrefix("appsettings")) else { return false }
             let url = target.appendingPathComponent(path)
+            guard let result = readable(url,{ specification($0) ? $0 : redactedSettings($0) }) else { try fm.removeItem(at:url); return true }
             if result.changed { try Data(result.text.utf8).write(to:url) }
             return false
         }
@@ -393,11 +396,17 @@ enum Worktree {
     /// 설계의 calls에서 각 줄 맨 앞에 있는 "파일 경로:함수명"의 폴더 이름을 뺀다. 폴더 이름부터 적힌 경로를 그대로 쓰면 작업 공간 안에 같은 이름의 폴더가 생긴다.
     /// 설명, 엔드포인트, import 경로에도 같은 글자가 나올 수 있으므로 다른 곳은 바꾸지 않는다.
     static func local(_ calls:String,folder:String) -> String {
+        calls.replacingOccurrences(of:#"(?m)^([ \t]*`?)"# + NSRegularExpression.escapedPattern(for:folder) + #"/(?=[^\s:]+:\S)"#,with:"$1",options:.regularExpression)
     }
     /// 3단계 이후의 설계 경로에서 뺄 폴더 이름과 프롬프트에 덧붙일 안내. names의 첫 항목이 스토리의 폴더이고, top은 작업 공간의 최상위 항목이다.
     /// 최상위에 같은 이름의 항목이 있으면 설계의 경로가 그 항목을 가리킬 수 있으므로 이름을 빼지 않고, 다른 폴더이면 수정하지 말라는 목록에서 뺀다.
         guard let own = names.first else { return (nil,"") }
         let clash = top.contains(own), others = names.dropFirst().filter { !top.contains($0) }
+            let found = !clash && calls.contains { $0.split(separator:"\n").contains { $0.drop { " \t`".contains($0) }.hasPrefix(own + "/") } }
+            return (nil,found ? "\n‘\(own)/’은 작업 공간의 최상위를 뜻하거나 새로 만들 폴더일 수 있습니다. 확인한 뒤 작업하세요." : "")
+        }
+        return (clash ? nil : own,(clash ? "\n설계의 파일 경로 맨 앞에 있는 ‘\(own)/’는 작업 공간의 최상위 폴더를 뜻할 수 있습니다. 실제 파일의 위치를 확인한 뒤 작업하세요."
+            : "\n요구사항이나 설계 설명에 ‘\(own)/’로 시작하는 파일 경로가 있으면 ‘\(own)/’를 뺀 경로로 읽으세요. 이 작업 공간의 최상위가 그 폴더입니다.")
             + (others.isEmpty ? "" : "\n다른 폴더(\(others.joined(separator:", ")))로 시작하는 경로는 참고한 파일이므로 만들거나 수정하지 마세요."))
     }
         let full = path.hasPrefix("/") ? path : root.path + "/" + path
@@ -434,6 +443,8 @@ enum Worktree {
     static func redacted(_ text:String) -> String {
         text.split(separator:"\n",omittingEmptySubsequences:false).filter { secret.first(String($0)) == nil }.joined(separator:"\n")
     }
+    /// OpenAPI 명세인지. 토큰과 비밀번호를 다루는 API가 빠지지 않도록 명세는 그대로 둔다. 설정 파일에도 `swagger:` 항목이 있을 수 있으므로 버전 번호까지 확인한다.
+    private static func specification(_ text:String) -> Bool { text.range(of:#"(?m)^(?:openapi|swagger):\s*["']?\d"#,options:.regularExpression) != nil }
     private static let settingSecret = try! NSRegularExpression(pattern:#"(?i)(?<!\$)(?<!\$[{(])pwd|_pass(?![a-z0-9_])|passphrase|access[_.-]?key"#)
     /// 사본의 설정 파일에서 비밀 값을 뺀다. 값이 이름과 다른 줄에 있을 수 있으므로, 일치한 줄보다 더 들여쓴 줄과 바로 뒤의 value 줄도 지운다.
     /// 코드나 문서에는 쓰지 않는다. `pwd` 같은 이름이 흔하고, 들여쓴 줄을 지우면 함수의 본문이 사라진다.
@@ -443,6 +454,7 @@ enum Worktree {
             let indent = line.prefix { $0 == " " || $0 == "\t" }.count, content = line.dropFirst(indent)
             if content.isEmpty { result.append(line); continue }
             if let depth, indent > depth { continue }
+            if follows && indent == depth && content.range(of:#"^["']?value\b"#,options:[.regularExpression,.caseInsensitive]) != nil { follows = false; continue }
             follows = secret.first(String(line)) != nil || settingSecret.first(String(line)) != nil; depth = follows ? indent : nil
             if !follows { result.append(line) }
         }
@@ -684,6 +696,7 @@ enum Worktree {
         precondition(moved(nil,[app],[web]) == app.path && moved(app.path,[web],[app]) == app.path && moved(nil,[web,app],[web]) == app.path)
         precondition(moved(app.path,[app],[web,other]) == other.path && moved(nil,[app],[other]) == other.path && moved(app.path,[app],[link]) == link.path,"같은 저장소의 다른 폴더를 연결한 스토리가 연결 해제로 바뀝니다")
         precondition(moved(other.path,[app,other],[app,other]) == other.path && moved(app.path,[app],[other],worktree:nil) == other.path)
+        precondition(moved(app.path,[app],[other],worktree:gone.path) == other.path,"worktree를 지운 스토리가 연결 해제로 바뀝니다")
         precondition(moved(nil,[web],[api]) == nil && moved(app.path,[web],[api]) == app.path,"다른 저장소의 폴더를 기록했습니다")
         precondition(moved(nil,[app],[web],worktree:gone.path) == app.path && moved(nil,[gone],[web]) == gone.path && moved(nil,[],[web]) == nil && moved(nil,[app],[web],worktree:nil) == nil)
         do { _ = try Worktree.prepare(path:web.path,id:id); fatalError("다른 저장소의 worktree를 받았습니다") } catch {}
@@ -693,8 +706,10 @@ enum Worktree {
     static func copies() async throws {
         let fm = FileManager.default, place = Worktree.home.appendingPathComponent("sources"), app = place.appendingPathComponent("app"), web = place.appendingPathComponent("web")
         let large = String(repeating:"hidden\n",count:150_000), key = "-----BEGIN PRIVATE KEY-----\nhidden\n"
+        let mapper = "<select id=\"findByAccessToken\" resultType=\"User\">\n  SELECT * FROM users WHERE access_token = #{value}\n</select>\n", openapi = "openapi: 3.0.1\npaths:\n  /auth/token:\n    post:\n      summary: 발급\ncomponents:\n  schemas:\n    AccessToken:\n      type: object\n"
         try write(app,["main.go":"package main\n","go.mod":"module app\n","README.md":"# app\n","docs/설계.md":"설계\n","admin/package.json":"{}\n","config.yml":"server:\n  port: 8081\n  password: hidden\n",
                        "deploy.yaml":"env:\n  - name: DB_PASSWORD\n    value: hidden\n  - name: MODE\n    value: dev\nname: DB_PASS\nvalue: >-\n  hidden\npassword: |\n  token\n  hidden\n\n  hidden\nbypass: on\ncompass: north\ndbPwd: hidden\nroot: ${PWD}/src\npassphrase: hidden\naccessKey: hidden\naccess-key: hidden\nport: 1\n",
+                       "user.xml":mapper,"api.yaml":openapi,"application.yml":"swagger:\n  enabled: true\nspring:\n  password: hidden\n","prod.tfvars":"db_pass = \"hidden\"\r\nregion = \"kr\"\r\n","setup.cfg":"access_key = hidden\nname = app\n","appsettings.Dev.json":"{\n  \"Password\": \"hidden\",\n  \"Port\": 1\n}\n",
         try (Data("a = hidden\n".utf8) + Data([0xff,0xfe])).write(to:app.appendingPathComponent("latin.ini"))
         try fm.createSymbolicLink(at:app.appendingPathComponent("link.go"),withDestinationURL:app.appendingPathComponent(".env"))
         try write(web,["index.ts":"export {}\n","CLAUDE.md":"규칙\n","docs/api.md":"API\n"])
@@ -711,12 +726,15 @@ enum Worktree {
         let copy = try Worktree.copySources([ProjectConfig(path:app.path,detected:ProjectDefaults(summary:"Go · Gin")),ProjectConfig(path:web.path)],id:job,worktree:root), after = try state()
         precondition(before == after,"원본 저장소가 바뀌었습니다")
         let files = try fm.subpathsOfDirectory(atPath:base.path).filter { try fm.attributesOfItem(atPath:base.appendingPathComponent($0).path)[.type] as? FileAttributeType != .typeDirectory }
+        let expected: Set<String> = ["app/main.go","app/new.go","app/go.mod","app/README.md","app/docs/설계.md","app/admin/package.json","app/config.yml","app/deploy.yaml","app/user.xml","app/api.yaml","app/application.yml","app/prod.tfvars","app/setup.cfg","app/appsettings.Dev.json","app/AGENTS.md","app/docs/plan.md","app/docs/local.md","web/index.ts","web/CLAUDE.md","web/docs/api.md"]
         precondition(Set(files) == expected,"사본의 파일이 다릅니다: \(expected.symmetricDifference(files).sorted())")
         precondition(copy.folders.flatMap { folder in folder.files.map { folder.name + "/" + $0 } }.sorted() == expected.sorted() && copy.root == base && copy.skipped.isEmpty)
         func read(_ path:String) throws -> String { try String(contentsOf:base.appendingPathComponent(path),encoding:.utf8) }
         let texts = try files.map(read), story = try read("app/main.go"), config = try read("app/config.yml"), modes = try [mode(Worktree.copies),mode(base)]
         let prompts = [0,1].flatMap { stage in [true,false].map { copy.prompt(stage,tools:$0,hints:"main.go") } }
         precondition(!(texts + prompts).contains { $0.contains("hidden") },"사본이나 프롬프트에 비밀 값이 있습니다")
+        let settings = try ["deploy.yaml","user.xml","api.yaml","application.yml","prod.tfvars","setup.cfg","appsettings.Dev.json"].map { try read("app/" + $0) }
+        precondition(settings == ["env:\n  - name: MODE\n    value: dev\n\nbypass: on\ncompass: north\nroot: ${PWD}/src\nport: 1\n",mapper,openapi,"swagger:\n  enabled: true\nspring:\n","region = \"kr\"\n","name = app\n","{\n  \"Port\": 1\n}\n"],"설정 파일에서 필요한 줄이 빠졌습니다: \(settings)")
         precondition(story.contains("// story") && config == "server:\n  port: 8081\n" && modes == [0o700,0o700])
         for text in ["소스 폴더 2개의 사본","- app (기본 폴더)\n  원래 경로: \(app.path)\n  언어: Go 파일 2개\n  사용하는 기술: Go · Gin\n  빌드 파일: app/go.mod, app/admin/package.json\n  안내 문서: app/AGENTS.md, app/README.md\n  docs 폴더의 문서: 3개\n- web\n","‘app/’처럼 폴더 이름부터"] { precondition(prompts.allSatisfy { $0.contains(text) },text) }
         precondition(prompts.map { $0.contains("references에는 사본의 내용을 넣지 말고") } == [true,true,false,false] && prompts.map { $0.contains("--- 전체: web/index.ts ---") && $0.contains("--- 전체: app/AGENTS.md ---") && $0.contains("--- 전체: app/docs/plan.md ---") } == [false,true,false,true])
@@ -742,11 +760,17 @@ enum Worktree {
 
         precondition(Worktree.folderNames(["/a/app","/b/App","/c/app","/d/token-service","/e/.dot"]) == ["app","App-2","app-3","folder-4","folder-5"])
         // 설계의 calls에서 줄 맨 앞의 파일 경로만 바꾸고 설명과 엔드포인트는 그대로 둔다
+        let calls = "app/a.go:Run · app/b.go를 호출합니다.\n`app/app/[id]/route.ts:GET` · 조회합니다.\napp/server 간 통신: 상태를 확인합니다.\napp/v1/books · 목록을 요청합니다.\napp/Makefile:build · 빌드합니다.\nweb/app/c.go:Stop · 멈춥니다.", local = Worktree.local(calls,folder:"app")
+        precondition(local == calls.replacingOccurrences(of:"app/a.go:Run",with:"a.go:Run").replacingOccurrences(of:"`app/app/",with:"`app/").replacingOccurrences(of:"app/Makefile",with:"Makefile"),local)
         var f = Feature.samples[0], plan = f.plans[0]; f.drafted = [Requirement("수정","app/a.go를 고칩니다.",Scenario("시작","실행","확인"))]
         plan.endpoint = "GET /app/v1/books"; plan.customDetail = FunctionDetail(calls,"app/server에 저장합니다.","app/a.go:Run을 실행합니다."); f.edits = [f.requirementIndices[0]:plan]; f.designLevel = 2
         let code = f.codePrompt(3,failure:"app/b.go:3 오류",old:["app/test.go"],folder:"app")
         for text in [#""a.go:Run · app\/b.go를"#,#""app\/a.go를 고칩니다."#,#""GET \/app\/v1\/books""#,#""app\/server에"#,#""app\/a.go:Run을"#,"app/b.go:3 오류","app/test.go"] { precondition(code.contains(text),text + "\n" + code) }
         // 작업 공간의 최상위에 스토리 폴더와 이름이 같은 항목이 있으면 경로를 그대로 두고 확인하라고 안내한다
+        precondition(plain.folder == "app" && plain.notice == own + rest && only.folder == nil && only.notice.isEmpty)
+        let fresh = "조회 · app/a.go를 읽습니다.\napp/service.py:create · 만듭니다.", guided = Worktree.pathRule(["app"],top:["src"],calls:[fresh])
+        precondition(guided == (nil,"\n‘app/’은 작업 공간의 최상위를 뜻하거나 새로 만들 폴더일 수 있습니다. 확인한 뒤 작업하세요."),"폴더가 하나인 설계의 새 폴더 이름을 뺐습니다: \(guided)")
+        precondition([Worktree.pathRule(["app"],top:["src"],calls:["조회 · app/a.go를 읽습니다."]),Worktree.pathRule(["app"],top:["app"],calls:[fresh])].allSatisfy { $0 == (nil,"") })
         precondition(clash.folder == nil && clash.notice == "\n설계의 파일 경로 맨 앞에 있는 ‘app/’는 작업 공간의 최상위 폴더를 뜻할 수 있습니다. 실제 파일의 위치를 확인한 뒤 작업하세요." + rest,clash.notice)
         precondition(f.codePrompt(3,failure:nil,folder:clash.folder).contains(#""app\/a.go:Run · "#))
 
