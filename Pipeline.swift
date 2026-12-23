@@ -121,6 +121,7 @@ extension Workspace {
         let report: @Sendable (String) async -> Void = { text in
             await MainActor.run { if jobs[id]?.id == job.id { outputs[id] = String(text.suffix(4000)) } }
         }
+        var broken = original.detachedNotice(stage,in:ProjectConfig.load(original.project))   // 저장소에 연결하지 못한 이유
         if !resuming, let broken { throw PaneError(broken) }
         var root:URL?, base = original.baseCommit
         if !resuming && stage == 3 && config.build.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty { throw PaneError("프로젝트 설정에서 빌드 명령을 입력해 주세요.") }
