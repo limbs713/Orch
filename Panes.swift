@@ -20,6 +20,8 @@ struct AnalysisJob: Codable, Identifiable {
     var todo:Bool?
     /// 소스 폴더의 사본이 여러 개일 때 에이전트에게 알려 준 폴더 이름. 첫 항목이 스토리의 폴더이다.
     var folders:[String]?
+    /// 태스크를 나눈 결과의 형식이 틀려서 자동으로 다시 실행한 작업인지. 앱을 다시 실행해 이어받아도 한 번만 다시 실행하도록 작업과 함께 저장한다.
+    var retried:Bool?
     var tools:String {
         guard agent.cli == "Claude Code" else { return "" }
         guard root != nil else { return todo == true ? "TaskCreate,TaskUpdate" : "" }

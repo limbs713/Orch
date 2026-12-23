@@ -45,6 +45,21 @@ func unreadNotices(from defaults:UserDefaults = .standard) -> [String] {
     defaults.set(data,forKey:key)
 }
 extension [Story] {
+    /// 나누는 동안 스토리가 추가되거나 지워질 수 있으므로 id로 찾는다. 없으면 nil이고, 없는 스토리에 쓴 값은 버린다.
+    subscript(id:UUID) -> Story? {
+        get { first { $0.id == id } }
+        set { if let newValue, let i = firstIndex(where:{ $0.id == id }) { self[i] = newValue } }
+    }
+    /// 지금 나누기 시작할 스토리. analyzing은 프로젝트에서 분석이 끝나기를 기다릴 저장소이고, 아직 나누지 않은 스토리가 있을 때만 묻는다.
+    func splittable(in items:[Feature],analyzing:(String) -> [String]) -> [UUID] { filter { $0.unsplit(in:items) && analyzing($0.project).isEmpty }.map(\.id) }
+    /// 프로젝트의 이름을 바꾸거나, name이 nil이면 그 프로젝트의 스토리를 지운다.
+    func moving(_ project:String,to name:String?) -> [Story] {
+        compactMap { story in
+            guard story.project == project else { return story }
+            guard let name else { return nil }
+            var story = story; story.project = name; return story
+        }
+    }
     /// 태스크만 남은 스토리를 태스크의 값으로 다시 만든다. 분리된 태스크에는 원문의 일부만 있으므로 분리되지 않은 태스크의 값을 먼저 쓴다.
     func restored(from items:[Feature]) -> [Story] {
         var all = self
@@ -69,6 +84,23 @@ extension Feature {
     let droppedQuotes, droppedUses: Int   // 버린 구절과 의존의 수
 }
 struct SplitFormatError: LocalizedError { let errorDescription: String? }
+
+extension ProjectConfig {
+    /// 태스크를 나누기 전에 분석이 끝나기를 기다릴 저장소의 경로. 분석에 실패했거나 중지했거나 에이전트를 선택하지 않은 저장소는 기다리지 않는다.
+    func analyzing(_ state:(String) -> AnalysisQueue.State) -> [String] { folders.map(\.path).filter { state($0).isPending } }
+}
+extension Story {
+    /// 나눈 결과도 태스크도 없는지
+    func neverSplit(in items:[Feature]) -> Bool { split == nil && !items.contains { $0.part?.story == id } }
+    /// 아직 나누기를 시작하지 않았는지. 이런 스토리는 저절로 나누기를 시작한다.
+    func unsplit(in items:[Feature]) -> Bool { splitError == nil && pendingJob == nil && neverSplit(in:items) }
+    mutating func lostSplit(in items:[Feature]) {
+        pendingJob = nil
+    }
+    /// 나누지 못하고 끝났을 때의 처리. 자동으로 다시 실행해야 하면 에이전트에게 알려 줄 형식 오류를 돌려주고, 아니면 이유를 남긴다. retried는 이미 자동으로 다시 실행한 작업인지를 나타낸다.
+        return again ? message : nil
+    }
+}
 
 private func json<T:Encodable>(_ value:T) -> String {
     let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys,.withoutEscapingSlashes]
@@ -342,6 +374,7 @@ import SwiftUI
         checkSplit(); print("태스크에서 분리한 항목 확인 완료")
         try checkResult(); print("나누기 결과의 오류와 버린 항목 확인 완료")
         try checkMerge(); print("첫 나누기와 다시 나누기 확인 완료")
+        try checkStart(); print("나누기의 시작 조건, 실패와 자동 재실행, 프로젝트 이름 변경과 삭제 확인 완료")
         checkCycles(); print("순환 확인 완료")
         try checkPrompts(); print("나누기와 요구사항 프롬프트 확인 완료")
         checkUnassigned()
@@ -553,6 +586,49 @@ import SwiftUI
         // 버린 항목의 수를 이력에 남긴다.
         var dropped = story(), none = [Feature](); _ = dropped.merge(try dropped.readSplit(answer([row(back,[api,"없음"],uses:[batch])]),folders:folders,items:[]),into:&none,running:[])
         precondition(dropped.history == ["태스크 나누기 · 새 태스크 1개","태스크 나누기 · 원문과 일치하지 않는 구절 1개를 제외했습니다.","태스크 나누기 · 상대 태스크를 찾을 수 없는 의존 1개를 제외했습니다."])
+    }
+
+    static func checkStart() throws {
+        // 처음이고 기다릴 저장소가 없을 때만 시작한다. 나눌 스토리가 없으면 분석 상태를 묻지 않으므로 프로젝트 설정도 읽지 않는다.
+        var asked = [String]()
+        func starts(_ list:[Story],_ items:[Feature] = [],waiting:[String] = []) -> [UUID] { asked = []; return list.splittable(in:items) { asked.append($0); return waiting } }
+        let others = [Feature.samples[0],task(UUID(),"다른 스토리")], fresh = story()
+        precondition(starts([fresh],others) == [fresh.id] && asked == ["P"] && starts([fresh],others,waiting:[back]).isEmpty && asked == ["P"])
+        var running = fresh, failed = fresh, done = fresh
+        running.pendingJob = UUID(); failed.splitError = "실패"; done.split = StorySplit(summary:"",skipped:[],excluded:[])   // done은 나눈 뒤에 태스크를 모두 삭제한 스토리이다.
+        let left = task(UUID(),"희망 도서"), restored = [Story]().restored(from:[left])
+        precondition(restored.count == 1 && restored[0].split == nil)
+        for (list,items) in [([running,failed,done],others),(restored,[left]),([],others)] { precondition(starts(list,items).isEmpty && asked.isEmpty) }
+        precondition(starts([running,fresh,failed]) == [fresh.id])
+
+        // 분석하고 있거나 순서를 기다리는 저장소만 기다린다.
+        var config = ProjectConfig(); config.add(folders)
+        for (state,waits) in [(.running,true),(.waiting,true),(.idle,false),(.failed("오류"),false),(.stopped,false),(.noAgent,false)] as [(AnalysisQueue.State,Bool)] {
+            precondition(config.analyzing { $0 == front ? state : .idle } == (waits ? [front] : []),"\(state)")
+        }
+        precondition(ProjectConfig().analyzing { _ in .running }.isEmpty)
+
+        // 작업 파일이 없으면 처음 나누는 중이던 스토리는 다시 시작하고, 다시 나누는 중이던 스토리는 이유를 남기고 저절로 시작하지 않는다.
+        var first = running; first.lostSplit(in:others); precondition(first.pendingJob == nil && first.splitError == nil && starts([first],others) == [first.id])
+        var again = done, member = restored[0]; again.pendingJob = UUID(); member.pendingJob = UUID()
+        for (var s,items) in [(again,others),(member,[left])] { s.lostSplit(in:items); precondition(s.pendingJob == nil && s.splitError?.isEmpty == false && starts([s],items).isEmpty) }
+
+        // 형식 오류는 한 번만 다시 실행한다. 다시 실행했는지는 작업에 저장되어 앱을 다시 실행해도 남는다.
+        let broken = SplitFormatError(errorDescription:"tasks[0] · 오류"); var s = running, job = AnalysisJob(agent:agent)
+        precondition(job.retried == nil && s.failSplit(broken,cancelled:false,retried:job.retried == true) == "tasks[0] · 오류" && s.splitError == nil && s.history.count == 1)
+        job.retried = true; job = try JSONDecoder().decode(AnalysisJob.self,from:JSONEncoder().encode(job))
+        // 다른 실패와 중단은 다시 실행하지 않는다. 형식 오류가 난 순간에 중단해도 같다.
+        for (error,cancelled,text) in [(PaneError("작업 시간이 초과됐습니다."),false,"작업 시간이 초과됐습니다."),(CancellationError(),true,"나누기를 중단했습니다."),(broken,true,"나누기를 중단했습니다.")] as [(Error,Bool,String)] {
+            var s = running; precondition(s.failSplit(error,cancelled:cancelled,retried:false) == nil && s.splitError == text && s.history.last?.hasSuffix(text) == true); s.pendingJob = nil; precondition(starts([s]).isEmpty)
+        }
+
+        // 기다리는 동안 앞의 스토리가 지워져도 자기 스토리를 찾고, 없는 스토리에 쓴 값은 버린다.
+        var list = [fresh,story()]; let id = list[1].id; list.removeFirst(); list[id]?.splitError = "이유"; list[fresh.id]?.splitError = "이유"; precondition(list.map(\.splitError) == ["이유"] && list[fresh.id] == nil)
+
+        // 프로젝트의 이름을 바꾸거나 지우면 그 프로젝트의 스토리만 바꾸거나 지운다.
+        var other = story(); other.project = "Q"; let both = [fresh,other,running]
+        let moved = both.moving("P",to:"새 이름"), kept = both.moving("P",to:nil)
+        precondition(moved.map(\.project) == ["새 이름","Q","새 이름"] && moved.map(\.id) == both.map(\.id) && moved[2].pendingJob == running.pendingJob && kept.map(\.id) == [other.id])
     }
 
     static func checkCycles() {

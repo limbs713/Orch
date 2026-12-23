@@ -287,6 +287,7 @@ extension Workspace {
     var projectManager: some View {
         let old = settingsProject
             close:{ modal = ""; AnalysisQueue.shared.prune() }, remove:{
+                guard tasks.isEmpty, !locked else { return }
                 let remaining = items.filter { $0.project != old }
                 let next = f.project == old ? 0 : items[..<index].filter { $0.project != old }.count
     }
@@ -400,6 +401,8 @@ extension ProjectDefaults {
 private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } }
 
     let original:String, names:[String], count:Int, canDelete:Bool, busy:Bool
+    /// 스토리를 저장할 수 없는 상태인지. 이때 프로젝트의 이름을 바꾸거나 지우면 설정만 바뀌고 스토리에는 예전 이름이 남는다.
+    let locked:Bool
     @State var page = 0
     /// using은 폴더를 사용하는 진행 중인 스토리의 수이고, refresh는 상위 폴더의 저장소 목록을 디스크와 맞춘다.
     let using:([String])->Int, refresh:() async->Void
@@ -482,6 +485,7 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
                     }
                 }
             if duplicate { Text("이미 같은 이름의 프로젝트가 있습니다.").foregroundStyle(.red) }
+            if locked && !original.isEmpty { Text("저장되지 않는 상태에서는 프로젝트의 이름을 바꾸거나 삭제할 수 없습니다.") }
             if let problem { Text(verbatim:problem).foregroundStyle(.red) }
             }
             HStack(spacing:10) {
