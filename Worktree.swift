@@ -358,6 +358,8 @@ enum Worktree {
     }
     }
     /// 3단계 이후의 설계 경로에서 뺄 폴더 이름과 프롬프트에 덧붙일 안내. names의 첫 항목이 스토리의 폴더이고, top은 작업 공간의 최상위 항목이다.
+    /// 최상위에 같은 이름의 항목이 있으면 설계의 경로가 그 항목을 가리킬 수 있으므로 이름을 빼지 않고, 다른 폴더이면 수정하지 말라는 목록에서 뺀다.
+            + (others.isEmpty ? "" : "\n다른 폴더(\(others.joined(separator:", ")))로 시작하는 경로는 참고한 파일이므로 만들거나 수정하지 마세요."))
     }
         let full = path.hasPrefix("/") ? path : root.path + "/" + path
         guard let base = [root.path,root.resolvingSymlinksInPath().path].first(where:{ full.hasPrefix($0 + "/") }) else { return nil }
