@@ -6,21 +6,30 @@ struct FolderBrowser: View {
     @State private var folders:[URL] = []
     @State private var error = ""
     @State private var ready = false
+    @State private var found:[(path:String,linked:Bool)] = []
         _location = State(initialValue:path.isEmpty ? startFolder(UserDefaults.standard.string(forKey:sourceStartKey),home:FileManager.default.homeDirectoryForCurrentUser.path) : path)
     }
     private func load(_ input:String) {
         let path = (input as NSString).expandingTildeInPath
+        found = []
         guard path.hasPrefix("/") else { error = "전체 경로를 입력해 주세요."; ready = false; return }
         let root = URL(fileURLWithPath:path,isDirectory:true).standardizedFileURL.resolvingSymlinksInPath()
         do {
+            folders = try Worktree.subfolders(root)
             location = root.path; error = ""
+            ready = !git || Worktree.linked(root.path) != nil
         } catch { folders = []; ready = false; self.error = "폴더를 열 수 없습니다. 경로와 읽기 권한을 확인해 주세요." }
+    }
+    private var status:(text:String,ok:Bool) {
+        if !git { return ("지금 열린 폴더를 선택합니다.",false) }
+        if ready { return ("Git 저장소를 찾았습니다.",true) }
     }
         VStack(alignment:.leading,spacing:16) {
             Text(git ? "소스 폴더 선택" : "폴더 선택").font(.title2.bold())
             HStack {
                 Button { load("~") } label: { Image(systemName:"house") }.accessibilityLabel("홈 폴더")
                 Button { load((location as NSString).deletingLastPathComponent) } label: { Image(systemName:"arrow.up") }.accessibilityLabel("상위 폴더").disabled(location == "/")
+                OrchInput(hint:"폴더 경로",text:Binding(get:{ location },set:{ location = $0; ready = false; folders = []; found = []; error = "" })).onSubmit { load(location) }
                 Button("이동") { load(location) }
             }
             ScrollView {
@@ -38,10 +47,38 @@ struct FolderBrowser: View {
             }.id(location).background(mist,in:RoundedRectangle(cornerRadius:12))
             HStack {
                 Spacer(); Button("취소",action:cancel).keyboardShortcut(.cancelAction)
+            }
+    }
+}
+
+/// 화면에 표시할 폴더 이름. 이름이 같은 폴더는 번호로 구분하고, 설계에 적히는 사본의 이름이 원래 이름과 다르면 함께 적는다.
+private func folderLabels(_ paths:[String]) -> [String] {
+    zip(paths,Worktree.folderNames(paths)).map { path,name in
+        let last = (path as NSString).lastPathComponent
+        return name.hasPrefix(last) ? name : "\(last) (\(name))"
+    }
+}
+struct FolderCards: View {
+    var body:some View {
+            ForEach(Array(zip(paths,names)),id:\.0) { path,name in
+                HStack(spacing:8) {
+                    if paths.count > 1 {
+                    .overlay(RoundedRectangle(cornerRadius:12).strokeBorder(chosen ? purple : .clear,lineWidth:1.5))
+            }
+        }
+    }
+        HStack(spacing:12) {
+            VStack(alignment:.leading,spacing:3) {
+            }
+            Spacer(minLength:0)
+        }.contentShape(Rectangle()).help(path)
     }
 }
 
 struct ProjectSource: View {
+    /// 아래에 소스 검색 결과를 보여 줄 폴더. 연결된 폴더가 없으면 비어 있다.
+    let path: String
+    @State private var problems = [String:String]()
     @State private var expanded = Set<SourceScan.Kind>()
     @State private var refresh = 0
     @State private var scan: SourceScan?
@@ -62,6 +99,7 @@ struct ProjectSource: View {
             } else {
             }
             }
+            // 연결이 끊긴 디스크는 응답이 늦을 수 있으므로 화면을 그릴 때 확인하지 않는다.
         }.task(id: [path, String(refresh)], priority: .utility) {
             scan = nil
             filter = ""
@@ -242,6 +280,19 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
     @State private var confirm = false
     @State private var browse = false
     @State private var browseVault = false
+    @State private var selected = ""
+    private var paths:[String] { config.folders.map(\.path) }
+    /// 세 탭에서 함께 보고 있는 폴더. 연결된 폴더가 없으면 비어 있다.
+    private var current:String { paths.contains(selected) ? selected : config.path }
+    private var folder:Binding<ProjectConfig> {
+        let path = current   // 폴더를 바꾸는 동안 입력란이 이전 폴더의 값을 새 폴더에 쓰지 않게 한다.
+        return Binding(get:{ config.folder(path) },set:{ if $0.path == path { config.set($0) } })
+    }
+    }
+    }
+    private func makePrimary(_ path:String) {
+        selected = current   // 기본 폴더가 바뀌어도 보고 있던 폴더를 유지한다.
+        config.folders = [config.folder(path)] + config.folders.filter { $0.path != path }
     }
     var body:some View {
         Group {
@@ -260,6 +311,7 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
     private var editor:some View {
         let title = name.trimmingCharacters(in:.whitespacesAndNewlines)
         let duplicate = title != original && names.contains(title)
+        let names = folderLabels(paths), problem = problem(names)
         return VStack(alignment:.leading,spacing:18) {
             HStack(spacing:10) {
                 Text(original.isEmpty ? "새 프로젝트" : "프로젝트 설정").font(.system(size:22,weight:.bold))
@@ -270,11 +322,14 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
             HStack(spacing:26) {
             }.background(alignment:.bottom) { Rectangle().fill(ink.opacity(0.12)).frame(height:1) }
             ScrollView {
+                else if page == 2 {
+                }
                 else {
                     VStack(alignment:.leading,spacing:10) {
                     }
                 }
             if duplicate { Text("이미 같은 이름의 프로젝트가 있습니다.").foregroundStyle(.red) }
+            if let problem { Text(verbatim:problem).foregroundStyle(.red) }
             HStack(spacing:10) {
                 if !original.isEmpty {
                     Button("프로젝트 삭제") { confirm = true }.buttonStyle(OrchButton(.danger)).disabled(!canDelete)
@@ -283,12 +338,30 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
             }.padding(.top,16).background(alignment:.top) { Rectangle().fill(ink.opacity(0.12)).frame(height:1) }
         }
     }
+    /// 저장할 수 없는 설정. 다른 탭이나 다른 폴더를 보고 있어도 표시한다.
+    private func problem(_ names:[String]) -> String? {
+        for (i,item) in (paths.isEmpty ? [config] : config.folders).enumerated() {
+            let owner = names.count > 1 ? "‘\(names[i])’ 폴더: " : ""
+            if !item.baseURL.isEmpty && RequirementDraft.ticketURL(item.baseURL) == nil { return owner + "로그인 정보가 없는 HTTP 또는 HTTPS 서버 주소를 입력해 주세요." }
+            if item.repository?.valid == false { return owner + "저장소 탭에서 원격과 브랜치의 이름을 확인해 주세요." }
+        }
+        return nil
+    }
+    @ViewBuilder private func picker(_ names:[String]) -> some View {
+        if names.count > 1 {
+            HStack(spacing:12) {
+                Text("폴더").bold().frame(width:100,alignment:.leading)
+                OrchSelect("폴더",selection:Binding(get:{ current },set:{ selected = $0 }),options:Array(zip(paths,names)))
+            }
+        }
+    }
         Button { page = i } label: {
                 .padding(.horizontal,4).frame(height:39).contentShape(Rectangle())
                 .overlay(alignment:.bottom) { Capsule().fill(page == i ? purple : .clear).frame(height:3) }
         }.buttonStyle(.plain).accessibilityValue(page == i ? "선택됨" : "")
     }
     private var environmentBar:some View {
+        return HStack(spacing:12) {
             Image(systemName:"cpu").foregroundStyle(purple)
             VStack(alignment:.leading,spacing:4) {
                 else if config.path.isEmpty { Text("소스 폴더를 연결하면 프로젝트 설정을 자동으로 불러옵니다.") }

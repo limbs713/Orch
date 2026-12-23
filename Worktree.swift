@@ -20,6 +20,11 @@ struct ProjectConfig: Codable {
             self = first
         }
     }
+    }
+    /// 폴더 하나의 설정을 바꾼다. 연결된 폴더가 없으면 첫 폴더를 연결할 때 쓸 값을 바꾼다.
+    mutating func set(_ value:Self) {
+        if let i = folders.firstIndex(where:{ $0.path == value.path }) { folders[i] = value } else if path.isEmpty && value.path.isEmpty { self = value }
+    }
     /// 폴더 하나의 설정. nil이면 첫 폴더이고, 연결이 해제된 폴더이면 path가 비어 있다.
     func folder(_ path:String?) -> Self {
         var found = path == nil || path == self.path ? self : more?.first { $0.path == path } ?? Self()
@@ -203,6 +208,26 @@ enum Worktree {
             folder = join(root,String(link.dropFirst(8)))
         }
         return real(line(folder + "/commondir").map { join(folder,$0) } ?? folder)
+    }
+    /// 폴더의 `.git`이 파일인지. 다른 저장소의 worktree와 서브모듈은 파일이고, 저장소가 아니면 nil이다.
+    static func linked(_ path:String) -> Bool? {
+        var isFolder = ObjCBool(false)
+        return fm.fileExists(atPath:path + "/.git",isDirectory:&isFolder) ? !isFolder.boolValue : nil
+    }
+    /// 바로 아래의 폴더를 이름 순으로 정렬한 목록. 숨김 폴더, 패키지, 심볼릭 링크는 제외한다.
+    static func subfolders(_ root:URL) throws -> [URL] {
+        try fm.contentsOfDirectory(at:root,includingPropertiesForKeys:[.isDirectoryKey,.isPackageKey],options:.skipsHiddenFiles).filter { url in
+            guard let info = try? url.resourceValues(forKeys:[.isDirectoryKey,.isPackageKey]) else { return false }
+            return info.isDirectory == true && info.isPackage != true
+        }.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+    }
+    /// 바로 아래에 있는 Git 저장소. 읽을 수 없는 폴더이면 비어 있다.
+    static func repositories(in root:URL) -> [(path:String,linked:Bool)] {
+        // 폴더의 목록은 /tmp를 /private/tmp로 바꿔서 돌려주므로, 직접 연 폴더와 경로가 같도록 root에 이름을 붙인다.
+        ((try? subfolders(root)) ?? []).map { root.appendingPathComponent($0.lastPathComponent).path }.compactMap { path in linked(path).map { (path,$0) } }
+    }
+    /// 연결된 폴더를 사용할 수 없는 이유
+    static func problem(_ path:String) -> String? {
     }
     static func validate(_ root:URL) throws {
         guard let id = UUID(uuidString:root.lastPathComponent), root.standardizedFileURL.path == home.appendingPathComponent(id.uuidString).path,
@@ -400,8 +425,11 @@ enum Worktree {
     }
     /// 3단계 이후의 설계 경로에서 뺄 폴더 이름과 프롬프트에 덧붙일 안내. names의 첫 항목이 스토리의 폴더이고, top은 작업 공간의 최상위 항목이다.
     /// 최상위에 같은 이름의 항목이 있으면 설계의 경로가 그 항목을 가리킬 수 있으므로 이름을 빼지 않고, 다른 폴더이면 수정하지 말라는 목록에서 뺀다.
+    /// named는 설계의 경로가 폴더 이름부터 적혀 있는지이다. 아니면 calls의 `이름/`이 새로 만들 폴더일 수도 있으므로 빼지 않고 확인하게 한다. 설계한 뒤에 폴더의 수가 바뀔 수 있으므로 지금 연결된 폴더의 수로 판단하지 않는다.
+    static func pathRule(_ names:[String],top:[String],calls:[String] = [],named:Bool = false) -> (folder:String?,notice:String) {
         guard let own = names.first else { return (nil,"") }
         let clash = top.contains(own), others = names.dropFirst().filter { !top.contains($0) }
+        guard named else {
             let found = !clash && calls.contains { $0.split(separator:"\n").contains { $0.drop { " \t`".contains($0) }.hasPrefix(own + "/") } }
             return (nil,found ? "\n‘\(own)/’은 작업 공간의 최상위를 뜻하거나 새로 만들 폴더일 수 있습니다. 확인한 뒤 작업하세요." : "")
         }
@@ -642,6 +670,24 @@ enum Worktree {
         let previous = try json(JSONDecoder().decode(Old.self,from:JSONEncoder().encode(back)))
         precondition(previous == original,"이전 버전에서 첫 폴더의 설정을 읽지 못했습니다: \(previous)")
 
+        // 폴더를 연결하기 전에 입력한 값은 첫 폴더의 값이 되고, 이미 연결된 폴더는 다시 추가하지 않는다
+        func paths(_ config:ProjectConfig) -> [String] { config.folders.map(\.path) }
+        var added = ProjectConfig(build:"make",unit:"make test",baseURL:"http://localhost:1",repository:RepositoryLink(target:"dev"),vaultFolder:"docs"); let typed = added
+        added.set(ProjectConfig(path:"/w/none",build:"x")); let kept = try json(added), before = try json(typed); precondition(kept == before,"연결하지 않은 폴더의 값을 저장했습니다: \(kept)")
+        added.add(["/w/app","/w/web","/w/app",""]); added.add(["/w/web","/w/api"])
+        precondition(paths(added) == ["/w/app","/w/web","/w/api"] && added.build == "make" && added.unit == "make test" && added.baseURL == "http://localhost:1" && added.repository?.target == "dev" && added.vaultFolder == "docs","먼저 입력한 값이 사라졌습니다: \(added)")
+        precondition(added.folders[1...].allSatisfy { $0.build.isEmpty && $0.repository == nil })
+        var web = added.folder("/w/web"); web.build = "npm run build"; web.repository = RepositoryLink(target:"main"); added.set(web)
+        precondition(added.folders.map(\.build) == ["make","npm run build",""] && added.vaultFolder == "docs")
+        added.save(project); let again = ProjectConfig.load(project), stored = try json(again), sent = try json(added); precondition(stored == sent)
+        // 기본 폴더를 바꾸거나 해제해도 나머지 폴더의 설정과 관련 문서 폴더는 그대로이다
+        var swapped = again; swapped.folders = [swapped.folder("/w/web")] + swapped.folders.filter { $0.path != "/w/web" }
+        precondition(paths(swapped) == ["/w/web","/w/app","/w/api"] && swapped.folders.map(\.build) == ["npm run build","make",""] && swapped.folders.map { $0.repository?.target } == ["main","dev",nil] && swapped.folders.map(\.vaultFolder) == ["docs",nil,nil])
+        var removed = again; removed.folders.removeAll { $0.path == "/w/app" }
+        precondition(paths(removed) == ["/w/web","/w/api"] && removed.build == "npm run build" && removed.repository?.target == "main" && removed.vaultFolder == "docs")
+        removed.folders = []; removed.add(["/w/new"]); precondition(paths(removed) == ["/w/new"] && removed.build == "npm run build" && removed.repository == nil)
+        ProjectConfig.remove(project); back.save(project)
+
         var made = Feature.samples[0]; made.project = project; let new = made; made.workPath = "/worktree"
         let fields = try json(made); precondition(fields["sourceFolder"] == nil)
         made = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(made))
@@ -686,6 +732,15 @@ enum Worktree {
         }
         let broken = place.appendingPathComponent("broken"); try write(broken,[".git":"gitdir: /없음/.git/worktrees/x\n"]); try write(place.appendingPathComponent("plain"),["a.txt":"a\n"])
         precondition(["",broken.path,place.appendingPathComponent("plain").path,place.appendingPathComponent("없음").path].allSatisfy { Worktree.repository($0) == nil })
+
+        // 설정 화면에서 고를 저장소의 목록
+        let group = place.appendingPathComponent("group"), locked = group.appendingPathComponent("locked")
+        for name in ["app10","app2",".hidden","Tool.app","locked/inner"] { try fm.createDirectory(at:group.appendingPathComponent(name + "/.git"),withIntermediateDirectories:true) }
+        try git(app,"worktree","add","-q",group.appendingPathComponent("story").path); try write(group,["plain/a.txt":"a\n",".git-note":"a\n"]); try fm.createSymbolicLink(at:group.appendingPathComponent("link"),withDestinationURL:web)
+        let listed = Worktree.repositories(in:group); precondition(listed.map(\.path) == ["app2","app10","story"].map { group.path + "/" + $0 } && listed.map(\.linked) == [false,false,true],"\(listed)")
+        precondition(Worktree.repositories(in:locked).count == 1); try fm.setAttributes([.posixPermissions:0],ofItemAtPath:locked.path); defer { try? fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:locked.path) }
+        precondition(Worktree.repositories(in:locked).isEmpty && Worktree.repositories(in:place.appendingPathComponent("없음")).isEmpty)
+        precondition([app,other].allSatisfy { Worktree.problem($0.path) == nil } && Worktree.problem(group.appendingPathComponent("plain").path) == "Git 저장소가 아닙니다." && [place.appendingPathComponent("없음"),app.appendingPathComponent("a.txt")].allSatisfy { Worktree.problem($0.path)?.hasPrefix("폴더를 찾을 수 없습니다.") == true })
 
         func moved(_ current:String?,_ before:[URL],_ after:[URL],worktree path:String? = worktree.path) -> String? {
             var story = Feature.samples[0]; story.project = "P"; story.workPath = path; story.sourceFolder = current; var items = [story]
@@ -767,12 +822,18 @@ enum Worktree {
         let code = f.codePrompt(3,failure:"app/b.go:3 오류",old:["app/test.go"],folder:"app")
         for text in [#""a.go:Run · app\/b.go를"#,#""app\/a.go를 고칩니다."#,#""GET \/app\/v1\/books""#,#""app\/server에"#,#""app\/a.go:Run을"#,"app/b.go:3 오류","app/test.go"] { precondition(code.contains(text),text + "\n" + code) }
         // 작업 공간의 최상위에 스토리 폴더와 이름이 같은 항목이 있으면 경로를 그대로 두고 확인하라고 안내한다
+        let own = "\n요구사항이나 설계 설명에 ‘app/’로 시작하는 파일 경로가 있으면 ‘app/’를 뺀 경로로 읽으세요. 이 작업 공간의 최상위가 그 폴더입니다.", rest = "\n다른 폴더(web, api)로 시작하는 경로는 참고한 파일이므로 만들거나 수정하지 마세요.", plain = Worktree.pathRule(["app","web","api"],top:["src","App","app.go"],named:true), clash = Worktree.pathRule(["app","web","api"],top:["src","app"],named:true), only = Worktree.pathRule(["app"],top:["app"])
         precondition(plain.folder == "app" && plain.notice == own + rest && only.folder == nil && only.notice.isEmpty)
+        // 폴더가 여러 개일 때 만든 설계는 폴더를 하나로 줄여도 이름을 빼고, 하나일 때 만든 설계와 값이 없는 예전 설계는 폴더를 더 연결해도 빼지 않는다
+        precondition(Worktree.pathRule(["app"],top:["src"],named:true) == ("app",own),"폴더를 하나로 줄이면 설계의 경로에 폴더 이름이 남습니다")
+        precondition(Worktree.pathRule(["app","web"],top:["src"],calls:["a.go:Run"]) == (nil,""),"폴더 이름이 없는 설계의 경로를 바꿉니다")
+        // 설계의 경로에 폴더 이름이 없으면 같은 이름은 새로 만들 폴더일 수 있으므로 경로를 바꾸지 않고, 설계에 그 이름으로 시작하는 줄이 있을 때만 안내한다
         let fresh = "조회 · app/a.go를 읽습니다.\napp/service.py:create · 만듭니다.", guided = Worktree.pathRule(["app"],top:["src"],calls:[fresh])
         precondition(guided == (nil,"\n‘app/’은 작업 공간의 최상위를 뜻하거나 새로 만들 폴더일 수 있습니다. 확인한 뒤 작업하세요."),"폴더가 하나인 설계의 새 폴더 이름을 뺐습니다: \(guided)")
         precondition([Worktree.pathRule(["app"],top:["src"],calls:["조회 · app/a.go를 읽습니다."]),Worktree.pathRule(["app"],top:["app"],calls:[fresh])].allSatisfy { $0 == (nil,"") })
         precondition(clash.folder == nil && clash.notice == "\n설계의 파일 경로 맨 앞에 있는 ‘app/’는 작업 공간의 최상위 폴더를 뜻할 수 있습니다. 실제 파일의 위치를 확인한 뒤 작업하세요." + rest,clash.notice)
         precondition(f.codePrompt(3,failure:nil,folder:clash.folder).contains(#""app\/a.go:Run · "#))
+        precondition(Worktree.pathRule(["app","docs","web","api"],top:["docs"],named:true).notice == own + rest && Worktree.pathRule(["app","web"],top:["web"],named:true) == ("app",own),"작업 공간에 있는 폴더의 수정을 막습니다")
 
         // 본문은 폴더가 여러 개여도 전체 한도를 지키고 모든 폴더의 내용을 넣는다
         let rows = try ["a","b","c"].map { name in
