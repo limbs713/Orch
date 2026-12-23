@@ -4,6 +4,7 @@ struct NewFeature: View {
     @Environment(\.dismiss) private var dismiss
     @State var project: String
     let number: Int
+    /// 상위 폴더에 새로 추가한 저장소를 프로젝트에 포함하고, 문서가 없는 저장소를 분석한다.
     let refreshFolders: (String) async -> Void
     let openSettings: (String) -> Void
     let create: (Feature) -> Void

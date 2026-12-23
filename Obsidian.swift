@@ -69,6 +69,8 @@ enum VaultPath {
 }
 // Orch가 만든 문서의 첫 줄. 이 줄이 있고 스토리가 같을 때만 문서를 갱신합니다.
 func docMarker(_ id:UUID) -> String { "<!-- Orch \(id.uuidString) -->\n" }
+/// 저장소 분석 문서의 첫 줄. 이 줄이 있을 때만 문서를 갱신합니다.
+let repositoryMarker = "<!-- Orch 저장소 분석 -->\n"
 func docOwner(_ text:String) -> UUID? { UUID(uuidString:String(text.dropFirst(10).prefix(36))).flatMap { text.hasPrefix(docMarker($0)) ? $0 : nil } }
 
 struct VaultDocument: Identifiable, Hashable, Codable {
@@ -260,6 +262,13 @@ actor VaultClient {
     func write(_ path:String,_ text:String,in folder:String) async throws {
         guard VaultPath.relative(path,to:folder) != nil else { throw VaultError.outside }
         try await call("create_vault_file",["path":path,"content":text])
+    }
+    // 저장소 분석 문서를 저장합니다. 직접 만든 문서가 같은 경로에 있으면 덮어쓰지 않습니다.
+    func store(_ text:String,repository name:String,in folder:String) async throws {
+        let base = folder + "/저장소 분석", path = base + "/" + VaultPath.name(name) + ".md", found = try await list(base), existing = found.paths.first { VaultPath.key($0) == VaultPath.key(path) }
+        guard existing != nil || !found.truncated else { throw VaultError(.other,"기존 문서가 너무 많아 덮어써도 되는지 확인하지 못했습니다: \(base)") }
+        if let existing { guard try await read(existing,in:folder).text.hasPrefix(repositoryMarker) else { throw VaultError(.conflict,"Orch가 만들지 않은 문서가 있어 덮어쓰지 않았습니다: \(existing)") } }
+        try await write(existing ?? path,repositoryMarker + text,in:folder)
     }
     // 의미 검색(smart)은 한 문서를 여러 번 돌려줄 수 있고, 단어 검색에는 폴더 조건이 없어서 결과를 다시 거릅니다.
     func search(_ query:String,smart:Bool,in folder:String,limit:Int = 10) async throws -> [String] {
@@ -641,6 +650,7 @@ struct VaultFolderSetting: View {
                 }.padding(14).background(mist,in:RoundedRectangle(cornerRadius:12))
                 Text("이 폴더와 하위 폴더의 문서만 관련 문서로 사용합니다.")
                 Text(verbatim:"스토리가 완료되면 설계 문서를 \(folder)/Orch 아래에 스토리별로 저장합니다.").fixedSize(horizontal:false,vertical:true)
+                Text(verbatim:"저장소를 분석한 문서는 \(folder)/저장소 분석 아래에 저장하고, 다시 분석하면 새 내용으로 덮어씁니다.").fixedSize(horizontal:false,vertical:true)
                 Text("스토리를 다시 완료하면 Orch가 저장한 문서만 새 내용으로 덮어씁니다. 이 문서를 Obsidian에서 고친 내용은 사라지며, 직접 만든 문서는 바꾸지 않습니다.").fixedSize(horizontal:false,vertical:true)
             } else {
             }
@@ -973,6 +983,11 @@ final class MockVault: @unchecked Sendable {
         // 연결하지 않은 프로젝트에서는 단계를 실행해도 요청하지 않습니다.
         mock.clear(); let unlinked = try await Workspace(items:[story("연결 전")],unread:["저장 복원 실패"]).consult(story("연결 전"),stage:0) { text in preconditionFailure(text) }
         precondition(VaultLink.saved == nil && unlinked.isEmpty && mock.with { $0.log }.isEmpty)
+        // 저장소 분석 문서: Orch가 저장한 문서만 새 내용으로 덮어씁니다.
+        mock.with { $0.files = ["docs/a.md":"사용자"]; $0.log = [] }
+        let notes = try client(); try await notes.store("이전 문서",repository:"book/search",in:"docs"); try await notes.store("# 하는 일\n본문",repository:"book/search",in:"docs")
+        mock.with { $0.files["docs/저장소 분석/Web.md"] = "직접 작성한 문서" }
+        _ = await expect(.conflict) { try await notes.store("문서",repository:"web",in:"docs") }; precondition(mock.with { $0.files["docs/저장소 분석/Web.md"] == "직접 작성한 문서" && $0.files.count == 3 })
         // 완료한 스토리 저장
         mock.with { $0.files = [:]; $0.log = [] }
         let writer = try client(), first = story("행사: 복사"), base = "docs/Orch/행사- 복사/"

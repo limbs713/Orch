@@ -367,6 +367,7 @@ struct Workspace: View {
             } else if modal == "버전 비교" { versionView
             } else if modal == "실행 기록" { activityView
             } else if modal == "새 스토리" {
+                NewFeature(project:settingsProject.isEmpty ? f.project : settingsProject, number:items.count+1, refreshFolders:{ await refreshFolders($0); AnalysisQueue.shared.add(AnalysisQueue.shared.pending(ProjectConfig.load($0))) }, openSettings:{ settingsProject = $0; show("프로젝트 설정") }) { feature in
                 }
             } else if modal == "설계 편집" {
                 PlanEditor(plan:f.plans[editIndex],stage:f.step) { updated in
