@@ -14,6 +14,8 @@ struct AnalysisJob: Codable, Identifiable {
     var owner = getpid()
     /// 에이전트 방식(Claude Code): 작업 공간 루트, 파일 수정 허용 여부, 작업 전 작업 공간 스냅샷(Git tree).
     var root:String?, writes:Bool?, snapshot:String?
+    /// snapshot을 만든 직후의 시각. 되돌릴 때 작업 전부터 있던 파일을 구분한다. started와의 사이에 준비 과정과 기준선 측정이 있다.
+    var recorded:Date?
     /// 1단계에 전달한 상대 태스크의 명세. 설계를 받아들이면 태스크에 기록한다. 앱을 다시 실행해 이어받아도 실제로 전달한 명세가 남도록 작업과 함께 저장한다.
     var apis:[UUID:Spec]?
     /// 소스 폴더 없이 실행하는 Claude Code 작업에 할 일 목록 도구만 허용하는지.
@@ -244,8 +246,11 @@ actor AgentPanes {
         try tmux(["new-session","-d","-s","Orch","-n","Agents","-x","220","-y","100","/bin/cat","-u"])
     }
     func run(_ job:AnalysisJob,prompt:String,originals:[String:String] = [:],resuming:Bool = false,report:@Sendable (String) async -> Void) async throws -> String {
+        // 오류로 끝내기 전에 워커를 멈추고 끝날 때까지(최대 10초, 명령 실행을 허용한 작업은 15초) 기다린다. 그래야 되돌리기가 에이전트의 쓰기와 겹치지 않는다.
+        do { try prepare() } catch where resuming { await stop(); throw error }
         let pane: String
         if resuming {
+            do { pane = try String(contentsOf:job.file("pane"),encoding:.utf8) } catch { await stop(); throw PaneError("작업 패널을 찾지 못했습니다. 다시 시작해 주세요.") }
         } else {
         try JSONEncoder().encode(originals).write(to:job.file("originals"))
         try Data(prompt.utf8).write(to:job.file("prompt"))
@@ -368,6 +373,8 @@ extension AnalysisJob {
             if !waiting { tick += 1 }   // 사용자의 답을 기다리는 시간은 제한 시간에 넣지 않는다.
         }
         task.waitUntilExit()
+        // 취소를 남기면 승인을 기다리던 hook이 거부로 끝나고, 에이전트가 위의 확인보다 먼저 정상 종료할 수 있다.
+        if stopped() { throw PaneError("작업을 취소했습니다.") }
         if let reason = problem() { return try restart(reason) }
         guard task.terminationStatus == 0 else {
             // Claude Code는 실패 사유를 stderr가 아니라 stdout JSON의 result에 남긴다.
@@ -501,6 +508,7 @@ extension AnalysisJob {
         // init 뒤에 실패하면 지금처럼 실패로 끝난다. 취소와 시간 초과도 다시 시작하지 않는다.
         r = try run("touch ready; \(start); exit 3"); precondition(r.calls == [all] && r.reason == nil && r.error?.contains("종료 코드 3") == true,"\(r)")
         r = try run("(sleep 0.4; touch cancel) & exec sleep 30"); precondition(r.calls == [all] && r.reason == nil && r.error == "작업을 취소했습니다.","\(r)")
+        r = try run("touch ready; \(start); \(finish); touch cancel; exit 0"); precondition(r.calls == [all] && r.reason == nil && r.error == "작업을 취소했습니다." && !exists(r.job.file("result.txt")),"\(r)")   // 취소한 뒤에 정상 종료함
         r = try run("touch cancel; exit 1"); precondition(r.calls == [all] && r.reason == nil && r.error == "작업을 취소했습니다.","\(r)")
         r = try run("exec sleep 30",limit:2); precondition(!r.calls.contains(fallback) && r.reason == nil && r.error?.contains("응답을 받지 못했습니다") == true,"\(r)")
 

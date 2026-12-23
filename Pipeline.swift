@@ -77,6 +77,7 @@ extension Workspace {
                     if !amending { items[id].analysisState = "실행 중" }
                     save()
                 }
+                try await perform(job,id,resuming:resume != nil,undone:&undone)
                 if amending { items[id].amendmentError = nil } else { items[id].analysisState = "완료"; items[id].repairReason = nil }
                 if stage < 3 && !amending { items[id].repairCount = 0 }
                 items[id].history.append("\(stages[stage]) · 작업 완료")
@@ -87,12 +88,14 @@ extension Workspace {
                 let cancelled = Task.isCancelled
                 let state = cancelled ? "중단됨" : "실패"
                 let message = cancelled ? "작업을 중단했습니다." : error.localizedDescription
+                if amending { discard = message } else { items[id].analysisState = state; items[id].analysisError = message + undone }
                 items[id].history.append("\(stages[stage]) · \(state) · \(message)")
                 retry = stage == 3 && !cancelled && (error is ImplementationDefect || error is ValidationFailure)
                 if !cancelled && !amending && error is DesignDefect {
                     let target = stage >= 4 ? 6-stage : min(stage,2)
                     items[id].snapshot("설계 결함 확인"); items[id].reopen(target,reason:message)
                     items[id].invalidate(after:target); items[id].revisions[target] = message
+                    items[id].gates[target] = true; items[id].analysisError = "설계를 다시 검토해 주세요. \(message)" + undone
                 } else if !cancelled && error is ImplementationDefect {
                 }
             }
@@ -112,16 +115,21 @@ extension Workspace {
         outputs[id] = "다른 작업이 끝나면 시작합니다."
         outputs[id] = nil; jobs[id] = jobs[id].map { $0.renewed(Analyst.current($0.stage)) }
     }
+    private func perform(_ job:AnalysisJob,_ id:UUID,resuming:Bool,undone:inout String) async throws {
         let stage = job.stage, original = items[id]
         let config = original.config
         let report: @Sendable (String) async -> Void = { text in
             await MainActor.run { if jobs[id]?.id == job.id { outputs[id] = String(text.suffix(4000)) } }
         }
+        if !resuming, let broken { throw PaneError(broken) }
         var root:URL?, base = original.baseCommit
         if !resuming && stage == 3 && config.build.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty { throw PaneError("프로젝트 설정에서 빌드 명령을 입력해 주세요.") }
         // 에이전트를 실행한 뒤에 막히면 사용량만 쓰게 되므로 먼저 확인한다. 이어받은 작업은 아래에서 에이전트를 멈추고 고친 파일을 되돌린 뒤에 알린다.
+        var notice = stage >= 3 ? config.confirmationNotice : nil
         if !resuming, let notice { throw PaneError(notice) }
+        if broken == nil && (stage >= 3 || !config.path.isEmpty) {
             await report("\(original.unit)별 Git 작업 공간을 확인하고 있습니다.")
+            do {
             let (path,start,branch) = try await Task.detached { () throws -> (URL,String?,String?) in
                 let id = try jobFeatureID(original), fresh = !FileManager.default.fileExists(atPath:Worktree.home.appendingPathComponent(id.uuidString).path)
                 let branch = original.sourceBranch ?? (fresh ? Repository.branch(URL(fileURLWithPath:config.path)) : nil), path = try Worktree.prepare(path:config.path,id:id,unit:original.unit)
@@ -132,7 +140,9 @@ extension Workspace {
                 await report("변경 전 커버리지를 측정하고 있습니다.")
                 items[id].baselineCoverage = try await Automation.baseline(feature:original,root:path) ?? "기준선 없음"; save()
             }
+            } catch where resuming { broken = error.localizedDescription }
         }
+        if let broken { root = job.root.map { URL(fileURLWithPath:$0) }; notice = broken }
         // 0~2단계는 실제 폴더 대신 연결된 모든 폴더의 사본을 읽는다. 이어받은 작업은 이미 만든 사본을 쓴다.
         let sources = resuming ? [] : original.sources
         var copy:SourceCopy?
@@ -142,11 +152,14 @@ extension Workspace {
             for name in made.skipped { items[id].history.append("\(stages[stage]) · 소스 폴더 ‘\(name)’을 읽지 못해 제외했습니다.") }
             if !made.folders.isEmpty { copy = made }
         }
+        // 이어받은 작업을 중단했으면 여기서 끝내지 않고, 아래에서 에이전트를 멈추고 고친 파일을 되돌린 뒤에 끝낸다.
+        if !resuming { try Task.checkCancellation() }
         // 에이전트 방식(Claude Code만): 작업 공간을 cwd로 두고 0~2단계는 읽기 도구만, 3~6단계는 파일 수정 도구까지 허용한다. 할 일 목록 도구는 구독 계정과, --restricted를 지원하는 Claude Code를 쓰는 API 키 계정에서 쓸 수 있다(그보다 낮은 버전의 --bare 모드에서는 지정해도 제공되지 않는다).
         var current = job
         let agentic = resuming ? job.root != nil : job.agent.cli == "Claude Code" && (stage < 3 ? copy != nil : root != nil)
         var todo = job.agent.cli == "Claude Code"
         if !resuming && todo && job.agent.api { todo = await Task.detached { AgentCommand.supportsRestricted() }.value }
+        if !resuming { try Task.checkCancellation() }   // 위의 확인은 취소해도 오류를 던지지 않는다.
         var prompt = "", originals = [String:String](), old = [String:String]()
         if !resuming {
             current.folders = copy?.names(config.path)
@@ -178,6 +191,7 @@ extension Workspace {
             prompt += try await consult(original,stage:stage,report:report)
             if agentic, let root = copy?.root ?? root {
                 current.root = root.path; current.writes = stage >= 3
+                if stage >= 3 { current.snapshot = try await Task.detached { try Worktree.snapshot(root) }.value; current.recorded = Date() }
             } else if todo { current.todo = true }
         }
         func revert() async {
@@ -186,6 +200,7 @@ extension Workspace {
         }
         let raw:String
         do {
+            if !resuming { try Task.checkCancellation() }
             if notice != nil { job.cancel() }   // 이미 끝난 작업의 결과는 버리지 않는다. 명령은 Automation이 실행하지 않는다.
             raw = try await AgentPanes.shared.run(current,prompt:prompt,originals:originals,resuming:resuming,report:report)
             try Task.checkCancellation()
@@ -198,14 +213,27 @@ extension Workspace {
             // 결과를 받아들인 뒤에 기록해야 다시 설계하다가 실패해도 남아 있는 설계와 값이 맞는다. 앱을 다시 실행해서 이어받은 작업에는 사본을 만들 때의 이름이 저장되어 있다.
             if stage == 2 { updated.designFolders = current.folders }
         }
+        guard let root else { throw PaneError(broken ?? "작업 폴더를 확인해 주세요.") }
         if current.writes == true {
             do {
                 guard let snapshot = current.snapshot else { throw PaneError("작업 전 상태를 찾지 못했습니다. 변경 내역을 확인한 뒤 다시 실행해 주세요.") }
                 let touched = current.touched()
                 // 명령이 바꾼 파일은 단계의 조건에 맞는 것만 결과에 넣고, 나머지는 그대로 둔 채 이름만 이력에 남긴다.
+                let changes = Command.changes(in:current.directory), commanded = changes.isEmpty ? (files:[],shared:[],existing:[],notice:"") : try await Task.detached { try Worktree.commanded(root,since:snapshot,touched:touched,changes:changes) }.value
+                var written = try await Task.detached { try Worktree.written(root,since:snapshot,touched:touched,except:commanded.files) }.value
                 var existing = await Task.detached { original.oldTests(stage,root:root,base:base) }.value
                 for path in stage >= 4 ? original.testFiles?[stage] ?? [] : [] where Worktree.present([path],root:root) { existing[path] = try? String(contentsOf:root.appendingPathComponent(path),encoding:.utf8) }
+                // 명령이 바꾼 테스트는 조건에 맞을 때만 결과에 넣는다. 사용자도 고쳤을 수 있는 파일은 새로 넣지 않고, 이미 등록한 테스트는 지금 내용으로 확인한다.
+                for path in commanded.files where !commanded.shared.contains(path) { existing[path] = nil }
+                let known = existing.merging(written) { $1 }, found = await Task.detached { original.commandFiles(commanded.files,stage:stage,root:root,with:known,shared:commanded.shared) }.value
                 written.merge(found.accepted) { $1 }
+                if changes.contains(where:{ $0.path == nil }) {
+                    // 민감한 이름의 파일은 기록에 없으므로 따로 찾는다.
+                    let began = current.recorded ?? current.started, hidden = try await Task.detached { try Worktree.unrecorded(root,since:began) }.value, others = found.others + hidden
+                    try await Task.detached { try original.rejectManual(others,stage:stage,root:root) }.value
+                    if !others.isEmpty { items[id].history.append("\(stages[stage]) · 명령이 바꾼 그 밖의 파일: " + Worktree.list(others)) }
+                    if !commanded.notice.isEmpty { items[id].history.append("\(stages[stage]) · " + commanded.notice) }
+                }
             } catch { await revert(); throw error }
             await report("에이전트가 수정한 파일 \(files.count)개를 확인했습니다.")
         } else {

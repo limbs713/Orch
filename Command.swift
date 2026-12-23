@@ -392,10 +392,14 @@ enum Command {
 
     static func records(in dir:URL) -> [Record] { ((try? files(in:dir)) ?? []).compactMap { try? read($0) }.sorted { ($0.n,$0.asked) < ($1.n,$1.asked) } }
     static func changes(in dir:URL) -> [Change] { ((try? files("change",in:dir)) ?? []).compactMap { try? JSONDecoder().decode(Change.self,from:Data(contentsOf:$0)) }.sorted { ($0.n,$0.id) < ($1.n,$1.id) } }
+    private static func begin(_ id:String,path:String? = nil,registered:Bool? = nil,root:String,in dir:URL) throws {
+        var missed = [String](); let before = try Worktree.snapshot(URL(fileURLWithPath:root)) { missed.append($0) }
     }
     /// 시작할 때 기록한 호출에만 실행한 뒤의 상태를 채운다.
     static func finish(_ id:String,in dir:URL) throws {
         guard var change = changes(in:dir).first(where:{ $0.id == id }), change.after == nil else { return }
+        var missed = change.missed ?? []; change.after = try Worktree.snapshot(URL(fileURLWithPath:rules(in:dir).root)) { missed.append($0) }
+        change.missed = missed; try save(change,in:dir)
     }
     /// 프로세스가 시작한 시각(마이크로초). 끝난 프로세스의 번호를 다른 프로세스가 다시 쓸 수 있어 번호와 함께 비교한다.
         var info = proc_bsdinfo(); let size = Int32(MemoryLayout<proc_bsdinfo>.size)
@@ -505,6 +509,7 @@ enum Command {
         let rules = try self.rules(in:dir)
         func run(_ sandboxed:Bool,_ by:Decision) throws -> [String:Any] {
             // 답을 기다리는 동안 사용자가 고친 파일이 섞이지 않도록 실행하기 바로 전에 기록한다. 기록하지 못하면 오류로 끝나 실행되지 않는다.
+            if by != .query { try begin(id,registered:by == .registered,root:rules.root,in:dir) }
             record.decision = by; record.sandboxed = sandboxed; try save(record,in:dir)
             // 에이전트가 스스로 요청한 값은 무시하고 판정으로 정한다.
             return output(["permissionDecision":"allow","updatedInput":input.merging(["dangerouslyDisableSandbox":!sandboxed]) { $1 }])
@@ -744,6 +749,7 @@ extension Command {
         (call,result) = try waiting(log,"mvn test")
         expect(changes(in:log).isEmpty,"답하기 전에 기록함"); try put("사용자")
         expect(answer(.once,id:call.id,in:log) && sandboxed(finish(result)) != nil,"이번만 허용")
+        var change = changes(in:log)[0]; expect(changes(in:log).count == 1 && change.n == 1 && change.id == call.id && change.path == nil && change.registered == false && content(change.before) == "사용자" && change.after == nil,"실행 전: \(change)")
         try put("명령"); _ = try respond(event("mvn test",call.id,"PostToolUseFailure"),in:log); try put("사용자 2"); _ = try respond(event("mvn test",call.id,"PostToolUse"),in:log)
         change = changes(in:log)[0]; expect(content(change.before) == "사용자" && content(change.after) == "명령" && records(in:log).last?.ended != nil,"실행 후: \(change)")
         for (n,tool) in ["Edit","Write"].enumerated() {
@@ -751,8 +757,16 @@ extension Command {
             try put("\(tool)"); _ = try respond(edit("e\(n)","PostToolUse",tool:tool),in:log)
             change = changes(in:log)[n+1]; expect(change.path == note.path && content(change.before) == "\(n)" && content(change.after) == tool,"\(tool): \(change)")
         }
+        expect(try sandboxed(respond(event("./gradlew test"),in:log)) != nil && changes(in:log).last?.path == nil && changes(in:log).last?.registered == true,"등록한 명령")
         for n in 5...11 { _ = try respond(edit("s\(n)"),in:log) }
         expect(changes(in:log).map(\.n) == Array(1...11) && records(in:log).count == 5,"순서: \(changes(in:log).map(\.n))")
+        // 읽을 수 없는 파일이 있어도 나머지를 기록하고, 실행 전이나 후에 기록하지 못한 파일의 이름을 남긴다.
+        let unread = try job(), blocked = URL(fileURLWithPath:root).appendingPathComponent("blocked.txt"); try Data().write(to:blocked)
+        for (n,modes) in [(0,0o644),(0o644,0)].enumerated() {
+            for (name,mode) in [("PreToolUse",modes.0),("PostToolUse",modes.1)] { try fm.setAttributes([.posixPermissions:mode],ofItemAtPath:blocked.path); try put(name); _ = try respond(edit("u\(n)",name),in:unread) }
+            change = changes(in:unread)[n]; expect(change.missed == ["blocked.txt"] && content(change.before) == "PreToolUse" && content(change.after) == "PostToolUse","기록하지 못한 파일: \(change)")
+        }
+        try fm.removeItem(at:blocked)
         // 기록하지 못하면 실행하지 않는다.
         let blind = try job(Rules(root:base.path,registered:["./gradlew test"])), outside = ["cwd":base.path]
         expect(try sandboxed(respond(event("ls").merging(outside) { $1 },in:blind)) == true,"기록하지 않는 조회")

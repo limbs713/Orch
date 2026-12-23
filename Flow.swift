@@ -61,6 +61,8 @@ struct Feature: Codable {
     var vaultReferences: [Int:VaultReferences]?   // 단계별로 마지막 실행에서 참조한 Obsidian 문서
     var executionLogs: [Int:String]?
     var testFiles: [Int:[String]]?
+    /// 단계별로 명령이 바꾼 기존 파일. 3단계는 테스트, 4~6단계는 구현이다. 3단계의 목록은 사용자가 확인하고 넘어간 뒤 3단계를 다시 열 때 지운다.
+    var commandChanges: [Int:[String]]?
     var testError: String?
     var repairCount: Int?
     var repairReason: String?

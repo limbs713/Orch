@@ -82,7 +82,9 @@ struct NoticeStory: Equatable {
             // 직접 승인하는 설정이면 승인을 요청하는 알림이 나가므로 자동 승인을 멈춘 태스크만 알린다.
             else if !missing.isEmpty && state == .waiting && f.running { add(.problem,1,"기다리는 API를 만드는 태스크가 없습니다","기다리는 API · " + brief(missing.joined(separator:", ")),request:"api.missing") }
             if state == .attention {
+                // 사용자가 직접 중단한 작업은 알리지 않는다. Pipeline.swift에서 저장하는 문구와 같아야 하고, 되돌린 파일이 있으면 그 뒤에 개수가 붙는다.
                 let message = f.analysisError ?? f.testError
+                if message?.hasPrefix("작업을 중단했습니다.") != true && message != "테스트를 중단했습니다." { add(.problem,f.step,"\(stages[f.step]) 단계를 확인해 주세요",message.map(brief) ?? f.status) }
             } else if f.step == 0 && f.ready && f.unansweredCount > 0 {
                 let open = f.questions.map(\.0).filter { f.answers?[$0] == nil && f.deferred?.contains($0) != true }
                 add(.decision,0,"결정할 사항 \(open.count)건에 답해 주세요","\(stages[0]) · " + brief(open[0]) + (open.count > 1 ? " 외 \(open.count-1)건" : ""))
@@ -358,6 +360,9 @@ func noticeCheck() throws {
     made = change([ready],[failed])
     assert(made.post.map(\.id) == [problem] && made.clear == [approval] && made.post[0].title == "요구사항 단계를 확인해 주세요" && made.post[0].body == "검증을 통과하지 못했습니다. 실행 기록을 확인해 주세요.")
     assert(change([failed],[failed],busy:true).clear == [problem] && change([failed],[failed],was:true).post.map(\.id) == [problem])
+        let stopped = edited(ready) { $0.analysisError = "작업을 중단했습니다." + text }
+        assert(change([ready],[stopped],was:true) == ([],[]) && NoticeStory(stopped,busy:false)?.todo == [])
+    }
     assert(NoticeStory(edited(ready) { $0.analysisError = String(repeating:"가",count:200) },busy:false)?.todo.first?.body == String(repeating:"가",count:140) + "…")
     // 비밀 값이 있는 줄은 본문에 넣지 않는다.
     for (text,body) in [("연결 실패\npassword=hunter2","연결 실패"),("Authorization: Bearer hunter2","Orch에서 내용을 확인해 주세요."),("비밀번호: hunter2","Orch에서 내용을 확인해 주세요.")] {

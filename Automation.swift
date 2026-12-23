@@ -148,13 +148,40 @@ extension Feature {
             let ids = automated(stage).map(\.id), body = files.values.joined(separator:"\n").replacingOccurrences(of:"_",with:".")
             guard !ids.isEmpty else { throw invalid }
             for id in ids where !body.contains(id) { throw AutomationError(errorDescription:"\(id) 항목의 테스트가 누락됐습니다.") }
+            try rejectManual(body,stage:stage)
         }
         return files
     }
+    /// API가 있던 설계의 예전 테스트가 남아 배치를 실행하지 않게 한다. 주석에 ID를 적은 것은 테스트가 아니다.
+    private func rejectManual(_ body:String,stage:Int) throws {
+        for id in checks(stage).filter(\.manual).map(\.id) where body.range(of:#"(?m)^(?!\s*(//|/?\*)).*test\(.*"# + NSRegularExpression.escapedPattern(for:id),options:.regularExpression) != nil {
+            throw AutomationError(errorDescription:"\(id) 항목은 사용자가 직접 확인하므로 테스트에서 제외해 주세요.")
+        }
+    }
+    /// 명령이 바꿨지만 결과에 넣지 않은 파일. 디스크에 남아서 프로젝트의 시스템 테스트 명령이 실행할 수 있으므로 같은 조건을 확인한다.
+    func rejectManual(_ paths:[String],stage:Int,root:URL) throws {
+        for path in checks(stage).contains(where:\.manual) ? paths : [] {
+            let url = root.appendingPathComponent(path)
+            guard let info = try? url.resourceValues(forKeys:[.isRegularFileKey,.fileSizeKey]), info.isRegularFile == true, info.fileSize ?? 0 <= 4_000_000, let data = try? Data(contentsOf:url) else { continue }
+            try rejectManual(String(decoding:data,as:UTF8.self).replacingOccurrences(of:"_",with:"."),stage:stage)
+        }
+    }
+    /// 잠금 파일과 실행 결과. 이런 파일만 바뀌었으면 구현하거나 테스트를 작성한 것이 아니다.
+    private static func isOutput(_ path:String) -> Bool { path.lowercased().range(of:#"(-lock\.(json|ya?ml)|\.(lock|lockb|sum|out|log))$"#,options:.regularExpression) != nil }
+    /// 명령이 바꾼 기존 파일 가운데 이 단계에서 고치면 안 되는 파일을 저장하고 이력에 적는다. 3단계에서는 테스트, 4~6단계에서는 구현이다. 실패로 처리하지 않는다.
+        let found = paths.filter { path in
+            let test = Self.isTestPath(path.lowercased().components(separatedBy:"/")), other = Self.isDocument(path) || path.lowercased().hasSuffix(".md") || Self.isOutput(path)
+        }
+        guard !found.isEmpty else { return }
+        commandChanges = (commandChanges ?? [:]).merging([stage:Set(found).sorted()]) { Set($0 + $1).sorted() }
+    }
     /// 명령이 바꾼 파일을 결과에 넣을 파일과 그 밖의 파일로 나눈다. 명령은 잠금 파일이나 실행 결과도 만들므로, 조건에 맞지 않아도 단계를 실패로 처리하지 않는다.
+    /// files는 이미 결과에 들어갈 파일이고, 개수와 크기의 제한을 함께 적용한다. shared는 사용자도 고쳤을 수 있어 결과에 새로 넣지 않는다.
+    func commandFiles(_ paths:[String],stage:Int,root:URL,with files:[String:String],shared:[String] = []) -> (accepted:[String:String],others:[String]) {
         var accepted = [String:String](), others = [String](), names = Set(files.keys.map { $0.lowercased() }), size = files.values.reduce(0) { $0 + $1.utf8.count }
         for path in paths {
             let url = root.appendingPathComponent(path)
+            guard !shared.contains(path), !Self.isOutput(path), names.count < 80, !names.contains(path.lowercased()), Worktree.present([path],root:root), let bytes = try? url.resourceValues(forKeys:[.fileSizeKey]).fileSize, size + bytes <= 4_000_000,
                   let text = try? String(contentsOf:url,encoding:.utf8), (try? confirm([path:text],stage:stage)) != nil else { others.append(path); continue }
             accepted[path] = text; names.insert(path.lowercased()); size += bytes
         }
@@ -537,12 +564,44 @@ enum Automation {
         try write("old_test.py",one); let clean = try Worktree.snapshot(root)
         try write("test_made.py",one + two); try write("package-lock.json","{}\n"); try write("coverage.out","mode: set\n"); try write("test_large.py",one + String(repeating:"# 큰 파일\n",count:400_000))
         try Data([0xFF,0xFE,0,1]).write(to:path("test_data.py")); try fm.createSymbolicLink(atPath:path("test_link.py").path,withDestinationPath:"test_made.py"); try fm.removeItem(at:path("old_test.py")); try write("node_modules/test_x.py",one)
+        var commands = [Command.Change(n:1,id:"c1",path:nil,before:clean,after:try Worktree.snapshot(root))]
         func result(_ stage:Int,_ touched:[String] = []) throws -> (files:[String:String],others:[String]) {
+            let commanded = try Worktree.commanded(root,since:clean,touched:touched,changes:commands), written = try Worktree.written(root,since:clean,touched:touched,except:commanded.files)
+            let found = f.commandFiles(commanded.files,stage:stage,root:root,with:written,shared:commanded.shared)
             return (try f.generatedFiles(#"{"files":{}}"#,stage:stage,written:written.merging(found.accepted) { $1 }),found.others)
         }
         var made = try result(4); precondition(made.files == ["test_made.py":one + two] && made.others == ["coverage.out","node_modules/test_x.py","old_test.py","package-lock.json","test_data.py","test_large.py","test_link.py"],"\(made.files.keys) \(made.others)")
         for name in ["coverage.out","package-lock.json","test_data.py"] { do { _ = try result(4,[path(name).path]); fatalError("Edit: " + name) } catch {} }
         made = try result(4,[path("test_made.py").path]); precondition(made.files == ["test_made.py":one + two] && !made.others.contains("test_made.py") && made.others.contains("test_link.py"))
+        // 잠금 파일과 실행 결과만 바뀌었으면 구현한 것이 아니다.
+        func fails(_ body:() throws -> Void) -> String? { do { try body(); return nil } catch { return error.localizedDescription } }
+        let idle = "에이전트가 파일을 변경하지 않았습니다."; precondition(fails { _ = try result(3) } == idle)
+        let locks = ["pnpm-lock.yaml","yarn.lock","bun.lockb","go.sum","logs/run.log"], sources = ["redis-lock.ts","made.py"]; for name in locks + sources { try write(name,"x\n") }; commands[0].after = try Worktree.snapshot(root)
+        made = try result(3); precondition(Set(made.files.keys) == Set(sources) && Set(locks + ["coverage.out","package-lock.json","test_made.py"]).isSubset(of:made.others),"\(made)")
+        // 사용자도 고쳤을 수 있는 파일은 결과에 새로 넣지 않는다. 등록한 명령이 실행되는 동안 바뀐 파일도 같다.
+        commands.append(Command.Change(n:2,id:"c2",path:nil,before:commands[0].after!,after:commands[0].after)); try write("made.py","user\n"); made = try result(3); precondition(made.files == ["redis-lock.ts":"x\n"] && made.others.contains("made.py"),"\(made)")
+        commands[0].registered = true; precondition(fails { _ = try result(3) } == idle && fails { _ = try result(4) } == idle); commands[0].registered = nil; commands.removeLast()
+        for name in ["pnpm-lock.yaml","yarn.lock","bun.lockb","go.sum","logs","redis-lock.ts","made.py"] { try fm.removeItem(at:path(name)) }
+        try write("README.md","before\n"); try write("yarn.lock","before\n"); try write("test_kept.py",one); let settled = try Worktree.snapshot(root)
+        try write("app.py","# command\n"); try write("README.md","command\n"); try write("yarn.lock","command\n"); try write(service,"command\n"); try write("test_kept.py",one + "# command\n"); try fm.removeItem(at:path("test_new.py")); try write("test_fresh.py",one)
+        let after = [Command.Change(n:1,id:"c1",path:nil,before:settled,after:try Worktree.snapshot(root))], unseen = try Worktree.unrecorded(root,since:ready), existing = try Worktree.commanded(root,since:settled,touched:[path("test_new.py").path],changes:after).existing + unseen
+        precondition(unseen == [service] && Set(existing) == [service,"README.md","app.py","test_kept.py","test_new.py","yarn.lock"],"\(existing)")
+        // 3단계에서 명령이 기존 테스트를 바꿨으면 사용자가 확인하기 전에는 자동으로 넘어가지 않는다.
+        noted = kept; noted.step = 3; noted.commandChanges = nil
+        func finish(_ changed:[String],passed:Bool = true) {
+            if passed { noted.completedTasks = Set(noted.requirements.indices); noted.implementationNote = "app.py"; noted.repairReason = nil } else { noted.reopen(3,reason:"검증 실패") }
+        }
+        finish(["app.py"]); precondition(noted.continues && noted.commandChanges == nil)
+        for _ in 0..<3 { finish(["test_kept.py"],passed:false) }; finish([]); precondition(noted.blocker == nil && !noted.continues && noted.commandChanges == [3:first])   // 자동으로 세 번 다시 시도한 뒤 사용자가 다시 실행함
+        noted.goBack(); noted.invalidate(after:2); noted.designLevel = 2; noted.edits = kept.edits; noted.gates[2] = false; noted.step = 3; finish(["test_app.py"]); precondition(!noted.continues && noted.commandChanges == [3:[service,"test_app.py","test_kept.py","test_new.py"]])   // 넘어가기 전에 설계를 바꿈
+        let loaded = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(noted)); precondition(loaded.commandChanges == noted.commandChanges)
+        noted.advance(); precondition(noted.step == 4 && noted.commandChanges?[3]?.count == 4)
+        noted.reopen(3,reason:"구현 결함"); finish([]); precondition(noted.continues && noted.commandChanges?[3] == nil)   // 이미 확인한 이름 때문에 다시 멈추지 않는다.
+        noted.advance(); noted.commandChanges = [3:["a"],5:["b"]]; noted.invalidate(after:1); precondition(noted.commandChanges == [3:["a"]]); noted.reopen(1,reason:"설계 변경"); precondition(noted.commandChanges?[3] == nil)
+        // 이 값이 없는 예전 기록도 읽는다.
+        var trimmed = try JSONSerialization.jsonObject(with:JSONEncoder().encode(loaded)) as! [String:Any]; precondition(trimmed.removeValue(forKey:"commandChanges") != nil)
+        let previous = try JSONDecoder().decode(Feature.self,from:JSONSerialization.data(withJSONObject:trimmed)); precondition(previous.commandChanges == nil && previous.workID == noted.workID)
+        try Worktree.git(root,["rm","-q","--cached","-f",service]); for name in ["src","README.md","yarn.lock","test_fresh.py","test_kept.py"] { try fm.removeItem(at:path(name)) }; try write("app.py",user); try write("test_new.py",userTest!)
         // 개수 제한은 이미 결과에 들어갈 파일과 함께 센다. 대소문자만 다른 이름은 같은 파일이다.
         let numbered = (0..<100).map { "many/test_\($0).py" }; for name in numbered { try write(name,one) }
         let limited = f.commandFiles(numbered,stage:4,root:root,with:["MANY/test_0.py":one,"test_made.py":one]); precondition(limited.accepted.count == 78 && limited.others.count == 22 && limited.others[0] == "many/test_0.py")
@@ -606,6 +665,10 @@ enum Automation {
         }
         config.system = "echo '✓ FR.01.STC.001'"; config.baseURL = ""; config.save(project)
         for kind in ["화면","배치"] { do { _ = try await Automation.run(feature:without(kind),root:root,stage:6,report:{_ in}); fatalError("no server") } catch { precondition(error.localizedDescription == "프로젝트 설정에 테스트 서버 주소를 입력해 주세요.") } }
+        // 명령이 만든 다른 테스트 파일이 직접 확인할 항목을 실행하면 실패로 처리한다. 주석이나 테스트가 아닌 파일은 괜찮다.
+        try write("e2e/batch.spec.ts","test('FR_01_STC_001 배치', async () => {})\n"); try write("e2e/note.spec.ts","// test('FR.01.STC.001')\n"); try Data([0xFF,0xFE]).write(to:path("e2e/data.bin"))
+        let extra = ["e2e/note.spec.ts","e2e/data.bin","e2e/none.ts"]; try without("배치").rejectManual(extra,stage:6,root:root); try without("화면").rejectManual(["e2e/batch.spec.ts"],stage:6,root:root)
+        precondition(fails { try without("배치").rejectManual(extra + ["e2e/batch.spec.ts"],stage:6,root:root) } == "FR.01.STC.001 항목은 사용자가 직접 확인하므로 테스트에서 제외해 주세요."); try fm.removeItem(at:path("e2e"))
         try write("orch.spec.ts","FR.01.STC.001"); precondition(without("화면").existingTests(6,root:root) == ["orch.spec.ts"] && without("배치").existingTests(6,root:root).isEmpty)
         func find(_ plans:[Plan],_ missing:[String]) throws { let found = try Worktree.verifyFunctions(plans,root:root); precondition(found == missing,"\(found)") }
         func called(_ function:String) -> Plan { var p = f.plans[0]; p.function = function; return p }
