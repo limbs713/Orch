@@ -99,6 +99,7 @@ extension Workspace {
             if let instruction = original.jobInstructions?[stage] { prompt += "\n사용자가 추가한 지시: \(instruction)" }
             if stage == 0 && (agentic || todo) { prompt = prompt.replacingOccurrences(of:"도구를 사용하지 말고, ",with:"") }
             if let copy { let hints = prompt; prompt += await Task.detached { copy.prompt(stage,tools:agentic,hints:hints) }.value }
+            prompt += rule.notice
             if let root, stage >= 3 {
                 await report("프로젝트 구조와 관련 소스 코드를 확인하고 있습니다.")
                 let hints = prompt

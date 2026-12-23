@@ -357,6 +357,8 @@ enum Worktree {
         return files
     }
     }
+    /// 3단계 이후의 설계 경로에서 뺄 폴더 이름과 프롬프트에 덧붙일 안내. names의 첫 항목이 스토리의 폴더이고, top은 작업 공간의 최상위 항목이다.
+    }
         let full = path.hasPrefix("/") ? path : root.path + "/" + path
         guard let base = [root.path,root.resolvingSymlinksInPath().path].first(where:{ full.hasPrefix($0 + "/") }) else { return nil }
         let relative = String(full.dropFirst(base.count + 1))
@@ -636,6 +638,8 @@ enum Worktree {
 
         precondition(Worktree.folderNames(["/a/app","/b/App","/c/app","/d/token-service","/e/.dot"]) == ["app","App-2","app-3","folder-4","folder-5"])
         let code = f.codePrompt(3,failure:"app/b.go:3 오류",old:["app/test.go"],folder:"app")
+        // 작업 공간의 최상위에 스토리 폴더와 이름이 같은 항목이 있으면 경로를 그대로 두고 확인하라고 안내한다
+        precondition(clash.folder == nil && clash.notice == "\n설계의 파일 경로 맨 앞에 있는 ‘app/’는 작업 공간의 최상위 폴더를 뜻할 수 있습니다. 실제 파일의 위치를 확인한 뒤 작업하세요." + rest,clash.notice)
 
         // 본문은 폴더가 여러 개여도 전체 한도를 지키고 모든 폴더의 내용을 넣는다
         let rows = try ["a","b","c"].map { name in
