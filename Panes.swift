@@ -107,6 +107,8 @@ struct AnalysisJob: Codable, Identifiable {
         if s >= 3600 { return "\(s / 3600)시간" + (minutes > 0 ? " \(minutes)분" : "") }
         return s < 60 ? "\(s)초" : "\(minutes)분" + (s % 60 > 0 ? " \(s % 60)초" : "")
     }
+    /// 성공한 Edit·Write 호출의 경로. 도구가 Read·Grep·Glob·Edit·Write·TaskCreate·TaskUpdate로 제한되어 있고 할 일 도구는 작업 공간의 파일을 바꾸지 않으므로, 명령 실행을 허용하지 않은 작업에서 파일을 바꿀 수 있는 경로는 이것뿐이다. 거부된 호출은 아무것도 바꾸지 않았으므로 뺀다.
+    /// 셸 명령이 바꾼 파일은 여기에 나오지 않으므로 `Command.changes`로 찾는다.
     func touched() -> [String] {
         var calls:[(id:String,path:String)] = [], failed = Set<String>()
         for line in String(decoding:(try? Data(contentsOf:file("stdout"))) ?? Data(),as:UTF8.self).split(separator:"\n") {
@@ -289,7 +291,15 @@ extension AnalysisJob {
               let job = try? JSONDecoder().decode(AnalysisJob.self,from:data), job.id == id, job.owner > 1 else { return }
         var message = ""
         do { try job.execute() } catch { message = error.localizedDescription }
+        job.closeChange()
         try? Data(message.utf8).write(to:job.file("done"),options:.atomic)
+    }
+    /// 도구를 실행하던 중에 끝났으면 그때의 상태를 기록한다. 앱이 나중에 기록하면 그 사이에 사용자가 고친 파일까지 에이전트의 변경이 된다.
+    /// 거부된 명령처럼 결과가 이미 나온 호출은 그 뒤에 사용자가 파일을 고쳤을 수 있어 채우지 않는다. 그러면 그 구간에 바뀐 파일은 되돌리지 않는다.
+        let answered = String(decoding:(try? Data(contentsOf:file("stdout"))) ?? Data(),as:UTF8.self).split(separator:"\n").contains { line in
+            guard let o = Self.object(String(line)), o["type"] as? String == "user", let content = (o["message"] as? [String:Any])?["content"] as? [[String:Any]] else { return false }
+            return content.contains { $0["tool_use_id"] as? String == last.id }
+        }
     }
     func execute() throws {
         print("Orch  /  \(stages[stage])\n\(agent.label)"); fflush(stdout)
@@ -426,6 +436,20 @@ extension AnalysisJob {
         // 워커가 비정상으로 끝나 done이 없어도 다음에 지운다. 이어받을 작업은 취소를 남겼어도 지우지 않는다.
         running.cancel(); clean(keeping:[running.id,ended.id])
         precondition(!exists(left.directory) && exists(running.directory) && exists(ended.directory) && others.allSatisfy(exists))
+
+        // 도구를 실행하던 중에 끝나면 워커가 done을 쓰기 전에 그때의 상태를 기록한다. 결과가 이미 나온 호출은 채우지 않고, 기록하지 못해도 done은 쓴다.
+        let source = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString); try fm.createDirectory(at:source,withIntermediateDirectories:true)
+        defer { try? fm.removeItem(at:source); try? fm.removeItem(at:Worktree.home) }
+        try Worktree.git(source,["init","-q"]); try Worktree.git(source,["commit","-q","--allow-empty","-m","initial"],config:["user.name=T","user.email=t@example.com","commit.gpgSign=false"])
+        let root = try Worktree.prepare(path:source.path,id:UUID()), before = try Worktree.snapshot(root); try Data("명령\n".utf8).write(to:root.appendingPathComponent("a.txt")); let after = try Worktree.snapshot(root)
+        for (answered,path,expected) in [(false,root.path,after),(true,root.path,nil),(false,"/w",nil)] as [(Bool,String,String?)] {
+            let job = try make(rules:.init(root:path)), answer = #"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","is_error":true,"content":"x"}]}}"#
+            for (n,id) in ["t1","t2"].enumerated() { try JSONEncoder().encode(Command.Change(n:n+1,id:id,path:nil,before:before)).write(to:job.file("change-" + id)) }
+            let lines = [answer.replacingOccurrences(of:"t2",with:"t1"),#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"x"}}]}}"#,#"{"type":"tool_progress","tool_use_id":"t2"}"#] + (answered ? [answer] : [])
+            try Data(lines.joined(separator:"\n").utf8).write(to:job.file("stdout")); worker(job.id.uuidString)
+            func date(_ name:String) throws -> Date { try fm.attributesOfItem(atPath:job.file(name).path)[.modificationDate] as! Date }
+            let found = Command.changes(in:job.directory), late = try date("change-t2") > date("done"); precondition(found.map(\.after) == [nil,expected] && !late,"\(found)")
+        }
 
         // hook이 동작하지 않으면 Bash 없이 한 번만 다시 시작한다. 가짜 Claude Code는 받은 도구를 calls에, 끝난 순서를 order에 남긴다.
         let start = #"echo '{"type":"system","subtype":"init","cwd":"/w"}'"#, finish = #"echo '{"type":"result","result":"ok"}'"#

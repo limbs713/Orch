@@ -353,6 +353,8 @@ struct SourceCopy: Sendable {
 
 enum Worktree {
     private static let fm = FileManager.default
+    /// 검사 프로그램이 따로 실행한 hook도 같은 폴더를 쓰도록 이름을 환경 변수로 받을 수 있다.
+    static let home = fm.temporaryDirectory.appendingPathComponent(ProcessInfo.processInfo.environment["ORCH_CHECK_HOME"] ?? UUID().uuidString)
     #else
     static let home = fm.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("Orch/Worktrees")
     #endif
@@ -588,6 +590,14 @@ enum Worktree {
         let index = fm.temporaryDirectory.appendingPathComponent("orch-index-\(UUID().uuidString)")
         defer { try? fm.removeItem(at:index) }
         try fm.copyItem(at:URL(fileURLWithPath:git(root,["rev-parse","--path-format=absolute","--git-path","index"]).trimmingCharacters(in:.newlines)),to:index)
+        // 민감한 파일의 내용은 Git 객체로 저장하지 않는다. 이미 추적하는 파일이면 index에 있던 내용이 그대로 남는다.
+        // 제외한 파일에 병합 충돌이 있으면 임시 index에 충돌 상태가 남아 tree를 만들지 못하므로 그 파일을 뺀다.
+        let conflicts = try git(root,["ls-files","-u","-z"],index:index).split(separator:"\u{0}").compactMap { $0.split(separator:"\t",maxSplits:1).last }
+        if !conflicts.isEmpty {
+            let paths = index.appendingPathExtension("paths"); defer { try? fm.removeItem(at:paths) }
+            try Data(conflicts.joined(separator:"\u{0}").utf8).write(to:paths)
+            try git(root,["update-index","--force-remove","-z","--stdin"],index:index,input:paths)
+        }
         return try git(root,["write-tree"],index:index).trimmingCharacters(in:.whitespacesAndNewlines)
     }
     static func folderNames(_ paths:[String]) -> [String] {
@@ -699,9 +709,29 @@ enum Worktree {
     /// 같은 디스크 파일이면 같은 값: 심볼릭 링크를 풀고 유니코드 정규화와 대소문자 무시(APFS 기본값)를 적용한다.
         URL(fileURLWithPath:path.hasPrefix("/") ? path : root.path + "/" + path).resolvingSymlinksInPath().path.precomposedStringWithCanonicalMapping.lowercased()
     }
+        guard old != new else { return [] }
         guard !listing.hasSuffix("일부 변경 내용만 표시합니다.") else { throw Problem("변경된 파일이 너무 많아 확인할 수 없습니다.") }
         let fields = listing.split(separator:"\u{0}").map(String.init)
     }
+    /// 작업 전후 스냅샷의 실제 변경(Git이 본 경로) 중 에이전트가 건드린 파일에 해당하는 항목. 대응되지 않는 변경(작업 중 사용자가 고친 파일)은 제외한다.
+        let keys = Set(touched.map { key($0,root) })
+    }
+    /// 작업 전 스냅샷, 도구 호출마다의 실행 전후, 지금의 tree를 순서대로 비교해 누가 바꾼 파일인지 구분한다. 양쪽에 모두 있으면 함께 고친 파일이다.
+    /// 사용자가 고쳤다가 되돌려 놓은 파일도 사용자의 변경에 남지만, 되돌리지 않는 쪽이므로 안전하다.
+        for (i,change) in changes.enumerated() {
+            last = change.after ?? (i + 1 < changes.count ? changes[i+1].before : now)
+            if let path = change.path {
+                // Edit와 Write는 받은 경로만 고친다. 그동안 바뀐 다른 파일은 사용자가 고친 것이다.
+                let own = key(path,root)
+                edits += changed
+        }
+    }
+    /// 명령이 바꿔서 지금 작업 전과 다른 파일. Edit와 Write로도 고친 파일은 `written`이 확인하므로 뺀다. 그 파일을 가리키는 링크를 만들었으면 key가 같으므로 링크는 빼지 않는다.
+    }
+    /// 이력에 적을 파일 이름. 20개까지 적고 나머지는 개수로 적는다.
+    static func list(_ paths:[String]) -> String { paths.prefix(20).joined(separator:", ") + (paths.count > 20 ? " 외 \(paths.count - 20)개" : "") }
+    /// 에이전트가 바꾼 파일의 내용. except는 명령이 바꾼 파일이라 여기에서 확인하지 않는다. 작업 공간 밖, 심볼릭 링크, 허용하지 않는 경로나 무시 목록의 경로를 건드렸으면 실패한다.
+    static func written(_ root:URL,since snapshot:String,touched:[String],except:[String] = []) throws -> [String:String] {
         for path in Set(touched) {
             guard let relative = inside(path,root) else { throw Problem("작업 공간 밖의 경로입니다: \(path.prefix(150))") }
             guard !linked(relative,root) else { throw Problem("심볼릭 링크를 거쳐 파일을 수정할 수 없습니다: \(relative.prefix(150))") }
@@ -714,6 +744,30 @@ enum Worktree {
         return files
     }
         try validate(root)
+    }
+    /// 스냅샷에 기록되지 않아 작업 전 상태를 알 수 없는 파일.
+        func type(_ path:String) -> FileAttributeType? { (try? fm.attributesOfItem(atPath:root.appendingPathComponent(path).path))?[.type] as? FileAttributeType }
+        let all = try compare(root,snapshot,now).filter { mine.contains(key($0.path,root)) }, shown = Set(all.filter { $0.status != "D" }.map { key($0.path,root) })
+        /// 그대로 둘 파일인지. 되돌리면 다른 파일까지 덮어쓰거나 지울 수 있는 경우를 모두 포함한다.
+        func keep(_ status:String,_ path:String) -> Bool {
+            let own = key(path,root), kind = type(path)
+            // 사용자가 고친 파일이거나, 사용자가 고친 파일이 상위 폴더의 자리에 있다.
+            // 명령이 무시 목록을 고치면 있는 파일도 tree에서 사라지고, 그 뒤에 사용자가 고쳐도 알 수 없다. 폴더로 바뀐 자리에 복원하면 안의 파일까지 지워진다.
+            if kind == .typeDirectory || (status == "D" && kind != nil) { return true }
+            // 상위 폴더의 자리에 파일이 있으면 그 파일이 지워진다. tree에 없는 파일이면 사용자가 고쳤을 수 있다.
+            return parents(path).dropFirst().contains { up in let kind = type(up); return kind != nil && kind != .typeDirectory && !shown.contains(key(up,root)) }
+        }
+        func rule(_ path:String) -> Bool { (path as NSString).lastPathComponent.lowercased() == ".gitignore" }
+        var kept = all.filter { keep($0.status,$0.path) }
+        // 무시 목록을 되돌리지 않으면 원래 무시하던 사용자의 파일도 추가된 파일로 보이므로 추가된 파일을 지우지 않는다.
+        if kept.contains(where:{ rule($0.path) }) { kept += all.filter { $0.status == "A" } }
+        let left = Set(kept.map { key($0.path,root) }), targets = all.filter { !left.contains(key($0.path,root)) }
+        do {
+            // 무시 목록을 먼저 되돌려야 원래 무시하던 파일이 추가된 파일로 보이지 않는다.
+            for first in [true,false] {
+                if !first && !late.isEmpty { late += targets.filter { $0.status == "A" && !rule($0.path) }.map(\.path) }
+            }
+        if changes.contains(where:{ $0.path == nil }) { text += " Git이 무시하는 파일과 민감한 파일은 확인할 수 없어, 명령이 바꿨다면 그대로 남아 있습니다." }
         }
     }
     private static let secret = try! NSRegularExpression(pattern:#"(?i)password|passwd|secret|api[_.-]?key|token|authorization|bearer |sk-[a-z0-9]|://[^/\s]+@|AKIA[A-Z0-9]{16}|credential|private[_.-]?key"#)
@@ -920,6 +974,135 @@ enum Worktree {
         precondition(!fm.fileExists(atPath:root.appendingPathComponent("safe.txt").path))
         do { try Worktree.apply(["other":"invalid"],root:source); fatalError("wrong root") } catch {}
         print("Project settings, isolated branch, reuse, source filters, tracked/untracked diff and path guards passed")
+    }
+    /// 명령을 실행한 작업을 되돌리면 에이전트만 바꾼 파일은 작업 전으로 돌아가고 사용자가 고친 파일은 남는다. 민감한 파일의 내용은 Git 객체로 저장하지 않는다.
+    static func tracking() throws {
+        let fm = FileManager.default, source = Worktree.home.appendingPathComponent("tracking"), korean = "한글 폴더/이름 하나.txt"
+        try write(source,["a.txt":"a\n","b.txt":"b\n","c.txt":"c\n","run.sh":"echo\n","dir/x.txt":"x\n","token.txt":"committed\n",korean:"처음\n",".gitignore":"out/\n*.log\n"])
+        try git(source,"init","-q"); try git(source,"add","-A"); try git(source,"commit","-qm","initial")
+        func url(_ path:String) -> URL { root.appendingPathComponent(path) }
+        func text(_ path:String) -> String? { try? String(contentsOf:url(path),encoding:.utf8) }
+        func user(_ files:[String:String]) throws { try write(root,files) }
+        /// 이 내용이 Git 객체로 저장되어 있는지.
+        func stored(_ text:String) throws -> Bool {
+            let file = source.appendingPathComponent(".git/input"); try Data(text.utf8).write(to:file)
+            let id = try Worktree.git(root,["hash-object","--stdin"],input:file).trimmingCharacters(in:.newlines); return (try? Worktree.git(root,["cat-file","-e",id])) != nil
+        }
+        /// 사용자의 파일이 여러 상태로 있는 새 작업 공간에서 작업을 시작한다.
+        func start() throws {
+            root = try Worktree.prepare(path:source.path,id:UUID())
+            try user(["staged.txt":"staged\n"]); try git(root,"add","staged.txt")
+            try user(["staged.txt":"working\n","notes.txt":"notes\n","out/u.txt":"ignored\n","(1).log":"ignored\n","dir/(1).log":"ignored\n"])
+        }
+        /// 도구 호출 하나. path가 있으면 Edit나 Write이고 없으면 명령이다.
+            if let path { touched.append(root.path + "/" + path) }
+        }
+        /// 되돌린 뒤 이력의 문장에서 그대로 둔 파일의 이름을 돌려준다. 사용자가 stage한 내용과 index는 바뀌지 않아야 한다.
+        func undo() throws -> [String] {
+            let path = try Worktree.git(root,["rev-parse","--path-format=absolute","--git-path","index"]).trimmingCharacters(in:.newlines), index = try Data(contentsOf:URL(fileURLWithPath:path))
+            let after = try Data(contentsOf:URL(fileURLWithPath:path)), staged = try Worktree.git(root,["show",":staged.txt"])
+            precondition(text("out/u.txt") == "ignored\n" && text("(1).log") == "ignored\n" && text("dir/(1).log") == "ignored\n","무시하던 파일이 지워졌습니다: " + history)
+            guard let range = history.range(of:"그대로 둔 파일: ") else { return [] }
+            return history[range.upperBound...].components(separatedBy:". 되돌리기 전의")[0].components(separatedBy:", ")
+        }
+        func expect(_ kept:[String],_ files:[String:String?],_ name:String) throws {
+            for (path,value) in files { precondition(text(path) == value,"\(name), \(path): \(text(path) ?? "없음")\n\(history)") }
+        }
+
+        try start(); try agent { try user(["a.txt":"command\n"]) }; try user(["a.txt":"user\n"]); try agent { try user(["b.txt":"command\n"]) }
+        try expect(["a.txt"],["a.txt":"user\n","b.txt":"b\n"],"명령 사이에 사용자가 고침")
+        try start(); try user(["a.txt":"user\n"]); try agent { try user(["a.txt":"user formatted\n","b.txt":"formatted\n"]) }
+        try expect(["a.txt"],["a.txt":"user formatted\n","b.txt":"b\n"],"사용자가 고친 파일을 포맷터가 다시 씀")
+        try start(); try agent { try user(["a.txt":"command\n","b.txt":"command\n"]) }; try user(["a.txt":"user\n","mine.txt":"user\n"])
+        try expect(["a.txt"],["a.txt":"user\n","b.txt":"b\n","mine.txt":"user\n"],"마지막 명령 뒤에 사용자가 고침")
+        try start(); try agent("a.txt") { try user(["a.txt":"edit\n","b.txt":"user\n","mine.txt":"user\n"]) }
+        try expect([],["a.txt":"a\n","b.txt":"user\n","mine.txt":"user\n"],"Edit 중에 사용자가 다른 파일을 고침"); precondition(!history.contains("Git이 무시하는"))
+
+        try start()
+        try agent {
+            try user(["new.txt":"command\n","새 폴더/새 파일.txt":"command\n",korean:"명령\n"]); try fm.removeItem(at:url("b.txt")); try fm.moveItem(at:url("c.txt"),to:url("d.txt")); try fm.removeItem(at:url("notes.txt"))
+            try fm.setAttributes([.posixPermissions:0o755],ofItemAtPath:url("run.sh").path)
+        }
+        try expect([],["new.txt":nil,"새 폴더/새 파일.txt":nil,korean:"처음\n","b.txt":"b\n","c.txt":"c\n","d.txt":nil,"notes.txt":"notes\n"],"만들기, 지우기, 권한, 이름 바꾸기")
+        precondition(!fm.isExecutableFile(atPath:url("run.sh").path),"실행 권한이 남았습니다")
+
+        try start(); try agent(ended:false) { try user(["a.txt":"command\n"]) }; try agent { try user(["b.txt":"command\n"]) }
+        try expect(["a.txt"],["a.txt":"command\n","b.txt":"b\n"],"중간 명령에 after가 없음")
+        try start(); try agent { try user(["b.txt":"command\n"]) }; try agent(ended:false) { try user(["a.txt":"command\n"]) }; try user(["c.txt":"user\n"])
+        try start(); try agent("a.txt",ended:false) { try user(["a.txt":"edit\n","b.txt":"user\n"]) }
+        try expect(["a.txt"],["a.txt":"edit\n","b.txt":"user\n"],"Edit에 after가 없음")
+
+        // 무시 목록을 바꾸면 원래 무시하던 사용자의 파일이 추가된 파일로 보이고, 추적하지 않던 파일은 삭제된 것으로 보인다.
+        try start(); try agent { try user([".gitignore":"","new.txt":"command\n"]) }
+        try expect([],[".gitignore":"out/\n*.log\n","new.txt":nil],"명령만 무시 목록을 바꿈")
+        try start(); try user([".gitignore":"out/\n*.log\n*.tmp\n"]); try agent { try user([".gitignore":"","new.txt":"command\n","a.txt":"command\n"]) }
+        try expect(["(1).log",".gitignore","dir/(1).log","new.txt","out/u.txt"],[".gitignore":"","new.txt":"command\n","a.txt":"a\n"],"무시 목록을 함께 고침")
+        try start(); try agent { try user(["dir/.gitignore":"!*.log\n"]) }
+        try expect([],["dir/.gitignore":nil],"명령이 새 무시 목록을 만듦")
+        try start(); try agent { try user([".gitignore":"out/\n*.log\nnotes.txt\n"]) }; try user(["notes.txt":"user\n"])
+        try expect(["notes.txt"],[".gitignore":"out/\n*.log\n","notes.txt":"user\n"],"명령이 숨긴 파일을 사용자가 고침")
+        try start(); try agent("gen.txt") { try user(["gen.txt":"edit\n"]) }; try agent { try user([".gitignore":"out/\n*.log\ngen.txt\n"]) }; try user(["gen.txt":"user\n"])
+        try expect(["gen.txt"],[".gitignore":"out/\n*.log\n","gen.txt":"user\n"],"Write로 만든 파일을 명령이 숨긴 뒤 사용자가 고침")
+
+        try start(); try agent("a.txt") { try user(["a.txt":"edit\n"]) }; try agent { try user(["a.txt":"edit formatted\n"]) }
+        try expect([],["a.txt":"a\n"],"Edit로 고친 파일을 명령이 다시 바꿈")
+        try start(); try agent("a.txt") {}; try user(["a.txt":"user\n"])
+        try expect(["a.txt"],["a.txt":"user\n"],"내용이 같은 Write 뒤에 사용자가 고침")
+        try start(); try agent(korean.decomposedStringWithCanonicalMapping) { try user([korean:"수정\n"]) }; try agent { try user(["새 폴더/a b.txt":"command\n"]) }; try user(["새 폴더/c d.txt":"user\n"])
+        try expect([],[korean:"처음\n","새 폴더/a b.txt":nil,"새 폴더/c d.txt":"user\n"],"한글과 공백이 있는 경로")
+        try start(); try agent { try user([korean:"명령\n"]) }; try user([korean:"사용자\n"]); try expect([korean],[korean:"사용자\n"],"한글 경로를 함께 고침")
+
+        // 파일과 폴더가 서로 바뀐 자리에 사용자의 파일이 있으면 지우지 않는다.
+        try start(); try agent { try fm.removeItem(at:url("b.txt")); try user(["b.txt/x.txt":"command\n"]) }; try user(["b.txt/mine.log":"user\n"])
+        try expect(["b.txt"],["b.txt/mine.log":"user\n","b.txt/x.txt":nil],"파일이 폴더로 바뀜")
+        for (name,ignore) in [("한글 폴더",""),("hidden.log","hidden.log/x.txt")] {
+            try agent { try fm.removeItem(at:url(name)) }; try user([name:"user\n"])
+            try expect([ignore.isEmpty ? korean : ignore],[name:"user\n"],"폴더가 사용자의 파일로 바뀜")
+        }
+        try start(); try agent { try fm.removeItem(at:url("dir/x.txt")); try fm.removeItem(at:url("한글 폴더")); try user(["한글 폴더":"command\n"]) }
+        try expect([],["dir/x.txt":"x\n",korean:"처음\n"],"폴더가 명령의 파일로 바뀜")
+        try start(); try agent { try fm.removeItem(at:url("한글 폴더")); try user(["한글 폴더":"command\n"]) }; try user(["한글 폴더":"user\n"])
+        try expect(["한글 폴더",korean],["한글 폴더":"user\n"],"폴더 자리에 명령이 만든 파일을 사용자가 고침")
+        try start(); try agent { try git(source,"clone","-q",source.path,url("clone").path) }; try user(["clone/a.txt":"user\n"])
+        try expect(["clone"],["clone/a.txt":"user\n"],"명령이 만든 저장소를 사용자가 고침")
+
+        // 되돌리는 동안 사용자가 고친 파일도 그대로 둔다. first가 되돌아온 것을 보고 뒤의 파일을 고친다.
+        func during(_ first:String,_ value:String?,_ files:[String:String]) -> DispatchSemaphore {
+            let done = DispatchSemaphore(value:0), root = root
+            Thread.detachNewThread {
+                let limit = Date() + 60; while Date() < limit, (try? String(contentsOf:root.appendingPathComponent(first),encoding:.utf8)) != value { usleep(1000) }
+                try! write(root,files); done.signal()
+            }
+            return done
+        }
+        try agent { try user(Dictionary(uniqueKeysWithValues:rules.map { ($0,"*.bak\n") })); try user(["new.txt":"command\n","a.txt":"command\n"]) }
+
+        // 이름은 20개까지 적는다.
+        try start(); let many = (10..<35).map { "n\($0).txt" }; try agent { try user(Dictionary(uniqueKeysWithValues:many.map { ($0,"command\n") })) }; try user(Dictionary(uniqueKeysWithValues:many.map { ($0,"user\n") }))
+
+        // 민감한 파일의 내용은 폴더의 이름, 대소문자, 추적 여부와 관계없이 저장하지 않고, 되돌리지도 않는다.
+        try start(); let secrets = [".env","secrets/x.txt","conf/My-Secret.d/y.txt","server.PEM","token.txt"], marks = Dictionary(uniqueKeysWithValues:secrets.map { ($0,"\($0) \(UUID())\n") })
+        try user(marks); try user(["plain.txt":"plain \(root.path)\n"]); let tree = try Worktree.snapshot(root), names = try Worktree.git(root,["ls-tree","-r","--name-only","-z",tree]).components(separatedBy:"\u{0}")
+        let leaked = try marks.filter { try stored($0.value) }.keys, control = try stored("plain \(root.path)\n")
+        precondition(leaked.isEmpty && control && names.contains("plain.txt") && !names.contains(where:{ $0 != "token.txt" && secrets.contains($0) }),"\(leaked) \(names)")
+        try user(["plain.txt":"command\n"]); changes = [.init(n:1,id:"t1",path:nil,before:tree,after:try Worktree.snapshot(root))]
+        try git(root,"add","token.txt")   // 사용자가 stage하면 스냅샷에도 나타난다.
+        changes.append(.init(n:2,id:"t2",path:nil,before:changes[0].after!,after:try Worktree.snapshot(root)))
+        try expect(["plain.txt","token.txt"],["plain.txt":"command\n"],"민감한 파일"); precondition(marks.allSatisfy { text($0.key) == $0.value },history)
+
+        // 민감한 이름의 파일에 병합 충돌이 있어도 기록하고, 실제 index와 충돌한 파일은 그대로 둔다.
+        try start(); let clashed = ["a.txt","token.txt"]; try git(root,"commit","-qm","staged")
+        for side in ["theirs","ours"] { try user(["a.txt":side + "\n","token.txt":side + " token\n"]); try git(root,"commit","-qm",side,"--","a.txt","token.txt"); if side == "theirs" { try git(root,"tag",side); try git(root,"reset","-q","--soft","HEAD~1") } }
+        let clean = try Worktree.snapshot(root); _ = try? Worktree.git(root,["merge","-q","theirs"],config:["user.name=T","user.email=t@example.com"]); try user(["token.txt":text("token.txt")! + "\(UUID())\n"])
+        let clash = Dictionary(uniqueKeysWithValues:clashed.map { ($0,text($0)) }), real = URL(fileURLWithPath:try Worktree.git(root,["rev-parse","--path-format=absolute","--git-path","index"]).trimmingCharacters(in:.newlines))
+        func unmerged() throws -> Bool { try Worktree.git(root,["--no-optional-locks","status","--porcelain","--"] + clashed) == "UU a.txt\nUU token.txt\n" }
+        let same = try Data(contentsOf:real) == bytes, still = try unmerged(), saved = try stored(clash["token.txt"]!!), listing = try Worktree.git(root,["ls-tree","--name-only",base]).split(separator:"\n")
+        precondition(conflicted && clash.values.allSatisfy { $0!.contains("<<<<<<<") } && same && still && !saved && listing.contains("a.txt") && !listing.contains("token.txt"),"\(conflicted) \(same) \(still) \(saved) \(listing)")
+        try agent("token.txt") {}; try agent { try user(["b.txt":"command\n"]) }
+        // 명령이 충돌을 만들어 tree에서 사라진 파일도 디스크에 있으면 그대로 둔다.
+        changes = [.init(n:1,id:"t1",path:nil,before:clean,after:base)]; base = clean; touched = []
+        try expect(["token.txt"],["a.txt":"ours\n","token.txt":clash["token.txt"]!],"명령이 충돌을 만듦")
+        print("Command change tracking and revert passed")
     }
     /// 소스 폴더 여러 개의 저장 형식과, worktree를 만든 스토리가 그 폴더를 계속 쓰는지 확인한다.
     static func folders() throws {

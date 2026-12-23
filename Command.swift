@@ -13,6 +13,8 @@ enum Command {
         var note:String?, always = false, sandboxed:Bool?, asked = Date(), ended:Date?
         var pid:Int32?, born:UInt64?   // 답을 기다리는 hook의 프로세스와 그 시작 시각
     }
+    /// 파일을 바꿀 수 있는 도구 호출 하나의 실행 전후 상태(Git tree). 되돌릴 때 사용자가 고친 파일과 구분하는 데 쓴다.
+    /// path는 Edit와 Write가 고치는 파일이고 셸 명령이면 nil이다. after가 nil이면 실행한 뒤의 상태를 기록하지 못한 것이다.
 
     // MARK: 판정
 
@@ -377,16 +379,24 @@ enum Command {
         return dir.appendingPathComponent(kind + "-" + id)
     }
     private static func exists(_ url:URL) -> Bool { (try? FileManager.default.attributesOfItem(atPath:url.path)) != nil }
+    private static func files(_ kind:String = "command",in dir:URL) throws -> [URL] { try FileManager.default.contentsOfDirectory(at:dir,includingPropertiesForKeys:nil).filter { $0.lastPathComponent.hasPrefix(kind + "-") } }
     private static func read(_ url:URL) throws -> Record {
         let record = try JSONDecoder().decode(Record.self,from:Data(contentsOf:url))
         guard url.lastPathComponent == "command-" + record.id else { throw PaneError("명령 기록을 읽을 수 없습니다.") }
         return record
     }
     private static func save(_ record:Record,in dir:URL) throws { try JSONEncoder().encode(record).write(to:file("command",record.id,dir),options:.atomic) }
+    private static func save(_ change:Change,in dir:URL) throws { try JSONEncoder().encode(change).write(to:file("change",change.id,dir),options:.atomic) }
     static func rules(in dir:URL) throws -> Rules { try JSONDecoder().decode(Rules.self,from:Data(contentsOf:dir.appendingPathComponent("rules"))) }
     static func save(_ rules:Rules,in dir:URL) throws { try JSONEncoder().encode(rules).write(to:dir.appendingPathComponent("rules"),options:.atomic) }
 
     static func records(in dir:URL) -> [Record] { ((try? files(in:dir)) ?? []).compactMap { try? read($0) }.sorted { ($0.n,$0.asked) < ($1.n,$1.asked) } }
+    static func changes(in dir:URL) -> [Change] { ((try? files("change",in:dir)) ?? []).compactMap { try? JSONDecoder().decode(Change.self,from:Data(contentsOf:$0)) }.sorted { ($0.n,$0.id) < ($1.n,$1.id) } }
+    }
+    /// 시작할 때 기록한 호출에만 실행한 뒤의 상태를 채운다.
+    static func finish(_ id:String,in dir:URL) throws {
+        guard var change = changes(in:dir).first(where:{ $0.id == id }), change.after == nil else { return }
+    }
     /// 프로세스가 시작한 시각(마이크로초). 끝난 프로세스의 번호를 다른 프로세스가 다시 쓸 수 있어 번호와 함께 비교한다.
         var info = proc_bsdinfo(); let size = Int32(MemoryLayout<proc_bsdinfo>.size)
         return proc_pidinfo(pid,PROC_PIDTBSDINFO,0,&info,size) == size ? info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec : nil
@@ -452,9 +462,25 @@ enum Command {
         if name == "SessionStart" { try Data().write(to:dir.appendingPathComponent("ready")); return nil }
         guard ["PreToolUse","PermissionRequest","PostToolUse","PostToolUseFailure"].contains(name) else { return nil }
         guard let tool = event["tool_name"] as? String else { throw PaneError("hook 이벤트에 도구 이름이 없습니다.") }
+        func live() throws {
+            // 부모가 끝나면 답을 받을 곳이 없다. 처음부터 1이면 시작하기 전에 끝난 것이다.
+            guard exists(dir), !exists(dir.appendingPathComponent("cancel")), parent != 1, getppid() == parent else { throw PaneError("작업이 끝나 명령을 실행하지 않았습니다.") }
         }
+        let id = event["tool_use_id"] as? String ?? ""
         if name.hasPrefix("PostToolUse") {
+            let url = try file("command",id,dir)
+            if exists(url) { var record = try read(url); record.ended = Date(); try save(record,in:dir) }
+            // 기록하지 못해도 이미 실행된 뒤이다. after가 없으면 그 사이에 바뀐 파일은 되돌리지 않는다.
+            try? finish(id,in:dir)
             return nil
+        }
+        if ["Edit","Write"].contains(tool) && name == "PreToolUse" {
+            guard let path = (event["tool_input"] as? [String:Any])?["file_path"] as? String else { throw PaneError("hook 이벤트에 파일 경로가 없습니다.") }
+            try live(); try begin(id,path:path,root:rules(in:dir).root,in:dir)
+        }
+        guard tool == "Bash" else {
+            // PreToolUse에서 허용한다고 답하면 .git/hooks 같은 경로를 막는 Claude Code의 검사를 건너뛸 수 있어 결정을 돌려주지 않는다.
+            return name == "PermissionRequest" ? output(["decision":["behavior":"deny","message":"허용하지 않은 작업이라 실행하지 않았습니다." + retry]]) : nil
         }
         guard let input = event["tool_input"] as? [String:Any], let command = input["command"] as? String, let cwd = event["cwd"] as? String else { throw PaneError("hook 이벤트에 명령이 없습니다.") }
         let reason = input["description"] as? String, count = try files(in:dir).count
@@ -472,9 +498,13 @@ enum Command {
             return output(["decision":["behavior":"deny","message":note + retry]])
         }
 
+        let answer = try file("answer",id,dir)
         guard try !exists(file("command",id,dir)), !exists(answer) else { throw PaneError("이미 처리한 명령 요청입니다.") }
         var record = Record(n:count+1,id:id,command:command,reason:reason,cwd:cwd,pid:getpid(),born:born(getpid()))
+        try live()   // 취소한 뒤에는 묻지 않는 명령도 실행하지 않는다.
+        let rules = try self.rules(in:dir)
         func run(_ sandboxed:Bool,_ by:Decision) throws -> [String:Any] {
+            // 답을 기다리는 동안 사용자가 고친 파일이 섞이지 않도록 실행하기 바로 전에 기록한다. 기록하지 못하면 오류로 끝나 실행되지 않는다.
             record.decision = by; record.sandboxed = sandboxed; try save(record,in:dir)
             // 에이전트가 스스로 요청한 값은 무시하고 판정으로 정한다.
             return output(["permissionDecision":"allow","updatedInput":input.merging(["dangerouslyDisableSandbox":!sandboxed]) { $1 }])
@@ -483,6 +513,7 @@ enum Command {
             record.decision = by; record.ended = Date(); try save(record,in:dir)
             return output(["permissionDecision":"deny","permissionDecisionReason":text + retry])
         }
+        var verdict = judge(command,cwd:cwd,rules:rules,trustedOutside:trustedOutside)
         if case .run(_,.query) = verdict, pathless(command,cwd:cwd) { verdict = .ask(always:false) }
         switch verdict {
         case .run(let sandboxed,let by): return try run(sandboxed,by)
@@ -513,6 +544,12 @@ extension Command {
         func expect(_ ok:Bool,_ what:@autoclosure () -> String) { if !ok { fatalError("명령 검사 실패: " + what()) } }
         func fails(_ what:String,_ body:() throws -> Any?) { do { _ = try body() } catch { return }; fatalError("오류가 나야 함: " + what) }
         guard let temporary = real(fm.temporaryDirectory.path) else { fatalError("임시 폴더") }
+        let base = URL(fileURLWithPath:temporary).appendingPathComponent(UUID().uuidString), origin = base.appendingPathComponent("origin")
+        try fm.createDirectory(at:origin,withIntermediateDirectories:true)
+        defer { try? fm.removeItem(at:base); try? fm.removeItem(at:Worktree.home) }
+        setenv("ORCH_CHECK_HOME",Worktree.home.lastPathComponent,1)   // 따로 실행하는 hook도 같은 폴더를 쓴다.
+        try Worktree.git(origin,["init","-q"]); try Worktree.git(origin,["commit","-q","--allow-empty","-m","initial"],config:["user.name=T","user.email=t@example.com","commit.gpgSign=false"])
+        let root = try Worktree.prepare(path:origin.path,id:UUID()).path   // 스토리의 작업 공간이어야 실행 전후를 기록할 수 있다.
         try fm.createDirectory(atPath:root + "/sub",withIntermediateDirectories:true)
 
         let heredoc = "cat <<EOF\nhi\nEOF", comment = "npm test # 단위"
@@ -694,6 +731,36 @@ extension Command {
         _ = try respond(event("npm ci",request.id,"PostToolUseFailure"),in:dir)
         expect(try records(in:dir).first { $0.id == request.id }?.ended != nil && respond(event("x","toolu_none","PostToolUse"),in:dir) == nil,"ended")
 
+        // 파일을 바꿀 수 있는 호출만 실행 전후를 기록한다.
+        let log = try job(), note = URL(fileURLWithPath:root).appendingPathComponent("note.txt")
+        func put(_ text:String) throws { try Data(text.utf8).write(to:note) }
+        func content(_ tree:String?) -> String? { tree.flatMap { try? git("show",$0 + ":note.txt") } }
+        func edit(_ id:String,_ name:String = "PreToolUse",tool:String = "Edit") -> [String:Any] { ["hook_event_name":name,"tool_name":tool,"tool_use_id":id,"cwd":root,"tool_input":["file_path":note.path]] }
+        try put("처음")
+        _ = try respond(event("ls"),in:log); _ = try respond(event("git push"),in:log)
+        var (call,result) = try waiting(log,"mvn test")
+        expect(answer(.deny,id:call.id,in:log) && finish(result) != nil && changes(in:log).isEmpty && records(in:log).count == 3,"조회, 차단, 거부한 명령을 기록함")
+        // 답을 기다리는 동안 사용자가 고친 내용은 실행 전의 상태에 들어간다.
+        (call,result) = try waiting(log,"mvn test")
+        expect(changes(in:log).isEmpty,"답하기 전에 기록함"); try put("사용자")
+        expect(answer(.once,id:call.id,in:log) && sandboxed(finish(result)) != nil,"이번만 허용")
+        try put("명령"); _ = try respond(event("mvn test",call.id,"PostToolUseFailure"),in:log); try put("사용자 2"); _ = try respond(event("mvn test",call.id,"PostToolUse"),in:log)
+        change = changes(in:log)[0]; expect(content(change.before) == "사용자" && content(change.after) == "명령" && records(in:log).last?.ended != nil,"실행 후: \(change)")
+        for (n,tool) in ["Edit","Write"].enumerated() {
+            try put("\(n)"); expect(try respond(edit("e\(n)",tool:tool),in:log) == nil,"\(tool)의 결정을 돌려줌")
+            try put("\(tool)"); _ = try respond(edit("e\(n)","PostToolUse",tool:tool),in:log)
+            change = changes(in:log)[n+1]; expect(change.path == note.path && content(change.before) == "\(n)" && content(change.after) == tool,"\(tool): \(change)")
+        }
+        for n in 5...11 { _ = try respond(edit("s\(n)"),in:log) }
+        expect(changes(in:log).map(\.n) == Array(1...11) && records(in:log).count == 5,"순서: \(changes(in:log).map(\.n))")
+        // 기록하지 못하면 실행하지 않는다.
+        let blind = try job(Rules(root:base.path,registered:["./gradlew test"])), outside = ["cwd":base.path]
+        expect(try sandboxed(respond(event("ls").merging(outside) { $1 },in:blind)) == true,"기록하지 않는 조회")
+        fails("기록하지 못한 명령") { try respond(event("./gradlew test").merging(outside) { $1 },in:blind) }
+        fails("기록하지 못한 수정") { try respond(edit("e"),in:blind) }
+        fails("경로가 없는 수정") { try respond(event("x",nil,tool:"Write"),in:log) }
+        expect(changes(in:blind).isEmpty && records(in:blind).count == 1 && changes(in:log).count == 11,"실패한 기록이 남음")
+
         // 오류와 취소
         fails("중복 id") { try respond(event("ls",request.id),in:dir) }
         for id in ["","../x","a/b","a\n","가",String(repeating:"a",count:129)] { fails("id \(id.debugDescription)") { try respond(event("ls",id),in:dir) } }
@@ -729,6 +796,7 @@ extension Command {
         for command in ["ls","./gradlew test","node","mvn test"] {
             do { _ = try respond(event(command),in:stopped); fatalError("취소한 뒤에 실행함: " + command) } catch { expect(error.localizedDescription == "작업이 끝나 명령을 실행하지 않았습니다.",error.localizedDescription) }
         }
+        fails("취소한 뒤의 수정") { try respond(edit("e"),in:stopped) }; expect(changes(in:stopped).isEmpty,"취소한 뒤에 기록함")
         let wrong = try job()
         (request,reply) = try waiting(wrong,"mvn test")
         try Data("once\n".utf8).write(to:file("answer",request.id,wrong))

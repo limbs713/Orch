@@ -143,6 +143,25 @@ extension Feature {
         if let reason = output.implementationDefect, !reason.isEmpty, stage > 3 { throw ImplementationDefect(errorDescription:reason) }
         // 설계를 바꿔 등록 목록을 비운 경우에는 예전 테스트가 그대로 맞을 수 있다. 등록된 테스트나 고쳐야 할 결함(repairReason)이 있으면 변경이 있어야 한다.
         if written?.isEmpty == true && (existing.isEmpty || testFiles?[stage]?.isEmpty == false || repairReason != nil) { throw AutomationError(errorDescription:"에이전트가 파일을 변경하지 않았습니다.") }
+        try confirm(files,stage:stage)
+        if stage > 3 {
+            guard !ids.isEmpty else { throw invalid }
+            for id in ids where !body.contains(id) { throw AutomationError(errorDescription:"\(id) 항목의 테스트가 누락됐습니다.") }
+        }
+        return files
+    }
+    /// 명령이 바꾼 파일을 결과에 넣을 파일과 그 밖의 파일로 나눈다. 명령은 잠금 파일이나 실행 결과도 만들므로, 조건에 맞지 않아도 단계를 실패로 처리하지 않는다.
+        var accepted = [String:String](), others = [String](), names = Set(files.keys.map { $0.lowercased() }), size = files.values.reduce(0) { $0 + $1.utf8.count }
+        for path in paths {
+            let url = root.appendingPathComponent(path)
+                  let text = try? String(contentsOf:url,encoding:.utf8), (try? confirm([path:text],stage:stage)) != nil else { others.append(path); continue }
+            accepted[path] = text; names.insert(path.lowercased()); size += bytes
+        }
+        return (accepted,others)
+    }
+    /// 파일마다 이름과 내용이 단계의 조건에 맞는지 확인한다.
+    private func confirm(_ files:[String:String],stage:Int) throws {
+        let invalid = AutomationError(errorDescription:"파일 형식이나 경로를 확인해 주세요. 이번 단계에서 수정할 파일만 받을 수 있습니다.")
         for (name,body) in files {
             let parts = name.lowercased().components(separatedBy:"/")
             guard !parts.contains(where: { $0.isEmpty || $0.hasPrefix(".") || $0.hasPrefix("-") || ["node_modules","vendor"].contains($0) }),
@@ -513,6 +532,20 @@ enum Automation {
         let one = "def test_FR_01_UNIT_001(): assert True\n", two = "def test_FR_01_UNIT_002(): assert True\n"
         do { _ = try f.generatedFiles(#"{"files":{}}"#,stage:4,written:["test_two.py":two]); fatalError("missing id") } catch {}
         let merged = try f.generatedFiles(#"{"files":{}}"#,stage:4,written:["test_two.py":two],existing:["test_one.py":one,"test_two.py":"old"]); precondition(merged == ["test_one.py":one,"test_two.py":two])
+        // 명령이 바꾼 파일은 단계의 조건에 맞는 것만 결과에 들어가고, 나머지가 있어도 실패하지 않는다. Edit로 만들었으면 지금처럼 실패한다.
+        try write("old_test.py",one); let clean = try Worktree.snapshot(root)
+        try write("test_made.py",one + two); try write("package-lock.json","{}\n"); try write("coverage.out","mode: set\n"); try write("test_large.py",one + String(repeating:"# 큰 파일\n",count:400_000))
+        try Data([0xFF,0xFE,0,1]).write(to:path("test_data.py")); try fm.createSymbolicLink(atPath:path("test_link.py").path,withDestinationPath:"test_made.py"); try fm.removeItem(at:path("old_test.py")); try write("node_modules/test_x.py",one)
+        func result(_ stage:Int,_ touched:[String] = []) throws -> (files:[String:String],others:[String]) {
+            return (try f.generatedFiles(#"{"files":{}}"#,stage:stage,written:written.merging(found.accepted) { $1 }),found.others)
+        }
+        var made = try result(4); precondition(made.files == ["test_made.py":one + two] && made.others == ["coverage.out","node_modules/test_x.py","old_test.py","package-lock.json","test_data.py","test_large.py","test_link.py"],"\(made.files.keys) \(made.others)")
+        for name in ["coverage.out","package-lock.json","test_data.py"] { do { _ = try result(4,[path(name).path]); fatalError("Edit: " + name) } catch {} }
+        made = try result(4,[path("test_made.py").path]); precondition(made.files == ["test_made.py":one + two] && !made.others.contains("test_made.py") && made.others.contains("test_link.py"))
+        // 개수 제한은 이미 결과에 들어갈 파일과 함께 센다. 대소문자만 다른 이름은 같은 파일이다.
+        let numbered = (0..<100).map { "many/test_\($0).py" }; for name in numbered { try write(name,one) }
+        let limited = f.commandFiles(numbered,stage:4,root:root,with:["MANY/test_0.py":one,"test_made.py":one]); precondition(limited.accepted.count == 78 && limited.others.count == 22 && limited.others[0] == "many/test_0.py")
+        for name in ["test_made.py","package-lock.json","coverage.out","test_large.py","test_data.py","test_link.py","node_modules","many"] { try fm.removeItem(at:path(name)) }
         // 설계를 바꾼 뒤 다시 생성할 때는 등록 목록이 비어 있어도 작업 공간에 남은 예전 테스트를 함께 검증하고 등록한다. 앱이 저장한 문서는 테스트로 보지 않는다.
         var again = redesigned; again.repairReason = nil
         let unchanged = #"{"files":{}}"#, base = again.baseCommit
@@ -564,6 +597,7 @@ enum Automation {
         precondition(fm.fileExists(atPath:path(".git").path))
         try write(".gitignore","out/\n"); job.snapshot = try Worktree.snapshot(root)
         do { _ = try Worktree.written(root,since:job.snapshot!,touched:[path("out/gen.js").path]); fatalError("ignored path") } catch {}
+        // 민감한 파일은 스냅샷에 넣지 않으므로 작업 전 상태를 알 수 없다.
         // API가 없는 요구사항: 배치만 있어도 서버 주소를 비워 두고 실행하지 않는다. 문구나 모양만 바꿔도 설계한 이름을 찾고, API가 있는 항목은 지금처럼 소스에서 찾는다
         func without(_ kind:String,_ function:String = "run()",_ name:String = "이름") -> Feature {
             var x = f, p = f.plans[0]; p.endpoint = ""; p.customResponses = []; p.function = function; p.noAPI = NoAPI(reason:"이유",targets:[.init(kind:kind,name:name,change:"바꿉니다.")])

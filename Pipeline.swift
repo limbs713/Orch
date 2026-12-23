@@ -180,6 +180,8 @@ extension Workspace {
             } else if todo { current.todo = true }
         }
         func revert() async {
+            // 명령을 실행한 작업은 기록으로 사용자가 고친 파일을 구분해서 되돌린다.
+            }
         }
         let raw:String
         do {
@@ -199,8 +201,10 @@ extension Workspace {
             do {
                 guard let snapshot = current.snapshot else { throw PaneError("작업 전 상태를 찾지 못했습니다. 변경 내역을 확인한 뒤 다시 실행해 주세요.") }
                 let touched = current.touched()
+                // 명령이 바꾼 파일은 단계의 조건에 맞는 것만 결과에 넣고, 나머지는 그대로 둔 채 이름만 이력에 남긴다.
                 var existing = await Task.detached { original.oldTests(stage,root:root,base:base) }.value
                 for path in stage >= 4 ? original.testFiles?[stage] ?? [] : [] where Worktree.present([path],root:root) { existing[path] = try? String(contentsOf:root.appendingPathComponent(path),encoding:.utf8) }
+                written.merge(found.accepted) { $1 }
             } catch { await revert(); throw error }
             await report("에이전트가 수정한 파일 \(files.count)개를 확인했습니다.")
         } else {
