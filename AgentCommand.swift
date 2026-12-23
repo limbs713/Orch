@@ -118,6 +118,8 @@ struct AgentCommand {
 #if AGENT_COMMAND_CHECK
 @main enum CommandCheck {
     static func main() throws {
+        let args = CommandLine.arguments
+        if args.count == 3 && args[1] == "--orch-hook" { exit(Command.hook(args[2])) }
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at:dir, withIntermediateDirectories:false)
@@ -187,6 +189,7 @@ struct AgentCommand {
             let asked = try AgentCommand.make(cli:cli,model:model,effort:"High",server:"",key:key,directory:dir,tools:"Read,Grep,Glob,Edit,Write,TaskCreate,TaskUpdate")
             precondition(plain.arguments == asked.arguments && !asked.arguments.contains(where:{ $0.contains("Edit") || $0 == "--permission-mode" }))
         }
+        try Command.check()
         print("Agent command checks passed")
     }
 }

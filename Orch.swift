@@ -257,6 +257,7 @@ extension View {
     @MainActor static func main() {
         let args = CommandLine.arguments
         if args.count == 3 && args[1] == "--orch-worker" { AnalysisJob.worker(args[2]); return }
+        if args.count == 3 && args[1] == "--orch-hook" { exit(Command.hook(args[2])) }
         Orch.main()
     }
 }
