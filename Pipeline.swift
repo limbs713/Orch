@@ -117,6 +117,7 @@ extension Workspace {
         }
         // 에이전트 방식(Claude Code만): 작업 공간을 cwd로 두고 0~2단계는 읽기 도구만, 3~6단계는 파일 수정 도구까지 허용한다. 할 일 목록 도구는 구독 계정과, --restricted를 지원하는 Claude Code를 쓰는 API 키 계정에서 쓸 수 있다(그보다 낮은 버전의 --bare 모드에서는 지정해도 제공되지 않는다).
         var current = job
+        let agentic = resuming ? job.root != nil : job.agent.cli == "Claude Code" && (stage < 3 ? copy != nil : root != nil)
         var todo = job.agent.cli == "Claude Code"
         if !resuming && todo && job.agent.api { todo = await Task.detached { AgentCommand.supportsRestricted() }.value }
         var prompt = "", originals = [String:String](), old = [String:String]()
