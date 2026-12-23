@@ -102,6 +102,8 @@ extension Feature {
         let designs = plans.map { plan -> Plan in
             var plan = plan.tidy
             if let folder, let calls = plan.customDetail?.calls { plan.customDetail?.calls = Worktree.local(calls,folder:folder) }
+            // 고칠 대상의 이름은 함수 없이 파일 경로만 적힐 수 있으므로 맨 앞의 폴더 이름만 비교한다.
+            if let folder, let targets = plan.noAPI?.targets { plan.noAPI?.targets = targets.map { var target = $0; if target.name.hasPrefix(folder + "/") { target.name.removeFirst(folder.count+1) }; return target } }
             return plan
         }
         let checks = automated(stage).map { [$0.id,$0.setup,$0.action,$0.expected] }
@@ -584,6 +586,13 @@ enum Automation {
         let refresh = without("컴포넌트",".refresh-button").plans[0]
         try write("ui/toolbar.css","button { color: red; }\n.refresh { color: red; }"); try find([refresh],["refresh-button"]); try find([called(".refresh-button")],[])
         try write("ui/toolbar.css",".refresh-button { color: green; }"); try find([refresh],[])
+        // 고칠 대상의 이름에서도 작업 폴더의 이름만 뺀다. 다른 폴더의 이름, 이유, 바뀌는 동작은 그대로 둔다.
+        let sites = ["app/src/List.tsx:ItemList","app/src/list.css","web/src/a.ts","application/a.ts"]; var placed = without("컴포넌트"); let slot = placed.requirementIndices[0]
+        placed.edits?[slot]?.noAPI = NoAPI(reason:"app/src/a.ts 확인",targets:sites.map { .init(kind:"컴포넌트",name:$0,change:"app/src/b.ts처럼 바꿉니다.") })
+        for (folder,names) in [("app",["src/List.tsx:ItemList","src/list.css","web/src/a.ts","application/a.ts"]),(nil,sites)] as [(String?,[String])] {
+            let prompt = placed.codePrompt(3,failure:nil,folder:folder).replacingOccurrences(of:"\\/",with:"/")
+            precondition(names.allSatisfy { prompt.contains("\"name\":\"\($0)\"") } && prompt.contains("\"reason\":\"app/src/a.ts 확인\"") && prompt.components(separatedBy:"\"change\":\"app/src/b.ts처럼 바꿉니다.\"").count == 5,prompt)
+        }
         print("Generation, persistence, execution, rerun, file removal, coverage, cancellation, existing test detection and agent disk changes with revert passed")
     }
 }
