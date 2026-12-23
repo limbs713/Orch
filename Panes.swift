@@ -167,6 +167,7 @@ struct EventReader {
     private var rest = Data(), out:[Event] = [], current:Int?, calls:[String:Int] = [:], cwd = "", pending:(name:String,input:String)?
     private var asks:[String:[String:Any]] = [:], tasks:[(id:String,subject:String,status:String)] = [], board:Int?
     private static let kinds = ["Glob":"파일 찾기","Grep":"검색","Read":"파일 읽기","Edit":"수정","Write":"작성","TaskCreate":"할 일","TaskUpdate":"할 일","Bash":"명령"]
+    fileprivate static let refused = " · 실행하지 않음"
     init(cli:String) { self.cli = cli }
     mutating func read(_ data:Data) {
         rest += data
@@ -255,6 +256,22 @@ struct EventReader {
     }
     /// 응답 가운데 결과 JSON이 아닌 문장. 작성 중인 JSON은 해석되지 않으므로 JSON이 시작됐는지로 구분한다.
     private func note(_ text:String) -> Bool { !text.drop(while:\.isWhitespace).hasPrefix("```") && text.range(of:AnalysisJob.jsonStart,options:.regularExpression) == nil }
+}
+
+extension AnalysisJob.Event {
+    /// 셸 명령의 카드에 붙일 표시. 기록이 없으면 nil이다. 관리자 정책이 막은 명령은 기록에 실행한 것으로 남으므로 결과를 함께 본다.
+    func mark(_ records:[Command.Record]) -> String? {
+        guard let call, let record = records.first(where:{ $0.id == call }) else { return nil }
+        switch record.decision {
+        case .denied: return "거부함"
+        case .blocked: return "차단함"
+        case _ where title.hasSuffix(EventReader.refused): return "차단함"
+        case .query,.registered: return "묻지 않고 실행"
+        case .saved,.always: return "항상 허용"
+        case .once: return "이번만 허용"
+        case nil: return live ? "승인 대기" : "차단함"   // 답을 받기 전에 hook이 끝나면 명령은 실행되지 않는다.
+        }
+    }
 }
 
 actor AgentPanes {

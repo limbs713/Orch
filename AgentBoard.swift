@@ -32,6 +32,10 @@ extension Workspace {
     }
     @ViewBuilder var analysisControls: some View {
         if let job = jobs[f.workID] {
+            if commandRequests(f.workID).isEmpty {
+                ProgressView().progressViewStyle(OrchSpinner()); Text((queued(f.workID) ? "순서 대기 · " : "") + job.agent.summary).lineLimit(1); Spacer()
+                Button("Agent 현황") { session = f.workID; showAgents = true }.buttonStyle(OrchButton())
+            } else { askingNotice }
             Button("중단") { tasks[f.workID]?.cancel() }.buttonStyle(OrchButton(.danger))
         } else {
             if (1...3).contains(f.step) { backButton }
@@ -41,6 +45,12 @@ extension Workspace {
             if f.failed && f.step >= 4 { Button("원인 분류") { cause = 0; show("실패 원인") }.buttonStyle(OrchButton()) }
             if f.step >= 3 || notice != nil { Button("프로젝트 설정") { settingsProject = f.project; show("프로젝트 설정") }.buttonStyle(OrchButton()) }
             if Analyst.current(f.step) == nil { Button("에이전트 설정") { show("설정") }.buttonStyle(OrchButton(.primary)) }
+        }
+    }
+    /// 명령이 답을 기다린다는 안내와 승인 카드로 이동하는 버튼. 태스크를 보고 있으면 알림이 나오지 않으므로 어느 단계를 보고 있어도 표시한다.
+    var askingNotice: some View {
+        HStack {
+            Label("명령 실행 승인이 필요합니다.",systemImage:"exclamationmark.circle").foregroundStyle(amber); Spacer()
         }
     }
     @ViewBuilder var agentBoard: some View {
@@ -58,6 +68,8 @@ extension Workspace {
     }
     func sessionView(_ id:UUID,_ job:AnalysisJob) -> some View {
         return VStack(spacing:0) {
+            }
+                Divider()
             }
                 Divider()
                 ExtraInstruction { text in instructions[id] = text; tasks[id]?.cancel() }.disabled(instructions[id] != nil).padding(16)
@@ -85,8 +97,23 @@ extension Workspace {
             }
         } else if e.kind == "응답" && e.live { ProgressView(AnalysisJob.writing(e.text,work:work)).progressViewStyle(OrchSpinner()).frame(maxWidth:.infinity,alignment:.leading).padding(16).panel() }
     }
-        let color = e.title.hasSuffix(" · 실패") ? Color.red : e.kind == "응답" ? green : amber
+        let state = [" · 실패"," · 실행하지 않음"].first(where:e.title.hasSuffix) ?? "", asking = mark == "승인 대기"
+        let color = asking ? amber : ["거부함","차단함"].contains(mark) ? .red : mark == "묻지 않고 실행" ? .gray : green
         return VStack(alignment:.leading,spacing:8) {
+            HStack(spacing:8) {
+                Label { Text("명령" + state) } icon: { if e.live && !asking { ProgressView().progressViewStyle(OrchSpinner()) } else { Image(systemName:"terminal") } }.font(.callout.bold()).foregroundStyle(state == " · 실패" ? .red : amber)
+                Spacer(minLength:0); if let mark { pill(mark,color) }
+            }
+            Text(verbatim:Command.visible(command)).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+                    .disclosureGroupStyle(OrchDisclosure()).font(.callout).foregroundStyle(.secondary)
+            }
+        }.padding(16).frame(maxWidth:.infinity,alignment:.leading).panel()
+    }
+        let icon = ["응답":"text.bubble","파일 찾기":"magnifyingglass","검색":"magnifyingglass","파일 읽기":"doc.text","수정":"pencil","작성":"doc.badge.plus","할 일":"checklist","명령":"terminal"][e.kind] ?? "wrench"
+        let color = e.title.hasSuffix(" · 실패") ? Color.red : e.kind == "응답" ? green : amber
+        let kind = e.kind == "응답" ? "결과" : e.kind, title = e.kind == "명령" ? Command.visible(e.title) : e.title
+        return VStack(alignment:.leading,spacing:8) {
+            Label { Text(title.isEmpty ? kind : kind + " · " + title) } icon: { if e.live { ProgressView().progressViewStyle(OrchSpinner()) } else { Image(systemName:icon) } }.font(.callout.bold()).foregroundStyle(color).lineLimit(2).help(title)
             else if e.kind == "할 일" { ForEach(Array(e.text.components(separatedBy:"\n").enumerated()),id:\.offset) { Text($1).font(.callout).foregroundStyle($1.hasPrefix("완료") ? .secondary : ink).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading) } }
             else if e.kind == "수정" && !e.detail.isEmpty {
                 Text(e.text).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading).padding(8).background(Color.red.opacity(0.08),in:RoundedRectangle(cornerRadius:6))
@@ -152,7 +179,69 @@ extension Workspace {
 }
 
 private struct EventFeed: View {
+    let events:[AnalysisJob.Event], work:[(id:String,name:String)], records:[Command.Record], status:String
     var body: some View {
+        }
+    }
+}
+
+/// 에이전트가 실행하려는 명령을 보여 주고 답을 받는 카드. 여러 개가 기다리면 하나씩 보여 준다. 명령은 샌드박스 밖에서 실행되므로 판단할 내용을 모두 버튼보다 위에 둔다.
+private struct ApprovalCard: View {
+    @ObservedObject private var notifier = Notifier.shared
+    @State private var chosen:String?    // 알림으로 고른 요청
+    @State private var failed:String?    // 답을 저장하지 못한 요청
+    @State private var height = limit    // 명령 전체의 높이
+    private static let limit = CGFloat(240)
+    /// 알림으로 고른 요청이 이 작업의 것이면 그 번호. 카드가 처음 나올 때부터 이 요청을 보여 주고, 읽은 뒤에는 비운다.
+    private var picked:String? { notifier.selectedRequest.flatMap { id in requests.contains { $0.id == id } ? id : nil } }
+    var body: some View {
+        if let (id,record) = Command.shown(requests,selected:picked ?? chosen) {
+            card(id,record).id(id)   // 요청이 바뀌면 스크롤 위치와 누르고 있던 버튼을 처음 상태로 되돌린다.
+                .onChange(of:picked,initial:true) { if let picked { chosen = picked; notifier.selectedRequest = nil } }
+        }
+    }
+    private func card(_ id:String,_ record:Command.Record) -> some View {
+        VStack(alignment:.leading,spacing:12) {
+            HStack(spacing:8) {
+                Image(systemName:"terminal").foregroundStyle(amber); Text("명령 실행 승인").font(.headline)
+                if requests.count > 1 { pill("외 \(requests.count-1)개 대기 중",amber) }
+                Spacer()
+                TimelineView(.periodic(from:.now,by:1)) { Text(AnalysisJob.elapsed(Int($0.date.timeIntervalSince(record.asked))) + "째 기다림").monospacedDigit() }.font(.callout).foregroundStyle(.secondary)
+            }
+            ScrollView {
+                Text(verbatim:Command.visible(record.command)).font(.system(size:14,weight:.medium)).lineSpacing(3).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+                    .padding(12).frame(maxWidth:.infinity,alignment:.leading)
+                .background(mist,in:RoundedRectangle(cornerRadius:9)).frame(minHeight:min(height,72),maxHeight:min(height,Self.limit)).layoutPriority(-1)   // 창이 작으면 다른 설명을 자르지 않고 명령의 칸을 줄인다.
+            details(id,record).fixedSize(horizontal:false,vertical:true)
+        }.padding(16).frame(maxWidth:.infinity,alignment:.leading).panel().accessibilityElement(children:.contain).accessibilityLabel("명령 실행 승인")
+    }
+    private func details(_ id:String,_ record:Command.Record) -> some View {
+        VStack(alignment:.leading,spacing:12) {
+            VStack(alignment:.leading,spacing:6) {
+                line("실행할 폴더") {
+                    if let root, (root as NSString).resolvingSymlinksInPath == (record.cwd as NSString).resolvingSymlinksInPath { Text(verbatim:repository + " 저장소의 작업 공간").bold() }
+                    Text(verbatim:Command.visible(record.cwd)).textSelection(.enabled)
+                }
+                if let reason = record.reason.map(Command.visible), !reason.isEmpty { line("에이전트가 적은 이유") { Text(verbatim:reason).font(.callout).foregroundStyle(.secondary).lineLimit(3).help(reason) } }
+            }
+            VStack(alignment:.leading,spacing:4) {
+                Label { Text("샌드박스 밖에서 실행하므로 이 Mac의 파일과 네트워크를 사용할 수 있습니다.").bold() } icon: { Image(systemName:"exclamationmark.triangle").foregroundStyle(amber) }
+            }
+            Divider()
+                VStack(alignment:.leading,spacing:3) {
+                    Text(record.always ? "항상 허용: 글자가 완전히 같은 명령을 이 저장소에서 다음부터 묻지 않고 실행합니다. 프로젝트 설정에서 지울 수 있습니다." : "매번 묻는 명령이므로 ‘항상 허용’을 선택할 수 없습니다.")
+                    if failed == id { Text("답을 저장하지 못했습니다. 다시 눌러 주세요.").foregroundStyle(.red) }
+                }.font(.callout)
+                Spacer(minLength:0)
+                HStack(spacing:8) {
+                    Button("거부") { send(.deny,id) }.buttonStyle(OrchButton())
+            }
+        }
+    }
+    private func line<Value:View>(_ name:String,@ViewBuilder _ value:() -> Value) -> some View {
+        HStack(alignment:.firstTextBaseline,spacing:12) {
+            Text(name).font(.callout).foregroundStyle(.secondary).frame(width:120,alignment:.leading)
+            VStack(alignment:.leading,spacing:2) { value() }
         }
     }
 }

@@ -559,6 +559,7 @@ struct Workspace: View {
     }
     var footer: some View {
         HStack {
+                Text("현재 단계 · \(f.stageTitle)"); if commandRequests(f.workID).isEmpty { Spacer() } else { askingNotice }
                 if selected == 0 && f.amendable {
                     if let error = f.amendmentError { Text(error).foregroundStyle(.red).lineLimit(2).help(error) }
                     if f.proposal != nil { Button("변경 검토") { show("요구사항 변경 검토") } }

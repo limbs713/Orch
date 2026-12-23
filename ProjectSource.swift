@@ -389,6 +389,7 @@ extension Workspace {
     private func reconnect(_ project:String) {
         for story in items where story.project == project { if let path = story.workPath { try? Worktree.reconnect(path,to:story.config.path) } }
     }
+    var changesView: some View { ChangeSheet(path:f.workPath,base:f.baseCommit,commanded:f.commandGroups) { modal = "" } }
 }
 
 @MainActor final class AnalysisQueue: ObservableObject {
@@ -592,11 +593,14 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
     /// 스토리를 저장할 수 없는 상태인지. 이때 프로젝트의 이름을 바꾸거나 지우면 설정만 바뀌고 스토리에는 예전 이름이 남는다.
     let locked:Bool
     @State var page = 0
+    /// "항상 허용"한 명령을 폴더에서 지운다. 저장 버튼과 관계없이 바로 적용한다.
+    let forget:(String,String)->Void
     /// using은 폴더를 사용하는 진행 중인 스토리의 수이고, refresh는 상위 폴더의 저장소 목록을 디스크와 맞춘다.
     let using:([String])->Int, refresh:() async->Void
     @ObservedObject private var queue = AnalysisQueue.shared
     @State private var name = ""
     @State private var config = ProjectConfig()
+    @State private var saved = ProjectConfig()   // 저장된 설정. 허용한 명령은 고치고 있는 config가 아니라 여기에서 읽는다.
     @State private var confirm = false
     @State private var browse = false
     @State private var browseVault = false
@@ -672,12 +676,25 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
             HStack(spacing:26) {
             }.background(alignment:.bottom) { Rectangle().fill(ink.opacity(0.12)).frame(height:1) }
             ScrollView {
+                if page == 0 { ProjectSource(config:config,path:current,browse:{ browse = true },rescan:{ Task { await rescan() } },cards:cards,queue:queue).disabled(busy) }
                 else if page == 2 {
+                    VStack(alignment:.leading,spacing:10) { picker(names); RepositoryTab(path:current,link:folder.repository).id(current) }.disabled(busy)
                 }
                 else {
                     VStack(alignment:.leading,spacing:10) {
+                        picker(names)   // 허용한 명령은 작업이 실행되는 동안에도 폴더를 바꾸어 지울 수 있어야 한다.
+                        Group {
+                            field("빌드", "빌드 명령을 입력해 주세요.", folder.build,folder.wrappedValue.detected?.build.nonEmptyDefault)
+                            field("단위 테스트", "테스트 및 커버리지 측정 명령을 입력해 주세요.", folder.unit,folder.wrappedValue.detected?.unit.nonEmptyDefault)
+                            field("테스트 서버", "예: http://localhost:8080", folder.baseURL,folder.wrappedValue.detected?.baseURL.nonEmptyDefault)
+                            field("통합 테스트", "Postman · 기본값", folder.integration,"")
+                            field("시스템 테스트", "Playwright · 기본값", folder.system,"")
+                            Text("단위 테스트 결과에는 항목별 통과 여부와 전체 커버리지가 필요합니다. 예: PASS FR.01.UNIT.001, TOTAL 85%").font(.callout)
+                            Text("테스트 서버 주소는 ORCH_BASE_URL로 전달합니다. 명령에 비밀번호나 API 키를 넣지 마세요.").font(.callout)
+                        allowedCommands
                     }
                 }
+            }
             if duplicate { Text("이미 같은 이름의 프로젝트가 있습니다.").foregroundStyle(.red) }
             if locked && !original.isEmpty { Text("저장되지 않는 상태에서는 프로젝트의 이름을 바꾸거나 삭제할 수 없습니다.") }
             if let problem { Text(verbatim:problem).foregroundStyle(.red) }
@@ -734,6 +751,24 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
             }.padding(12).background(amber.opacity(0.1),in:RoundedRectangle(cornerRadius:12)).overlay(RoundedRectangle(cornerRadius:12).strokeBorder(amber.opacity(0.4)))
         }
     }
+    /// 보고 있는 폴더에서 "항상 허용"한 명령. 실행 중인 작업에서도 다시 묻게 할 수 있도록 작업이 실행되는 동안에도 지울 수 있다.
+    @ViewBuilder private var allowedCommands: some View {
+        let list = saved.folder(current).allowed ?? []
+        if !list.isEmpty {
+            VStack(alignment:.leading,spacing:10) {
+                VStack(alignment:.leading,spacing:4) {
+                    Text("항상 허용한 명령").bold()
+                    Text("삭제하면 저장 버튼과 관계없이 바로 적용되고, 다음부터 다시 승인을 요청합니다.").font(.callout)
+                }
+                ForEach(list.indices,id:\.self) { i in
+                    let text = Command.visible(list[i])
+                    HStack(alignment:.firstTextBaseline,spacing:12) {
+                        Text(verbatim:text).textSelection(.enabled).fixedSize(horizontal:false,vertical:true); Spacer(minLength:0)
+                    }.padding(.leading,12).padding(.vertical,6).padding(.trailing,4).background(.white,in:RoundedRectangle(cornerRadius:9))
+                }
+            }.padding(12).background(mist,in:RoundedRectangle(cornerRadius:12))
+        }
+    }
     private func tab(_ i:Int,_ title:String,_ icon:String,count:Int = 0) -> some View {
         Button { page = i } label: {
             HStack(spacing:7) { Image(systemName:icon); Text(title); if count > 0 { pill("확인 \(count)",amber).fixedSize() } }.font(.system(size:14,weight:.semibold)).foregroundStyle(page == i ? purple : ink)
@@ -775,6 +810,7 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
 }
 
 private struct ChangeSheet: View {
+    let path:String?, base:String?, commanded:[(stage:Int,title:String,files:[String])], close:()->Void
     @State private var text:String?
     @State private var refresh = 0
     var body: some View {
@@ -788,6 +824,10 @@ private struct ChangeSheet: View {
                 Button("닫기",action:close).keyboardShortcut(.cancelAction)
             }
             if let path { Text(verbatim:path).font(.caption).textSelection(.enabled) }
+            ForEach(commanded,id:\.stage) { group in
+                let names = group.files.joined(separator:", ")
+                Text(verbatim:"\(stages[group.stage]) · \(group.title): \(names)").font(.callout).foregroundStyle(amber).lineLimit(3).textSelection(.enabled).help(names)
+            }
             Divider()
             ScrollView([.vertical,.horizontal]) {
                 if let text { Text(verbatim:text).font(.callout).textSelection(.enabled).fixedSize() }

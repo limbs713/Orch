@@ -772,6 +772,13 @@ private struct AccountEditor: View {
         precondition(read(ran) == items,"\(read(ran))")
         // 관리자 정책이 막은 호출은 결과가 나온 뒤에 알 수 있다.
         precondition(read(ran) == items,"\(read(ran))")
+        // 카드의 표시는 번호가 같은 기록을 보고 정한다. 기록에는 실행한 것으로 남아도 실행하지 않은 명령은 차단한 것이다.
+        for (decision,mark) in [(.query,"묻지 않고 실행"),(.registered,"묻지 않고 실행"),(.saved,"항상 허용"),(.always,"항상 허용"),(.once,"이번만 허용"),(.denied,"거부함"),(.blocked,"차단함"),(nil,"차단함")] as [(Command.Decision?,String)] {
+            let records = [Command.Record(n:0,id:"b2",command:"mvn test",reason:nil,cwd:"/w",decision:.blocked),.init(n:1,id:"b3",command:"exit 3",reason:nil,cwd:"/w",decision:decision)]
+            var event = items[2]; precondition(event.mark(records) == mark && items[0].mark(records) == nil,"\(decision.map(\.rawValue) ?? "없음")")
+            event.title = "exit 3 · 실행하지 않음"; precondition(event.mark(records) == (decision == .denied ? "거부함" : "차단함"))
+            event.title = "exit 3"; event.live = true; precondition(event.mark(records) == (decision == nil ? "승인 대기" : mark))
+        }
         for (input,title) in [("{\"comm",""),(#"{"command":"ls\nrm x","de"#,"ls rm x")] { precondition(read(typing("Bash",input)) == [AnalysisJob.Event(kind:"명령",title:title,live:true)]) }
         precondition(read([start,write]).allSatisfy { $0.call == nil && $0.command == nil })
 

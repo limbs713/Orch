@@ -377,6 +377,16 @@ enum Command {
         }
     }
 
+    // MARK: 화면에 보여 줄 내용
+
+    /// 판정과 답, 저장에는 원래 글자를 그대로 쓴다.
+    static func visible(_ text:String) -> String {
+        text.unicodeScalars.reduce(into:"") { out,c in
+        }
+    }
+    /// 승인 카드에 보여 줄 요청. 알림으로 고른 요청이 아직 답을 기다리면 그 요청이고, 아니면 가장 오래된 요청이다.
+    static func shown(_ requests:[(id:String,record:Record)],selected:String?) -> (id:String,record:Record)? { requests.first { $0.id == selected } ?? requests.first }
+
     // MARK: 요청과 답 파일
 
     /// API 서버가 주는 값이므로 파일 이름으로 쓸 수 있는지 먼저 확인한다.
@@ -586,6 +596,15 @@ extension Command {
         let fm = FileManager.default
         func expect(_ ok:Bool,_ what:@autoclosure () -> String) { if !ok { fatalError("명령 검사 실패: " + what()) } }
         func fails(_ what:String,_ body:() throws -> Any?) { do { _ = try body() } catch { return }; fatalError("오류가 나야 함: " + what) }
+
+        // 승인 화면에서 보이지 않거나 글의 방향을 바꾸는 문자를 눈에 보이게 바꾼다. 다른 글자와 줄바꿈은 그대로이다.
+        let plain = "echo '한글 cafe\u{301} é 👍' \\\n  | sort", unseen = [0,0xD,0x1B,0x7F,0x85,0xA0,0xAD,0x34F,0x115F,0x180E,0x2003,0x200B,0x200D,0x2028,0x2029,0x202E,0x2066,0x2800,0x3000,0x3164,0xE000,0xFE0F,0xFEFF,0xFFF9,0xE0041]
+        expect(Array(visible(plain).utf8) == Array(plain.utf8) && visible("a\tb") == #"a\tb"#,"보이는 글자: " + visible(plain))
+        // 승인 카드는 가장 오래된 요청부터 보여 주고, 알림으로 고른 요청은 답할 때까지 먼저 보여 준다.
+        let asks = (1...3).map { (id:"작업/\($0)",record:Record(n:$0,id:"\($0)",command:"make",reason:nil,cwd:"/w")) }
+        expect(shown(asks,selected:nil)?.id == "작업/1" && shown(asks,selected:"작업/2")?.id == "작업/2","승인 카드의 요청")
+        expect(shown([asks[0],asks[2]],selected:"작업/2")?.id == "작업/1" && shown([],selected:"작업/2") == nil,"고른 요청이 끝난 뒤")
+
         guard let temporary = real(fm.temporaryDirectory.path) else { fatalError("임시 폴더") }
         let base = URL(fileURLWithPath:temporary).appendingPathComponent(UUID().uuidString), origin = base.appendingPathComponent("origin")
         try fm.createDirectory(at:origin,withIntermediateDirectories:true)

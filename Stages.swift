@@ -23,6 +23,37 @@ extension Workspace {
             } else if selected == 3 { implementation }
         }
     }
+    /// 보고 있는 단계에서 실행하지 못한 명령과, 명령으로 바뀐 기존 파일
+    @ViewBuilder var commandResults: some View {
+        if let refused = f.refused?[selected], !refused.isEmpty {
+            VStack(alignment:.leading,spacing:10) {
+                Text("실행하지 못한 명령").font(.headline)
+                ForEach(refused.indices,id:\.self) { i in
+                    VStack(alignment:.leading,spacing:3) {
+                        Text(verbatim:Command.visible(refused[i].command)).fixedSize(horizontal:false,vertical:true)
+                        Text(verbatim:refused[i].reason).font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+            }.padding(12).frame(maxWidth:.infinity,alignment:.leading).background(mist,in:RoundedRectangle(cornerRadius:12))
+        }
+        let groups = f.commandGroups.filter { $0.stage == selected }
+        // 단계가 실패했거나 다시 실행하고 있으면 넘어갈 수 없으므로 안내하지 않는다.
+    }
+        if !groups.isEmpty {
+            HStack(alignment:.top,spacing:12) {
+                VStack(alignment:.leading,spacing:10) {
+                    ForEach(groups,id:\.stage) { group in
+                        VStack(alignment:.leading,spacing:3) {
+                            Text((named ? stages[group.stage] + " · " : "") + group.title).font(.headline)
+                            Text(verbatim:group.files.joined(separator:"\n"))
+                        }
+                    }
+                    if let note { Text(note).lineSpacing(3).fixedSize(horizontal:false,vertical:true) }
+                }
+                Spacer(minLength:0)
+            }.padding(12).background(amber.opacity(0.07),in:RoundedRectangle(cornerRadius:12))
+        }
+    }
     var implementation: some View {
         let plans = f.plans
         return VStack(alignment:.leading,spacing:14) {

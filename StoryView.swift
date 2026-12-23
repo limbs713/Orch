@@ -385,6 +385,10 @@ extension Workspace {
                 Button("열기") { focus(i) }.buttonStyle(OrchButton(small:true)).accessibilityLabel("\(f.title) 열기")
             }
             Text(verbatim:f.partReason).lineSpacing(4).textSelection(.enabled)
+            if state == .asking {
+                Button { session = f.workID; showAgents = true } label: { Label("명령 실행 승인이 필요합니다.  ›",systemImage:"exclamationmark.circle").contentShape(Rectangle()) }
+                    .buttonStyle(.plain).foregroundStyle(amber).help("실행하려는 명령을 확인하고 답합니다.").accessibilityLabel("\(f.title)의 명령 실행 승인이 필요합니다.")
+            }
             if left > 0 {
                 Button { showDecisions(i) } label: { Label("결정할 사항 \(left)개에 답해 주세요.  ›",systemImage:"exclamationmark.circle").contentShape(Rectangle()) }
                     .buttonStyle(.plain).foregroundStyle(amber).accessibilityLabel("\(f.title)의 결정할 사항 \(left)개에 답해 주세요.")
