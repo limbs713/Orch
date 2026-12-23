@@ -994,6 +994,8 @@ final class MockVault: @unchecked Sendable {
         func folderCount(_ name:String) -> Int { mock.with { $0.files.keys.filter { $0.hasPrefix("docs/Orch/\(name)/") }.count } }
         let clash = Box(story("충돌")); mock.with { $0.files = ["docs/Orch/충돌/LLD_충돌.md":"# 내 문서\n"] }
         var date = await attempt(clash); var calls = clash.began; precondition(date == nil && calls == 0)
+        let fixed = await MainActor.run { clash.story.vaultError = "충돌"; return clash.story.rename("충돌 해결") && clash.story.vaultTitle == nil }; precondition(fixed)
+        let startedAs = story("A"); var renamedMidway = startedAs; renamedMidway.rename("B"); renamedMidway.wrote(as:startedAs); precondition(renamedMidway.vaultTitle == "A")
         date = await attempt(clash); precondition(date != nil && folderCount("충돌 해결") == count && folderCount("충돌") == 1)
         let half = Box(story("부분 저장")), end = "docs/Orch/부분 저장/" + FeatureDocuments(f:half.story).files().keys.sorted().last!
         mock.with { $0.files = [:]; $0.failing = { name,path in name == "create_vault_file" && path == end ? "디스크 오류" : nil } }
