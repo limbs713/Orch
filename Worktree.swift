@@ -93,6 +93,7 @@ struct ProjectConfig: Codable {
             let item = saved.folder(path); var now = folder(path)
             guard item.path == path else { continue }
             let typed = zip([now.build,now.unit,now.integration,now.system,now.baseURL],[item.build,item.unit,item.integration,item.system,item.baseURL]).contains { !$0.isEmpty && $0 != $1 }
+            if now.repository == nil && now.detected == nil { if typed { now.repository = item.repository } else { now = item } }
             set(now)
         }
     }
@@ -1086,8 +1087,14 @@ enum Worktree {
         let front = group.path + "/frontend", back = group.path + "/backend", api = other.path + "/api", tree = place.appendingPathComponent("tree"); try git(group.appendingPathComponent("frontend"),"worktree","add","-q",tree.path)
         func json(_ config:ProjectConfig) throws -> String { let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys,.withoutEscapingSlashes]; return try String(decoding:encoder.encode(config),as:UTF8.self) }
         func names(_ config:ProjectConfig) -> [String] { config.folders.map { ($0.path as NSString).lastPathComponent } }
+        // 분석 문서와 커밋, 날짜는 함께 옮기고 함께 비운다
+        func plain(_ config:ProjectConfig) -> Bool { config.document == nil && config.analyzedCommit == nil && config.analyzedAt == nil }
+        func documented(_ config:ProjectConfig) -> Bool { config.document == "frontend 문서" && config.analyzedCommit == "c1" && config.analyzedAt == Date(timeIntervalSince1970:1) }
+        func blank(_ config:ProjectConfig) -> Bool { [config.build,config.unit,config.integration,config.system,config.baseURL].allSatisfy(\.isEmpty) && config.repository == nil && config.detected == nil && config.unconfirmed == nil && plain(config) }
         // 직접 입력한 빌드 명령과 확인한 단위 테스트 명령이 있는 저장소 하나를 연결한 프로젝트
+        let saved = ProjectConfig(path:front,build:"npm run custom",unit:"npm test",integration:"newman run",baseURL:"http://localhost:3000",detected:ProjectDefaults(build:"npm run build",unit:"npm test",summary:"npm"),repository:RepositoryLink(target:"dev"),document:"frontend 문서",analyzedCommit:"c1",analyzedAt:Date(timeIntervalSince1970:1),vaultFolder:"docs")
         var gone = saved; gone.folders = []
+        precondition(gone.folders.isEmpty && gone.build == "npm run custom" && gone.unit.isEmpty && gone.integration == "newman run" && gone.vaultFolder == "docs" && plain(gone) && gone.last?.first.map(documented) == true,"연결을 해제한 뒤 화면에 남는 값이 바뀌었습니다: \(gone)")
 
         // 상위 폴더로 바꾸는 세 순서의 결과가 같다: 해제하지 않고 추가, 화면에서만 해제하고 추가, 해제를 저장하고 다시 읽은 뒤 추가
         var story = Feature.samples[0]; story.project = project; story.workPath = nil; story.sourceFolder = nil
@@ -1099,15 +1106,23 @@ enum Worktree {
             let new = draft.connect(group.path), waiting = draft.restore(new,from:ProjectConfig.load(project)); commit()
             let result = try json(draft); if step == 0 { direct = result }
             precondition(result == direct && names(draft) == ["frontend","backend","web"] && draft.folders[1...].allSatisfy(blank),"\(order): 바로 추가한 결과와 다릅니다: \(result)")
+            precondition(draft.build == "npm run custom" && draft.unit == "npm test" && draft.repository?.target == "dev" && draft.confirmationNotice == nil && documented(draft) && waiting == [back,group.path + "/web"],"\(order): 설정을 되살리지 않았습니다: \(result) \(waiting)")
             precondition(items[0].config.path == front && items[0].sourceNotice == nil,"\(order): 스토리의 저장소가 바뀌었습니다: \(items[0].config.path)")
         }
         // 같은 저장소이면 다른 경로로 연결해도 되살리고, 해제한 뒤 새로 입력한 값은 그대로 쓴다
         var same = gone; same.build = "typed"; _ = same.connect(tree.path)
+        precondition(same.path == tree.path && same.build == "typed" && same.unit == "npm test" && same.repository?.target == "dev" && same.detected?.summary == "npm" && same.confirmationNotice == nil && same.vaultFolder == "docs" && documented(same),"같은 저장소의 설정을 되살리지 않았습니다: \(same)")
         // 화면에서 확인하고 저장하지 않은 명령은 해제했다가 다시 연결해도 확인한 것이다. 확인하지 않은 명령은 그대로 확인 전이다
         var asked = saved; asked.unconfirmed = ["npm test"]; asked.repository = nil
         for confirmed in [true,false] {
             var draft = asked; if confirmed { draft.confirmCommands(["npm test"]) }; draft.folders = []; let waiting = draft.restore(draft.connect(front),from:asked)
             precondition(draft.unit == "npm test" && draft.needsConfirmation("npm test") == !confirmed && waiting.isEmpty,"확인한 상태가 바뀌었습니다: \(draft)")
+        }
+        // 화면에서 해제한 사이에 분석이 끝났으면 저장된 문서를 채우고 다시 분석하지 않는다. 문서가 없는 저장소는 명령을 이미 찾았어도 분석한다
+        var undocumented = saved; undocumented.document = nil; undocumented.analyzedCommit = nil; undocumented.analyzedAt = nil
+        for (stored,expected) in [(saved,[String]()),(undocumented,[front])] {
+            var draft = undocumented; draft.folders = []; draft.build = "typed"; let waiting = draft.restore(draft.connect(front),from:stored)
+            precondition(draft.build == "typed" && draft.unit == "npm test" && draft.detected?.summary == "npm" && waiting == expected && (expected.isEmpty ? documented(draft) : plain(draft)),"문서가 있는지를 잘못 판단했습니다: \(waiting) \(draft)")
         }
 
         // 상위 폴더에 이전 저장소가 없으면 아무 저장소도 물려받지 않는다
@@ -1115,8 +1130,12 @@ enum Worktree {
         none.folders = []; none.release(); _ = none.connect(front); precondition(blank(none),"다른 저장소를 연결한 뒤에도 이전 설정이 남아 있습니다: \(none)")
         // 다른 저장소를 직접 연결하면 화면의 명령을 받되 다시 확인받는다
         var moved = gone; _ = moved.connect(api)
+        precondition(moved.path == api && moved.unconfirmedCommands.map(\.command) == ["npm run custom","newman run"] && moved.baseURL == "http://localhost:3000" && moved.repository == nil && moved.detected == nil && plain(moved) && moved.restore([api],from:gone) == [api],"다른 저장소의 명령을 확인하지 않고 실행합니다: \(moved)")
+        moved.folders = []; _ = moved.connect(front); precondition(moved.unconfirmedCommands.count == 2 && moved.repository == nil && plain(moved),"처음에 해제한 저장소의 설정이 남아 있습니다: \(moved)")
         // 연결한 적이 없는 프로젝트(예전 형식): 저장소 하나를 직접 연결하면 입력한 그대로이고, 상위 폴더를 연결하면 첫 저장소가 받되 다시 확인받는다
         let typed = try JSONDecoder().decode(ProjectConfig.self,from:Data(#"{"path":"","build":"make","unit":"","integration":"","system":"","baseURL":"http://localhost:1","vaultFolder":"docs"}"#.utf8))
+        var one = typed; _ = one.connect(api); precondition(one.path == api && one.build == "make" && one.unconfirmed == nil && one.vaultFolder == "docs" && plain(one))
+        var many = typed; _ = many.connect(group.path); precondition(names(many) == ["backend","frontend","web"] && many.build == "make" && many.unconfirmed == ["make"] && many.baseURL == "http://localhost:1" && plain(many) && many.folders[1...].allSatisfy(blank),"먼저 입력한 명령을 확인하지 않고 실행합니다: \(many)")
 
         // 저장소가 없는 상위 폴더를 연결한 뒤 자동으로 포함할 때와, 그 결과를 열린 설정 화면에 반영할 때도 같다
         for (root,config,expected) in [(group,gone,["frontend","backend","web"]),(other,gone,["api","batch"]),(other,typed,["api","batch"])] {
@@ -1124,6 +1143,8 @@ enum Worktree {
             let next = waiting.refreshed(project,[story],found:Worktree.repositories(in:root)).config; draft.merge(from:waiting,to:next)
             let stored = try json(next), shown = try json(draft)
             precondition(names(next) == expected && next.folders[1...].allSatisfy(blank) && stored == shown,"자동으로 포함한 결과가 화면과 다릅니다: \(stored) \(shown)")
+            if root == group { precondition(next.unit == "npm test" && next.repository?.target == "dev" && next.unconfirmed == nil && documented(next),"이전 저장소의 설정을 되살리지 않았습니다: \(stored)") }
+            else { precondition(config.build == "make" ? next.unconfirmed == ["make"] && plain(next) : blank(next),"자동으로 포함한 저장소가 명령을 물려받았습니다: \(stored)") }
         }
         // 연결된 저장소가 없을 때 입력한 명령은 상위 폴더나 저장소의 경로가 바뀌어도 지우지 않는다
         var lost = typed; lost.parent = place.path + "/없음"; _ = lost.connect(other.path); precondition(names(lost) == ["api","batch"] && lost.build == "make" && lost.unconfirmed == ["make"],"상위 폴더를 옮기면 입력한 명령이 지워집니다: \(lost)")
@@ -1297,6 +1318,7 @@ enum Worktree {
         for parent in ["/w",nil] {
             single.parent = parent; single.save(project)
             for (build,address,expected) in [("typed","","typed"),("","http://localhost:2",parent == nil ? "tsc" : ""),("tsc","","tsc"),("","","tsc")] {
+                let kept = parent != nil && (build == "typed" || !address.isEmpty); precondition(draft.build == expected && draft.baseURL == address && draft.repository?.target == "dev" && draft.unit == (kept ? "" : "vitest") && draft.document == "/w/web" && draft.analyzedCommit == "c1" && draft.analyzedAt != nil,"화면에서 입력한 값을 덮어썼습니다: \(draft)")
             }
         }
         saved.folders = saved.folders.map { var item = $0; item.confirmCommands(item.unconfirmedCommands.map(\.command)); return item }; saved.save(project)
