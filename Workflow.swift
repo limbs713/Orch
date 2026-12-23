@@ -29,6 +29,8 @@ extension Feature {
     }
     /// 직접 확인한 결과를 실패로 기록한 상태. 자동 테스트를 다시 실행하거나 생성해도 원인을 분류할 때까지 실패로 둔다.
     var recordedFailure: Bool { checks(step).contains { $0.manual && result($0.id) == "실패" } }
+    /// 직접 확인만 실패하고 실패로 나온 자동 항목은 없는 상태. 자동 테스트를 중단하거나 실행하지 못해 결과가 비어 있어도 고칠 테스트는 없는 것으로 본다.
+    var failedOnlyByRecord: Bool { recordedFailure && !automated(step).contains { result($0.id) == "실패" } }
     var nextStep: Int { step == 4 && withoutAPI ? 6 : step + 1 }
     /// API가 하나도 없으면 "0개"를 적지 않는다.
     private func countAPIs(_ api:String,_ none:String,_ waiting:String) -> [String] {

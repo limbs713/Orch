@@ -526,6 +526,10 @@ extension String { var nonEmpty: String? { isEmpty ? nil : self } }
         refused.testFiles = nil; refused.registerTests(["orch.spec.ts"],stage:6); precondition(refused.failed && refused.status == "테스트 실패" && refused.result("FR.02.STC.001") == "미실행")
         // 직접 확인만 실패했으면 테스트 결함으로 분류해도 등록한 테스트와 통과한 기록을 남기고, 자동 테스트가 실패했으면 등록을 풀고 수정을 요구한다.
         var sorted = both; sorted.drafted![0] = Requirement("기능 1","내용 1",Scenario("준비 1","동작","결과"),Scenario("준비 1","다시 동작","결과"))
+        sorted.record("FR.01.STC.002",passed:true,note:"두 번째 확인"); sorted.record("FR.01.STC.001",passed:false,note:"오류"); var crashed = sorted, stopped = sorted; run(&sorted); run(&crashed,false)
+        stopped.resetTestRun(6); stopped.testError = "테스트를 중단했습니다."
+        for (x,own) in [(sorted,true),(stopped,true),(crashed,false)] {
+            var x = x; x.analysisError = "이전 오류"; x.repairReason = "이전 결함"; precondition(x.failed && x.recordedFailure && x.failedOnlyByRecord == own && (x.result("FR.02.STC.001") == "실패") != own)
             var back = x; back.classify(3,cause:"구현 결함",note:"배치 오류"); precondition(back.step == 3 && back.repairReason == "배치 오류" && back.testFiles?[6] == ["orch.spec.ts"] && back.checks(6).allSatisfy { back.result($0.id) == "미실행" })
             x.classify(6,cause:"테스트 결함",note:"다시 확인"); precondition(!x.failed && x.step == 6 && x.testFiles?[6] == (own ? ["orch.spec.ts"] : []) && x.repairReason == (own ? nil : "다시 확인") && x.analysisError == nil && x.repairCount == 0 && x.history.last!.hasSuffix(" · 테스트 결함 · 다시 확인"))
             precondition(x.result("FR.01.STC.001") == "미실행" && x.result("FR.02.STC.001") == "미실행" && x.result("FR.01.STC.002") == "통과" && x.observations?["FR.01.STC.002"] == "두 번째 확인")

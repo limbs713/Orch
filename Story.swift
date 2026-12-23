@@ -1008,6 +1008,13 @@ import SwiftUI
         precondition(all.contains("‘backend’에서 승인된 API입니다.") && all.contains("‘batch’의 API 설계는 아직") && all.hasSuffix(missing) && all.components(separatedBy:missing).count == 2 && all.components(separatedBy:"noAPI").count == 3 && !maker.prompt.contains("noAPI"))
         let shown = try JSONSerialization.jsonObject(with:Data(("{" + all.components(separatedBy:"\n예: ")[1] + "}").utf8)) as! [String:[String:Any]]
         precondition(shown["noAPI"]!["waiting"] is String && shown["noAPI"]!["reason"] is String && (shown["noAPI"]!["targets"] as! [[String:String]]).map { $0.keys.sorted() } == [["change","kind","name"]])
+        // 그 예시대로 적은 요구사항은 태스크에서만 API 미정으로 받고, 이 태스크의 명세에는 넣지 않는다.
+        var late = piece(story,"mobile",2,uses:[server,alone]), output = try JSONSerialization.jsonObject(with:Data(design(late,["GET /mobile","GET /none"]).utf8)) as! [String:Any], rows = output["contracts"] as! [[String:Any]]
+        rows[1] = ["fr":"FR-02-01","noAPI":shown["noAPI"]!]; output["contracts"] = rows
+        let answer = String(decoding:try JSONSerialization.data(withJSONObject:output),as:UTF8.self), job = deliver(items + [alone,late],late.workID!).job
+        var ordinary = late; ordinary.part = nil; do { try ordinary.acceptDesign(answer,job:job); preconditionFailure("part 없음") } catch {}; precondition(ordinary.plans.isEmpty)
+        try late.acceptDesign(answer,job:job); precondition(late.awaitedAPIs.map(\.id) == ["FR-02-01"] && late.awaitedAPIs.map(\.api) == [shown["noAPI"]!["waiting"] as! String])
+        precondition(late.apiSpec.text.keys.filter { $0.contains("/") } == ["GET /mobile"] && late.apiSpec.shape.allSatisfy { $0.hasPrefix("GET /mobile") })
         // 앱을 다시 실행해 이어받은 작업도 실제로 전달한 명세를 기록한다. 그사이에 상대의 명세가 바뀌어도 같다.
         let resumed = try JSONDecoder().decode(AnalysisJob.self,from:JSONEncoder().encode(given.job))
         items[s].edits?[0]?.endpoint = "GET /changed"; items[u].part?.seen = [s:["예전"]]
