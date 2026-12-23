@@ -90,6 +90,7 @@ extension Feature {
         testFiles?[stage] = paths
         history.append("\(stages[stage]) · 테스트 생성 완료")
     }
+    func codePrompt(_ stage:Int, failure:String?, agentic:Bool = false, old:[String] = [], folder:String? = nil) -> String {
         func json<T:Encodable>(_ value:T) -> String {
         }
         let task: String
