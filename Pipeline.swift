@@ -137,6 +137,7 @@ extension Workspace {
         outputs[id] = "다른 작업이 끝나면 시작합니다."
         outputs[id] = nil; jobs[id] = jobs[id].map { $0.renewed(Analyst.current($0.stage)) }
     }
+    /// undone에는 고친 파일을 되돌린 결과를 넣는다. 실패 안내의 다음 줄에 붙인다.
     private func perform(_ job:AnalysisJob,_ id:UUID,resuming:Bool,undone:inout String) async throws {
         let stage = job.stage, original = items[id]
         let config = original.config
@@ -225,7 +226,9 @@ extension Workspace {
             let touched = current.touched(), began = current.recorded ?? current.started, changes = Command.changes(in:current.directory)
             do {
                 let found = try await Task.detached { changes.isEmpty ? try Worktree.revert(root,to:snapshot,touched:touched) : try Worktree.revert(root,to:snapshot,since:began,touched:touched,changes:changes) }.value
+                undone = AnalysisJob.undone(found.count,kept:found.kept,failed:found.failed,again:found.again); items[id].history.append("\(stages[stage]) · " + found.text)
             } catch {
+                undone = AnalysisJob.undone(0,kept:0,failed:true,again:false); items[id].history.append("\(stages[stage]) · 되돌리기 실패 · " + error.localizedDescription + " " + Worktree.views(snapshot))
             }
         }
         let raw:String
@@ -326,6 +329,18 @@ private func jobFeatureID(_ feature:Feature) throws -> UUID {
 }
 
 extension AnalysisJob {
+    /// 실패하거나 중단했다는 안내의 다음 줄에 붙이는, 고친 파일을 되돌린 결과. kept는 그대로 둔 파일의 수이고, again은 사용자가 고친 뒤에 에이전트가 다시 바꾼 파일이 있는지이다. 알릴 것이 없으면 비어 있다.
+    static func undone(_ count:Int,kept:Int,failed:Bool,again:Bool) -> String {
+        var text = count > 0 ? ["에이전트가 바꾼 파일 \(count)개를 작업 전 상태로 되돌렸" + (kept > 0 ? "고, \(kept)개는 그대로 두었습니다." : "습니다.")] : kept > 0 ? ["확인이 필요한 파일 \(kept)개를 그대로 두었습니다."] : []
+        if failed { text.append(text.isEmpty ? "에이전트가 바꾼 파일을 모두 되돌리지는 못했습니다." : "되돌리지 못한 파일도 있습니다.") }
+        if again { text.append("직접 고친 파일 가운데 에이전트가 다시 바꾼 파일이 있습니다.") }
+        return text.isEmpty ? "" : "\n" + text.joined(separator:" ") + (failed || again || count == 0 ? " 이력에서 확인해 주세요." : " 이력에서 확인할 수 있습니다.")
+    }
+    /// 실패 안내를 원인과 되돌린 결과로 나눈다. 되돌린 결과가 없거나 한 줄로 이어서 저장한 예전 안내이면 전체가 원인이다.
+    static func failure(_ text:String) -> (cause:String,undone:String?) {
+        guard let end = text.lastIndex(of:"\n") else { return (text,nil) }
+        let last = text[text.index(after:end)...]
+        return ["에이전트가 바꾼 파일","확인이 필요한 파일","직접 고친 파일 가운데"].contains(where:last.hasPrefix) ? (String(text[..<end]),String(last)) : (text,nil)
     }
     /// 셸 명령의 판정에 쓸 규칙. 파일을 고치는 Claude Code 작업에만 명령 실행을 허용하고, 허용하지 않으면 nil이다.
         return config.rules(root:root)

@@ -377,9 +377,31 @@ func noticeCheck() throws {
     made = change([ready],[failed])
     assert(made.post.map(\.id) == [problem] && made.clear == [approval] && made.post[0].title == "요구사항 단계를 확인해 주세요" && made.post[0].body == "검증을 통과하지 못했습니다. 실행 기록을 확인해 주세요.")
     assert(change([failed],[failed],busy:true).clear == [problem] && change([failed],[failed],was:true).post.map(\.id) == [problem])
+    let undone = [(0,0,false,false),(3,0,false,false),(3,1,false,false),(0,1,false,false),(3,0,true,false),(3,1,true,false),(0,1,true,false),(0,0,true,false),(0,0,false,true),(3,0,false,true),(3,1,true,true),(0,0,true,true)].map { AnalysisJob.undone($0.0,kept:$0.1,failed:$0.2,again:$0.3) }
     assert(undone == ["",
+        "\n에이전트가 바꾼 파일 3개를 작업 전 상태로 되돌렸습니다. 이력에서 확인할 수 있습니다.",
+        "\n에이전트가 바꾼 파일 3개를 작업 전 상태로 되돌렸고, 1개는 그대로 두었습니다. 이력에서 확인할 수 있습니다.",
+        "\n확인이 필요한 파일 1개를 그대로 두었습니다. 이력에서 확인해 주세요.",
+        "\n에이전트가 바꾼 파일 3개를 작업 전 상태로 되돌렸습니다. 되돌리지 못한 파일도 있습니다. 이력에서 확인해 주세요.",
+        "\n에이전트가 바꾼 파일 3개를 작업 전 상태로 되돌렸고, 1개는 그대로 두었습니다. 되돌리지 못한 파일도 있습니다. 이력에서 확인해 주세요.",
+        "\n확인이 필요한 파일 1개를 그대로 두었습니다. 되돌리지 못한 파일도 있습니다. 이력에서 확인해 주세요.",
+        "\n에이전트가 바꾼 파일을 모두 되돌리지는 못했습니다. 이력에서 확인해 주세요.",
+        "\n직접 고친 파일 가운데 에이전트가 다시 바꾼 파일이 있습니다. 이력에서 확인해 주세요.",
+        "\n에이전트가 바꾼 파일 3개를 작업 전 상태로 되돌렸습니다. 직접 고친 파일 가운데 에이전트가 다시 바꾼 파일이 있습니다. 이력에서 확인해 주세요.",
+        "\n에이전트가 바꾼 파일 3개를 작업 전 상태로 되돌렸고, 1개는 그대로 두었습니다. 되돌리지 못한 파일도 있습니다. 직접 고친 파일 가운데 에이전트가 다시 바꾼 파일이 있습니다. 이력에서 확인해 주세요.",
+        "\n에이전트가 바꾼 파일을 모두 되돌리지는 못했습니다. 직접 고친 파일 가운데 에이전트가 다시 바꾼 파일이 있습니다. 이력에서 확인해 주세요."],undone.joined(separator:"\n"))
+    // 예전에는 한 줄로 이어서 저장했다. 어느 쪽이든 중단한 작업은 알리지 않고 알림의 본문도 같다.
+    let joined = undone.map { $0.replacingOccurrences(of:"\n",with:" ") }
+    for text in undone + joined {
         let stopped = edited(ready) { $0.analysisError = "작업을 중단했습니다." + text }
         assert(change([ready],[stopped],was:true) == ([],[]) && NoticeStory(stopped,busy:false)?.todo == [])
+    }
+    for (text,old) in zip(undone,joined) {
+        for cause in ["실행 시간이 초과되었습니다.","검증을 통과하지 못했습니다.\n실행 기록을 확인해 주세요."] {
+            let parts = AnalysisJob.failure(cause + text); assert(parts.cause == cause && parts.undone == (text.isEmpty ? nil : String(text.dropFirst())),cause + text)
+            assert(AnalysisJob.failure(cause + old) == (cause + old,nil),cause + old)
+            assert(NoticeStory(edited(ready) { $0.analysisError = cause + text },busy:false)?.todo == NoticeStory(edited(ready) { $0.analysisError = cause + old },busy:false)?.todo,cause + text)
+        }
     }
     assert(NoticeStory(edited(ready) { $0.analysisError = String(repeating:"가",count:200) },busy:false)?.todo.first?.body == String(repeating:"가",count:140) + "…")
     // 비밀 값이 있는 줄은 본문에 넣지 않는다.

@@ -40,6 +40,7 @@ extension Workspace {
         } else {
             if (1...3).contains(f.step) { backButton }
             let notice = f.step < 3 && f.analysisError == nil ? f.sourceNotice : nil
+            failureText(f.analysisError ?? notice ?? "\(stages[f.step]) 작업을 시작해 주세요.")
             Spacer()
             if f.step == 0 { Button("직접 작성") { show("요구사항 작성") }.buttonStyle(OrchButton()) }
             if f.failed && f.step >= 4 { Button("원인 분류") { cause = 0; show("실패 원인") }.buttonStyle(OrchButton()) }
@@ -47,10 +48,19 @@ extension Workspace {
             if Analyst.current(f.step) == nil { Button("에이전트 설정") { show("설정") }.buttonStyle(OrchButton(.primary)) }
         }
     }
+    /// 실패 안내. 고친 파일을 되돌린 결과는 다음 줄에 자르지 않고 보여 주고, 원인은 길면 줄이고 도움말에 전체를 넣는다.
+    func failureText(_ message:String) -> some View {
+        let (cause,undone) = AnalysisJob.failure(message)
+        return VStack(alignment:.leading,spacing:3) {
+            Text(cause).lineLimit(undone == nil ? 4 : 3).truncationMode(.middle)
+            if let undone { Text(undone).fixedSize(horizontal:false,vertical:true) }
+        }.help(message)
+    }
     /// 명령이 답을 기다린다는 안내와 승인 카드로 이동하는 버튼. 태스크를 보고 있으면 알림이 나오지 않으므로 어느 단계를 보고 있어도 표시한다.
     var askingNotice: some View {
         HStack {
             Label("명령 실행 승인이 필요합니다.",systemImage:"exclamationmark.circle").foregroundStyle(amber); Spacer()
+            Button("명령 보기") { session = f.workID; showAgents = true }.buttonStyle(OrchButton(.primary)).help("실행하려는 명령을 확인하고 답합니다.")
         }
     }
     @ViewBuilder var agentBoard: some View {
@@ -105,6 +115,7 @@ extension Workspace {
                 Spacer(minLength:0); if let mark { pill(mark,color) }
             }
             Text(verbatim:Command.visible(command)).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+            else if !e.text.isEmpty {
                     .disclosureGroupStyle(OrchDisclosure()).font(.callout).foregroundStyle(.secondary)
             }
         }.padding(16).frame(maxWidth:.infinity,alignment:.leading).panel()
@@ -187,16 +198,22 @@ private struct EventFeed: View {
 
 /// 에이전트가 실행하려는 명령을 보여 주고 답을 받는 카드. 여러 개가 기다리면 하나씩 보여 준다. 명령은 샌드박스 밖에서 실행되므로 판단할 내용을 모두 버튼보다 위에 둔다.
 private struct ApprovalCard: View {
+    let requests:[(id:String,record:Command.Record)], unit:String, root:String?, repository:String, queue:String?, answer:(Command.Answer,String) -> Bool
     @ObservedObject private var notifier = Notifier.shared
     @State private var chosen:String?    // 알림으로 고른 요청
+    @State private var seen:(id:String,at:ContinuousClock.Instant)?   // 화면에 나온 요청과 그 시각. 지금 요청과 다르면 아직 허용할 수 없다.
+    @State private var now = ContinuousClock.now   // 1초가 지나면 버튼을 다시 그리게 하는 값. 누를 때는 그때의 시각으로 다시 확인한다.
     @State private var failed:String?    // 답을 저장하지 못한 요청
     @State private var height = limit    // 명령 전체의 높이
+    @State private var room = limit      // 명령을 보여 주는 칸의 높이
+    @State private var lines = [CGFloat]()   // 화면에 나온 줄마다 아래쪽 끝의 위치. 긴 줄이 나뉘어 여러 줄로 보이는 것도 센다.
     private static let limit = CGFloat(240)
     /// 알림으로 고른 요청이 이 작업의 것이면 그 번호. 카드가 처음 나올 때부터 이 요청을 보여 주고, 읽은 뒤에는 비운다.
     private var picked:String? { notifier.selectedRequest.flatMap { id in requests.contains { $0.id == id } ? id : nil } }
     var body: some View {
         if let (id,record) = Command.shown(requests,selected:picked ?? chosen) {
             card(id,record).id(id)   // 요청이 바뀌면 스크롤 위치와 누르고 있던 버튼을 처음 상태로 되돌린다.
+                .task(id:id) { seen = (id,.now); try? await Task.sleep(for:.seconds(1)); now = .now }
                 .onChange(of:picked,initial:true) { if let picked { chosen = picked; notifier.selectedRequest = nil } }
         }
     }
@@ -210,8 +227,12 @@ private struct ApprovalCard: View {
             }
             ScrollView {
                 Text(verbatim:Command.visible(record.command)).font(.system(size:14,weight:.medium)).lineSpacing(3).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+                    .onPreferenceChange(Text.LayoutKey.self) { lines = $0.flatMap { $0.layout.map { $0.typographicBounds.rect.maxY + 12 } } }   // 12는 위쪽 여백이다.
                     .padding(12).frame(maxWidth:.infinity,alignment:.leading)
+            }.onScrollGeometryChange(for:[CGFloat].self) { [$0.contentSize.height,$0.containerSize.height] } action: { if $1[0] > 0 { height = $1[0]; room = $1[1] } }
                 .background(mist,in:RoundedRectangle(cornerRadius:9)).frame(minHeight:min(height,72),maxHeight:min(height,Self.limit)).layoutPriority(-1)   // 창이 작으면 다른 설명을 자르지 않고 명령의 칸을 줄인다.
+            if height > room + 1 { Label("전체 \(lines.count)줄 중 \(lines.count { $0 <= room })줄이 보입니다. 끝까지 확인해 주세요.",systemImage:"arrow.up.and.down").foregroundStyle(amber) }
+            if Command.disguised(record.command) { Label(#"보이지 않거나 글자의 순서를 바꾸는 문자가 있어 \u{…}로 표시했습니다. 명령이 다르게 보일 수 있으니 주의해 주세요."#,systemImage:"exclamationmark.triangle").foregroundStyle(amber).fixedSize(horizontal:false,vertical:true) }
             details(id,record).fixedSize(horizontal:false,vertical:true)
         }.padding(16).frame(maxWidth:.infinity,alignment:.leading).panel().accessibilityElement(children:.contain).accessibilityLabel("명령 실행 승인")
     }
@@ -226,8 +247,12 @@ private struct ApprovalCard: View {
             }
             VStack(alignment:.leading,spacing:4) {
                 Label { Text("샌드박스 밖에서 실행하므로 이 Mac의 파일과 네트워크를 사용할 수 있습니다.").bold() } icon: { Image(systemName:"exclamationmark.triangle").foregroundStyle(amber) }
+                Text("작업이 실패하면 이 \(unit)의 작업 공간에서 바뀐 파일만 되돌립니다. 이 명령이 실행되는 동안 직접 고친 파일도 되돌려질 수 있고, 작업 공간 밖에서 바뀐 내용은 되돌리지 못합니다.")
+                Text("Git이 무시하는 파일이나 .env 같은 민감한 파일을 지우거나 바꾸면 되돌릴 수 없습니다.")
+                if let queue { Text(queue) }
             }
             Divider()
+            HStack(spacing:12) {
                 VStack(alignment:.leading,spacing:3) {
                     Text(record.always ? "항상 허용: 글자가 완전히 같은 명령을 이 저장소에서 다음부터 묻지 않고 실행합니다. 프로젝트 설정에서 지울 수 있습니다." : "매번 묻는 명령이므로 ‘항상 허용’을 선택할 수 없습니다.")
                     if failed == id { Text("답을 저장하지 못했습니다. 다시 눌러 주세요.").foregroundStyle(.red) }
@@ -235,6 +260,11 @@ private struct ApprovalCard: View {
                 Spacer(minLength:0)
                 HStack(spacing:8) {
                     Button("거부") { send(.deny,id) }.buttonStyle(OrchButton())
+                    Group {
+                        if record.always { Button("이 저장소에서 항상 허용") { send(.always,id) }.buttonStyle(OrchButton()) }
+                        Button("이번만 허용") { send(.once,id) }.buttonStyle(OrchButton(.primary))
+                    }.disabled(!Command.accepts(.once,to:id,seen:seen,now:now))
+                }.fixedSize()
             }
         }
     }
@@ -243,6 +273,10 @@ private struct ApprovalCard: View {
             Text(name).font(.callout).foregroundStyle(.secondary).frame(width:120,alignment:.leading)
             VStack(alignment:.leading,spacing:2) { value() }
         }
+    }
+    private func send(_ value:Command.Answer,_ id:String) {
+        guard Command.accepts(value,to:id,seen:seen) else { return }
+        failed = answer(value,id) ? nil : id
     }
 }
 

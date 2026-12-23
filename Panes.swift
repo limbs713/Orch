@@ -228,7 +228,9 @@ struct EventReader {
             }
         } else if cli == "Claude Code", o["type"] as? String == "result" {
             for n in out.indices { out[n].live = false }; current = nil; pending = nil
+            // 관리자 정책이나 Claude Code의 검사가 막은 명령은 결과에만 표시되고, 호출의 결과로는 실패한 명령과 구분할 수 없다. 영어 안내는 이유로 바꾼다.
             for call in o["permission_denials"] as? [[String:Any]] ?? [] {
+                if let n = calls[call["tool_use_id"] as? String ?? ""], out[n].kind == "명령", out[n].title.hasSuffix(" · 실패") { out[n].title = String(out[n].title.dropLast(5)) + Self.refused; out[n].text = Command.policy }
             }
         }
         else if cli == "Claude Code", o["type"] as? String == "system", o["subtype"] as? String == "init" { cwd = o["cwd"] as? String ?? "" }

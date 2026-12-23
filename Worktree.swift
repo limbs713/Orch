@@ -19,6 +19,7 @@ struct ProjectConfig: Codable {
     var parent: String?        // 저장소를 모아 둔 상위 폴더. 바로 아래의 저장소를 모두 연결하고, 나중에 추가한 저장소도 포함한다.
     var excluded: [String]?    // 상위 폴더의 저장소 가운데 제외한 것의 경로
     var added: [String]?       // 자동으로 포함한 뒤 설정 화면에서 아직 저장하지 않은 저장소의 경로
+    /// 상위 폴더가 없는 프로젝트에서 마지막으로 연결을 해제한 폴더의 설정. 같은 저장소를 다시 연결하면 "항상 허용"한 명령을 빼고 되살리고, 폴더를 하나라도 연결하면 지운다. 구조체가 자신을 담을 수 없어서 배열로 둔다.
     var last: [ProjectConfig]?
     /// 두 번째부터의 소스 폴더. 이전 버전에서도 첫 폴더를 읽을 수 있도록 첫 폴더는 위의 값에 그대로 둔다.
     var more: [ProjectConfig]?
@@ -53,6 +54,8 @@ struct ProjectConfig: Codable {
             if let same = paths.first(where:{ $0 == old.path }) ?? paths.first(where:{ repository != nil && Worktree.repository($0) == repository }) {
                 // 연결을 해제한 뒤 화면에서 새로 입력한 값은 그대로 쓴다.
                 for key in [\Self.build,\.unit,\.integration,\.system,\.baseURL] where !self[keyPath:key].isEmpty { old[keyPath:key] = self[keyPath:key] }
+                // 같은 경로에 다른 저장소를 만들었을 수 있으므로 "항상 허용"한 명령은 다시 묻게 한다.
+                old.path = same; old.allowed = nil; return old
             }
             if automatic { return nil }
             item.askAgain()
@@ -832,6 +835,8 @@ enum Worktree {
         (now.map { "되돌리기 전의 파일은 약 2주 동안 작업 폴더에서 `git show \($0):<경로>`로, 작업 전의 파일은 " } ?? "작업 전의 파일은 약 2주 동안 작업 폴더에서 ") + "`git show \(snapshot):<경로>`로 볼 수 있습니다."
     }
     /// 에이전트의 변경만 스냅샷 상태로 되돌리고, 명령을 실행한 작업의 되돌리기와 같은 값을 돌려준다. 수정·삭제된 파일은 복원하고, 작업 전 tree에 없던 추가 파일만 지운다.
+    /// 되돌리지 못한 파일이 있으면 나머지를 되돌린 뒤에 실패로 알린다. 그대로 둔 파일도 되돌리지 못한 파일이므로 kept는 언제나 0이고, 사용자가 언제 고쳤는지 알 수 없으므로 again은 언제나 false이다.
+    static func revert(_ root:URL,to snapshot:String,touched:[String]) throws -> (text:String,count:Int,kept:Int,failed:Bool,again:Bool) {
         try validate(root)
         let mine = Set(touched.map { key($0,root) })
         var done = [String](), kept = [String](), notes = [String](), now:String?
@@ -851,11 +856,14 @@ enum Worktree {
         let files = list(done.sorted())
         var text = notes.isEmpty ? "에이전트가 수정한 파일을 작업 전 상태로 되돌렸습니다" + (done.isEmpty ? "." : ": \(files).") : "되돌리기 실패 · " + notes.joined(separator:" ") + (done.isEmpty ? "" : " 되돌린 파일: \(files).")
         if !done.isEmpty || !notes.isEmpty { text += " " + views(snapshot,now:now) }
+        return (text,done.count,0,!notes.isEmpty,false)
     }
     /// 스냅샷에 기록되지 않아 작업 전 상태를 알 수 없는 파일.
     private static func unknown(_ touched:[String],_ root:URL) throws -> Set<String> {
     }
+    /// 명령을 실행한 작업을 되돌리고 이력에 적을 문장, 되돌린 파일의 수, 그대로 둔 파일의 수, 도중에 실패했는지, 사용자가 고친 뒤에 에이전트가 다시 바꾼 파일이 있는지를 돌려준다. 사용자도 고쳤거나 누가 고쳤는지 확인할 수 없는 파일은 그대로 둔다.
     /// 덮어쓰거나 지우는 파일의 내용은 모두 되돌리기 전의 tree에 남는다. began은 작업 전 스냅샷을 만든 시각이다.
+    static func revert(_ root:URL,to snapshot:String,since began:Date,touched:[String],changes:[Command.Change]) throws -> (text:String,count:Int,kept:Int,failed:Bool,again:Bool) {
         // 기록이 많으면 비교에 몇 초가 걸리므로, 그동안 사용자가 고친 파일도 찾도록 지금 상태를 한 번 더 기록한다. 기록하지 못한 파일은 되돌리기 전의 내용이 남지 않으므로 사용자가 고친 파일로 본다.
         var missed = [String]()
         let start = try self.snapshot(root) { missed.append($0) }, found = try owners(root,since:snapshot,changes,now:start), lost = try unknown(touched,root).union(unrecorded(root,since:began)), time = Date(), now = try self.snapshot(root) { missed.append($0) }
@@ -902,6 +910,7 @@ enum Worktree {
         text += " " + views(snapshot,now:now)
         if !earlier.isEmpty { text += " " + earlier }
         if changes.contains(where:{ $0.path == nil }) { text += " Git이 무시하는 파일과 민감한 파일은 확인할 수 없어, 명령이 바꿨다면 그대로 남아 있습니다." }
+        return (text,done.count,names.count,failure != nil,!earlier.isEmpty)
     }
     /// 복원을 모두 끝낸 뒤에 추가된 파일을 지운다. 파일마다 Git을 실행하면 200개에 약 30초가 걸리므로 묶어서 처리하고, 묶음이 크면 그동안 사용자가 고친 파일을 덮어쓰므로 100개나 약 20MB까지만 묶는다.
     /// skip은 묶음을 복원하기 바로 전과 파일을 지우기 바로 전에 부른다. true이면 그 파일을 그대로 둔다. 되돌린 파일은 done에 넣는다.
@@ -1152,6 +1161,7 @@ enum Worktree {
         let fm = FileManager.default, source = Worktree.home.appendingPathComponent("tracking"), korean = "한글 폴더/이름 하나.txt"
         try write(source,["a.txt":"a\n","b.txt":"b\n","c.txt":"c\n","run.sh":"echo\n","dir/x.txt":"x\n","token.txt":"committed\n",korean:"처음\n",".gitignore":"out/\n*.log\n"])
         try git(source,"init","-q"); try git(source,"add","-A"); try git(source,"commit","-qm","initial")
+        var root = source, base = "", began = Date(), changes = [Command.Change](), touched = [String](), history = "", count = 0, left = 0, again = false
         func url(_ path:String) -> URL { root.appendingPathComponent(path) }
         func text(_ path:String) -> String? { try? String(contentsOf:url(path),encoding:.utf8) }
         func user(_ files:[String:String]) throws { try write(root,files) }
@@ -1177,6 +1187,7 @@ enum Worktree {
         /// 되돌린 뒤 이력의 문장에서 그대로 둔 파일의 이름을 돌려준다. 사용자가 stage한 내용과 index는 바뀌지 않아야 한다.
         func undo() throws -> [String] {
             let path = try Worktree.git(root,["rev-parse","--path-format=absolute","--git-path","index"]).trimmingCharacters(in:.newlines), index = try Data(contentsOf:URL(fileURLWithPath:path))
+            let result = try Worktree.revert(root,to:base,since:began,touched:touched,changes:changes); (history,count,left,again) = (result.text,result.count,result.kept,result.again)
             let after = try Data(contentsOf:URL(fileURLWithPath:path)), staged = try Worktree.git(root,["show",":staged.txt"])
             precondition(after == index && staged == "staged\n" && !fm.fileExists(atPath:path + ".lock") && text("staged.txt") == "working\n" && !result.failed && !history.contains("되돌리기 실패"),history)
             precondition(text("out/u.txt") == "ignored\n" && text("(1).log") == "ignored\n" && text("dir/(1).log") == "ignored\n","무시하던 파일이 지워졌습니다: " + history)
@@ -1336,6 +1347,7 @@ enum Worktree {
         try start(); for path in ["a.txt","new.txt"] { try agent(path) { try user([path:"edit\n"]) }; try user([path:"user\n"]) }
         history = try Worktree.revert(root,to:base,touched:touched).text; let lost = try [recorded("a.txt"),recorded("new.txt")]
         precondition(lost == ["user\n","user\n"] && text("a.txt") == "a\n" && text("new.txt") == nil && history.contains("작업 전의 파일은 `git show \(base):<경로>`"),history)
+        let none = try Worktree.revert(root,to:base,touched:touched); precondition(none == ("에이전트가 수정한 파일을 작업 전 상태로 되돌렸습니다.",0,0,false,false),"\(none)")
         try start(); try agent(registered:true) { try user(["a.txt":"build\n"]) }; try agent { try user(["b.txt":"command\n"]) }
         try expect(["a.txt"],["a.txt":"build\n","b.txt":"b\n"],"등록한 명령 다음에 허용한 명령")
 
@@ -1368,6 +1380,11 @@ enum Worktree {
         try user(["a.txt":"user 2\n"]); try agent("a.txt") { try user(["a.txt":"edit\n"]) }; try agent { try user(["a.txt":"command\n","c.txt":"user\n"]) }
         let notice = try Worktree.commanded(root,since:base,touched:touched,changes:changes).notice
         try expect(["a.txt","b.txt","c.txt","run.sh"],["a.txt":"command\n","b.txt":nil,"c.txt":"user\n"],"사용자가 고친 파일을 다시 바꿈")
+        let earlier = try [taken("a.txt").sorted(),taken("b.txt"),taken("c.txt"),taken("run.sh")]; precondition(earlier == [["user 1\n","user 2\n"],["user\n"],[],[]] && !notice.isEmpty && history.contains(notice) && again,history)
+        try start(); try agent { try user(["a.txt":"command\n"]) }; try expect([],["a.txt":"a\n"],"사용자가 고치지 않음"); precondition(!history.contains("다시 바꾼") && !again,history)
+        // 작업 중에 사용자가 만든 파일을 명령이 지우면 되돌린 파일도 그대로 둔 파일도 없지만 실패 안내에 적는다.
+        try start(); try user(["mine.txt":"user\n"]); try agent { try fm.removeItem(at:url("mine.txt")) }; try expect([],["mine.txt":nil],"사용자가 만든 파일을 명령이 지움")
+        let mine = try taken("mine.txt"); precondition(mine == ["user\n"] && count == 0 && AnalysisJob.undone(count,kept:left,failed:false,again:again) == "\n직접 고친 파일 가운데 에이전트가 다시 바꾼 파일이 있습니다. 이력에서 확인해 주세요.",history)
 
         // 기록하지 못한 파일이 있어도 나머지를 되돌리고, 그 파일은 그대로 둔다. 작업 전 스냅샷과 결과를 확인할 때는 실패한다.
         func strict() { do { _ = try Worktree.snapshot(root); fatalError("snapshot") } catch {} }
@@ -1947,9 +1964,13 @@ enum Worktree {
         var next = saved; next.folders = [next.folder(web),next.folder(app)]; check(next,["app":kept,"web":lint],"기본 폴더를 바꿈")
         next.folders.removeAll { $0.path == web }; check(next,["app":kept],"하나만 해제"); next.add([web]); check(next,["app":kept,"web":nil],"해제한 폴더를 다시 연결")
         next = saved; next.folders.removeFirst(); check(next,["web":lint],"첫 폴더를 해제")
+        // 모두 해제하면 비운다. 같은 경로에 다른 저장소를 만들었을 수 있으므로 같은 저장소를 다시 연결해도 비운 채로 둔다. 등록한 명령은 되살린다.
+        for (path,expected) in [(app,["app":nil]),(tree,["tree":nil]),(web,["web":nil]),(other + "/new",["new":nil])] as [(String,[String:[[UInt8]]?])] {
             var gone = saved; gone.folders = [gone.folder(app)]; gone.folders = []; precondition(gone.allowed == nil && gone.last?.first?.allowed == ["mvn test"],"모두 해제한 뒤에 남음: \(gone)")
+            _ = gone.connect(path); check(gone,expected,"모두 해제하고 연결: " + path); if [app,tree].contains(path) { precondition(gone.build == "make" && gone.confirmationNotice == nil,"\(gone)") }
         }
         var gone = saved; gone.folders = [gone.folder(app)]; gone.folders = []; let empty = gone
+        _ = gone.connect(group.path); check(gone,["app":nil,"web":nil],"모두 해제하고 상위 폴더를 연결"); gone = empty; _ = gone.connect(other); check(gone,["app":nil,"new":nil],"이름만 같은 저장소의 상위 폴더")
         // 상위 폴더가 있는 프로젝트는 제외한 저장소를 기억하지 않는다.
         var parent = saved; _ = parent.connect(group.path); check(parent,["app":kept,"web":lint],"상위 폴더를 지정"); next = parent; next.exclude(app); _ = next.connect(app); check(next,["app":nil,"web":lint],"제외하고 다시 포함")
         next = parent; next.exclude(app); next.exclude(web); precondition(next.allowed == nil && next.last == nil); _ = next.connect(app); check(next,["app":nil],"모두 제외하고 다시 포함"); next = parent; next.release(); _ = next.connect(app); check(next,["app":nil],"상위 폴더를 해제하고 연결")
@@ -1964,8 +1985,10 @@ enum Worktree {
         check(edited(saved) { $0.build = "typed" },["app":new,"web":nil],"화면을 저장"); precondition(ProjectConfig.load(project).build == "typed" && ProjectConfig.load(project).vaultFolder == "docs")
         check(edited(saved) { $0.folders = [$0.folder(web),$0.folder(app)]; $0.add([other + "/new"]) },["app":new,"web":nil,"new":nil],"순서를 바꾸고 폴더를 추가")
         for build in ["","typed"] { check(edited(parent) { $0.exclude(app); let paths = $0.connect(app); if !build.isEmpty { $0.set({ var item = $0.folder(app); item.build = build; return item }($0)) }; _ = $0.restore(paths,from:ProjectConfig.load(project)) },["app":new,"web":nil],"해제했다가 다시 연결 " + build) }
+        // 화면에서 모두 해제하고 저장한 뒤에 다시 연결하면 비어 있다.
         var single = saved; single.folders = [single.folder(app)]
         var closed = edited(single) { $0.folders = [] }; precondition(closed.folders.isEmpty && closed.allowed == nil && closed.last?.first?.allowed == ["새 명령"],"\(closed)")
+        _ = closed.connect(app); closed.keepAllowed(from:ProjectConfig.load(project)); check(closed,["app":nil],"저장한 뒤에 다시 연결")
 
         // 저장소의 이름이 바뀐 것을 확인하면 유지하고, 열려 있는 화면에도 반영한다. 상위 폴더를 옮긴 것은 같은 저장소인지 확인할 수 없어 비운다.
         parent.save(project); let id = UUID(), work = try Worktree.prepare(path:app,id:id); story.sourceFolder = app; story.workID = id; story.workPath = work.path

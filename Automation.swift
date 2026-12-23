@@ -180,6 +180,8 @@ extension Feature {
     /// 명령이 바꾼 기존 파일을 단계의 순서로 묶은 것
     var commandGroups:[(stage:Int,title:String,files:[String])] {
     }
+    /// 단계의 결과에 [변경 파일 보기]가 이미 있는지. 3단계는 "구현한 항목"의 옆에, 4~6단계는 테스트 파일이 있으면 그 옆에 있다.
+    func linksChanges(_ stage:Int) -> Bool { stage == 3 ? managed : testFiles?[stage]?.isEmpty == false }
     /// 명령이 바꾼 파일을 결과에 넣을 파일과 그 밖의 파일로 나눈다. 명령은 잠금 파일이나 실행 결과도 만들므로, 조건에 맞지 않아도 단계를 실패로 처리하지 않는다.
     /// files는 이미 결과에 들어갈 파일이고, 개수와 크기의 제한을 함께 적용한다. shared는 사용자도 고쳤을 수 있어 결과에 새로 넣지 않는다.
     func commandFiles(_ paths:[String],stage:Int,root:URL,with files:[String:String],shared:[String] = []) -> (accepted:[String:String],others:[String]) {
@@ -611,6 +613,8 @@ enum Automation {
         var grouped = noted; grouped.commandChanges = [6:["c.py"],4:["b.py","a.py"],3:["t.py"],5:[]]
         precondition(grouped.commandGroups.map { "\($0.stage) \($0.title) \($0.files)" } == ["3 명령으로 바뀐 기존 테스트 [\"t.py\"]","4 명령으로 바뀐 기존 구현 [\"b.py\", \"a.py\"]","6 명령으로 바뀐 기존 구현 [\"c.py\"]"])
         grouped.commandChanges = nil; precondition(grouped.commandGroups.isEmpty)
+        // 같은 화면에 [변경 파일 보기]가 있을 때만 명령으로 바뀐 파일의 옆에서 뺀다.
+        grouped.testFiles = [4:["test_app.py"],5:[]]; precondition((3...6).map(grouped.linksChanges) == [true,true,false,false])
         noted.advance(); precondition(noted.step == 4 && noted.commandChanges?[3]?.count == 4)
         noted.reopen(3,reason:"구현 결함"); finish([]); precondition(noted.continues && noted.commandChanges?[3] == nil)   // 이미 확인한 이름 때문에 다시 멈추지 않는다.
         noted.advance(); noted.commandChanges = [3:["a"],5:["b"]]; noted.invalidate(after:1); precondition(noted.commandChanges == [3:["a"]]); noted.reopen(1,reason:"설계 변경"); precondition(noted.commandChanges?[3] == nil)
