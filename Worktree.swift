@@ -32,6 +32,11 @@ struct ProjectConfig: Codable {
     mutating func connect(_ path:String) -> [String] {
         // 제외한 저장소는 디스크에서 사라졌어도 상위 폴더로 보지 않고 다시 연결해서 문제를 표시한다.
         if Worktree.linked(path) == nil && excluded?.contains(path) != true {
+            if let old = parent, old != path, Worktree.missing(old) {
+                // 상위 폴더를 옮긴 것으로 보고, 이름이 같은 저장소는 설정과 순서를 유지한 채 경로만 바꾼다.
+                let moved = Dictionary(uniqueKeysWithValues:found.filter { !$0.linked }.map { (old + "/" + ($0.path as NSString).lastPathComponent,$0.path) })
+                parent = path; excluded = excluded?.compactMap { moved[$0] }
+            } else if parent != path { parent = path; excluded = nil; added = nil }
         }
         excluded?.removeAll { $0 == path }
         let before = folders.count; add([path]); return folders.count > before ? [path] : []
@@ -42,6 +47,8 @@ struct ProjectConfig: Codable {
         for item in found where !item.linked && excluded?.contains(item.path) != true && !folders.contains(where:{ $0.path == item.path }) {
             if let repository = Worktree.repository(item.path), !known.insert(repository).inserted { continue }
         }
+    }
+    mutating func restore(_ paths:[String],from saved:Self) -> [String] {
     }
     /// 상위 폴더의 저장소 하나를 연결하지 않게 한다. 다시 포함하려면 connect를 쓴다.
     /// 상위 폴더와 그 바로 아래에 있는 저장소의 연결을 해제한다. 다른 곳에 있는 저장소는 남긴다.
@@ -61,10 +68,12 @@ struct ProjectConfig: Codable {
             // 이미 연결했거나 제외한 복사본도 같은 worktree를 가지고 있으면 어느 쪽인지 알 수 없다.
             guard owners.count == 1, let name = owners.first, excluded?.contains(name) != true, !next.folders.contains(where:{ $0.path == name }) else { continue }
             next.rename(path,to:name)
+            for i in items.indices where items[i].project == project && items[i].sourceFolder == path { items[i].follow(path,to:name) }
         }
         let new = next.include(found), after = next.folders.map(\.path)
         if !new.isEmpty { next.added = (next.added ?? []) + new }
         // 제외한 복사본까지 비교해야 하므로 찾은 저장소를 모두 넘긴다.
+        if after != before { items.moveProject(project,to:project,folder:self.path,next:next.path,before:all,after:after,connected:before) }
         return (next,items,new)
     }
     /// 저장된 프로젝트의 상위 폴더를 확인해서 고친 결과. 바뀐 것이 없으면 nil이다. 확인하는 동안 바뀐 값을 덮어쓰지 않도록 설정과 스토리는 확인이 끝난 뒤에 읽는다.
@@ -100,6 +109,9 @@ struct ProjectConfig: Codable {
     func needsConfirmation(_ command:String) -> Bool { unconfirmed?.contains(Self.trimmed(command)) == true }
     /// 지금 설정된 명령 가운데 사용자가 아직 확인하지 않은 것
     var unconfirmedCommands:[(kind:String,command:String)] { zip(["빌드","단위 테스트","통합 테스트","시스템 테스트"],[build,unit,integration,system]).filter { needsConfirmation($1) }.map { (kind:$0,command:$1) } }
+    /// 화면에 보여 준 명령만 확인한다. 확인을 누르는 동안 분석이 끝나서 바뀐 명령은 확인 전으로 남는다.
+    mutating func confirmCommands(_ commands:[String]) {
+        let shown = commands.map(Self.trimmed)
         unconfirmed?.removeAll(where:shown.contains); if unconfirmed?.isEmpty == true { unconfirmed = nil }
     }
     /// 확인하지 않은 명령이 있어서 실행할 수 없는 이유
@@ -135,6 +147,14 @@ extension Feature {
     }
     /// 스토리에서 사용하던 폴더의 연결이 해제되었을 때의 안내
     /// 기존 코드를 읽을 수 없는 이유
+    /// 구현 단계에서 설계의 경로에 적용할 규칙. 설계한 뒤에 폴더의 이름이나 순서가 바뀔 수 있으므로 설계할 때의 이름을 쓴다.
+    func pathRule(top:[String]) -> (folder:String?,notice:String) {
+        Worktree.pathRule(designFolders ?? Worktree.folderNames(sources.map(\.path)),top:top,calls:plans.compactMap { $0.tidy.customDetail?.calls },named:designFolders != nil)
+    }
+    /// 디스크에서 사라진 폴더 대신 같은 저장소의 새 위치를 쓴다.
+    fileprivate mutating func follow(_ old:String,to new:String) {
+        sourceFolder = new; history.append("소스 폴더의 위치가 바뀌어 연결을 옮겼습니다: \(old) → \(new)")
+    }
         guard let folder, config.folder(folder).path.isEmpty else { return nil }
     }
     }
@@ -142,6 +162,7 @@ extension Feature {
 extension [Feature] {
     /// 프로젝트의 이름과 폴더를 바꾼다. folder와 next는 바꾸기 전과 후의 첫 폴더이고, before와 after는 연결된 모든 폴더이다.
     /// 스토리에는 worktree와 같은 저장소의 폴더를 기록해서 계속 그 저장소를 쓰게 한다. 새 폴더에서 먼저 찾고, 없으면 바꾸기 전의 폴더에서 찾는다.
+    mutating func moveProject(_ old:String,to name:String,folder:String,next:String,before:[String]? = nil,after:[String]? = nil,connected:[String]? = nil) {
         let repositories = Dictionary((before + after).map { ($0,Worktree.repository($0)) }) { first,_ in first }
         for i in indices where self[i].project == old {
             self[i].project = name
@@ -149,16 +170,27 @@ extension [Feature] {
             let current = self[i].sourceFolder, worktree = self[i].workPath
             guard worktree != nil || current != nil else { continue }
             var repository = worktree.flatMap(Worktree.repository)
+            let broken = repository == nil
+            if broken {
                 // 저장소를 옮겨서 worktree의 저장소를 알 수 없으면, 그 worktree를 가지고 있는 폴더를 찾는다.
                 // 저장소를 복사한 뒤 원래 폴더를 지우면 여러 저장소가 같은 worktree를 가지고 있다. 어느 쪽인지 알 수 없으므로 고르지 않는다.
+                repository = owners.isEmpty || current.map(owners.contains) == true ? current.flatMap(Worktree.repository) : !stays && found.count == 1 ? found.first : nil
             }
             func same(_ paths:[String]) -> String? {
                 let found = repository == nil ? [] : paths.filter { repositories[$0] == repository }
                 return found.first { $0 == current } ?? found.first
             }
+            if let found = same(after) ?? same(before) {
+                // 폴더를 기록하지 않은 스토리는 worktree의 저장소를 읽을 수 없을 때만 첫 폴더가 옮겨진 것으로 본다.
+                if let old = current ?? (broken ? folder : nil), !old.isEmpty, old != found, Worktree.missing(old) {
+                    self[i].follow(old,to:found); if current != nil { moves[old,default:[]].insert(found) }
+                } else { self[i].sourceFolder = found }
+            }
             // 비교할 수 없으면 바꾸기 전의 첫 폴더를 쓰던 것으로 본다.
             else if repository == nil || repositories[folder] == .some(nil), worktree != nil && current == nil && !folder.isEmpty && folder != next { self[i].sourceFolder = folder }
         }
+        // worktree가 없는 스토리는 같은 폴더를 쓰던 다른 스토리로 확인한 위치로만 옮긴다. 이름이 같은 폴더는 다른 저장소일 수 있으므로 근거로 쓰지 않는다.
+        for i in indices where self[i].project == name && self[i].workPath.map(Worktree.missing) != false {
         }
     }
 }
@@ -177,6 +209,8 @@ struct SourceCopy: Sendable {
     /// 읽지 못해서 제외한 폴더의 이름
     let skipped: [String]
     private func prefix(_ folder:Folder) -> String { folders.count > 1 ? folder.name + "/" : "" }
+    /// 에이전트가 파일 경로의 맨 앞에 적는 폴더 이름. 첫 항목이 스토리의 폴더 path이다. 경로에 폴더 이름을 적지 않거나 스토리의 폴더가 사본에 없으면 nil이다.
+    func names(_ path:String) -> [String]? { folders.count > 1 && folders[0].path == path ? folders.map(\.name) : nil }
     static let guides = ["agent.md","agents.md","claude.md"]
     private static let languages = ["swift":"Swift","go":"Go","java":"Java","kt":"Kotlin","py":"Python","js":"JavaScript","jsx":"JavaScript","mjs":"JavaScript","ts":"TypeScript","tsx":"TypeScript","sql":"SQL","cs":"C#","rb":"Ruby","php":"PHP","prisma":"Prisma","c":"C","h":"C/C++ 헤더","cpp":"C++","cc":"C++","m":"Objective-C","rs":"Rust","vue":"Vue","svelte":"Svelte","dart":"Dart","html":"HTML","css":"CSS"]
     private static let builds: Set<String> = ["go.mod","package.json","build.gradle","build.gradle.kts","settings.gradle","settings.gradle.kts","pom.xml","pyproject.toml","requirements.txt","cargo.toml","package.swift","gemfile","composer.json","pubspec.yaml","cmakelists.txt","makefile"]
@@ -266,6 +300,7 @@ enum Worktree {
         return String(decoding:data.prefix(limit),as:UTF8.self) + (data.count > limit ? "\n… 일부 변경 내용만 표시합니다." : "")
     }
         guard !path.isEmpty else { throw Problem("프로젝트 설정에서 Git 저장소의 최상위 폴더를 선택해 주세요.") }
+        guard !missing(path) else { throw Problem("소스 폴더 ‘\((path as NSString).lastPathComponent)’을 찾을 수 없습니다. 프로젝트 설정에서 확인해 주세요.") }
         let source = URL(fileURLWithPath:path).resolvingSymlinksInPath(), root = home.appendingPathComponent(id.uuidString)
         guard try git(source,["rev-parse","--show-prefix"]) == "\n" else { throw Problem("Git 저장소의 최상위 폴더를 선택해 주세요.") }
         try fm.createDirectory(at:home,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
@@ -861,6 +896,7 @@ enum Worktree {
         precondition(moved(nil,[web],[api]) == nil && moved(app.path,[web],[api]) == app.path,"다른 저장소의 폴더를 기록했습니다")
         precondition(moved(nil,[app],[web],worktree:gone.path) == app.path && moved(nil,[gone],[web]) == gone.path && moved(nil,[],[web]) == nil && moved(nil,[app],[web],worktree:nil) == nil)
         do { _ = try Worktree.prepare(path:web.path,id:id); fatalError("다른 저장소의 worktree를 받았습니다") } catch {}
+        do { _ = try Worktree.prepare(path:gone.path,id:id); fatalError("없는 폴더를 받았습니다") } catch { precondition(error.localizedDescription == "소스 폴더 ‘없음’을 찾을 수 없습니다. 프로젝트 설정에서 확인해 주세요.",error.localizedDescription) }
         print("Repository identity and folder changes passed")
     }
     static func repository(_ root:URL) throws { try write(root,["a.txt":"a\n"]); try git(root,"init","-q"); try git(root,"add","-A"); try git(root,"commit","-qm","initial") }
@@ -880,7 +916,11 @@ enum Worktree {
         config.exclude(path("api")); var first = config; first.folders = [first.folder(path("web"))] + first.folders.filter { $0.path != path("web") }
         first.set({ var item = first.folder(path("app")); item.build = "make"; return item }())
         precondition(names(first) == ["web","app","batch","serving"] && first.parent == group.path && first.excluded == [path("api")] && first.vaultFolder == "docs" && first.folder(path("app")).build == "make")
+        var empty = typed; for name in names(first) { empty.exclude(path(name)) }
         precondition(empty.folders.isEmpty && empty.parent == group.path && empty.excluded?.count == 5 && empty.vaultFolder == "docs")
+        // 저장소를 모두 제외하거나 상위 폴더를 해제하면 다음에 연결한 저장소가 명령과 저장소 설정을 물려받지 않는다
+        var another = empty; try repository(outside.appendingPathComponent("next")); _ = another.include([(outside.path + "/next",false)]); precondition(names(another) == ["next"] && blank(another),"제외한 저장소의 명령을 물려받았습니다: \(another)")
+        another = typed; another.release(); _ = another.connect(group.path); precondition(another.folders.count == 5 && another.folders.allSatisfy(blank) && another.vaultFolder == "docs","해제한 저장소의 명령을 물려받았습니다: \(another)")
         let back = empty.connect(path("batch")); precondition(back == [path("batch")] && names(empty) == ["batch"] && empty.excluded?.count == 4 && empty.parent == group.path)
         var lost = first; lost.excluded = [path("gone")]; _ = lost.connect(path("gone")); precondition(lost.parent == group.path && names(lost).last == "gone","디스크에 없는 저장소를 다시 포함하면 상위 폴더로 지정됩니다")
         // 상위 폴더의 연결을 해제하면 다른 곳의 저장소만 남는다
@@ -948,9 +988,12 @@ enum Worktree {
         precondition(Worktree.repository(a.worktree.path) == nil)
         var next = a.config.refreshed(project,a.items,found:Worktree.repositories(in:a.root)); let server = a.root.path + "/server"
         precondition(names(next.config) == ["server","web"] && next.added.isEmpty && next.config.added == nil && next.items.map(\.sourceFolder) == [server,server],"이름이 바뀐 저장소를 따라가지 않습니다: \(names(next.config)) \(next.items.map(\.sourceFolder))")
+        let note = "소스 폴더의 위치가 바뀌어 연결을 옮겼습니다: \(a.root.path)/app → \(server)"
+        precondition(next.items.allSatisfy { $0.history.filter { $0 == note }.count == 1 },"연결을 옮긴 기록이 없습니다: \(next.items.map(\.history))")
         _ = try Worktree.prepare(path:server,id:UUID(uuidString:a.worktree.lastPathComponent)!); let status = try git(a.worktree,"status","--porcelain"), same = try text(mine)
         precondition(status.isEmpty && Worktree.repository(a.worktree.path) == Worktree.repository(server) && same == mineText,"worktree를 다시 연결하지 못했습니다")
         // 설정 화면에서 새 경로를 직접 연결해도 스토리가 따라간다
+        a.items.moveProject(project,to:project,folder:a.config.path,next:a.config.path,before:[a.config.path],after:[a.config.path,server]); precondition(a.items.allSatisfy { $0.sourceFolder == server && $0.history.last == note },"새 위치를 직접 연결하면 스토리가 예전 경로에 남습니다: \(a.items.map(\.sourceFolder))")
 
         // 근거가 되는 worktree가 없으면 추측하지 않는다
         let b = try group("guess"); try fm.moveItem(at:b.root.appendingPathComponent("app"),to:b.root.appendingPathComponent("server"))
@@ -959,6 +1002,7 @@ enum Worktree {
         // 이름이 바뀐 자리에 다른 저장소가 있어도 그 저장소를 쓰지 않는다
         try repository(b.root.appendingPathComponent("app")); var kept = try refused(b.root.path + "/app",b.worktree); precondition(kept)
         var items = b.items; items.moveProject(project,to:project,folder:b.config.path,next:b.config.path,before:b.config.folders.map(\.path),after:next.config.folders.map(\.path)); precondition(items[0].sourceFolder == b.root.path + "/server","다른 저장소를 기록했습니다")
+        next = b.config.refreshed(project,b.items,found:Worktree.repositories(in:b.root)); precondition(next.items[0].sourceFolder == b.root.path + "/server","새로 찾은 저장소로 옮기지 않습니다")
 
         // 복사본: 원래 저장소가 있으면 고치지 않고, 없으면 어느 쪽인지 고르지 않는다
         let c = try group("copy"), app = c.root.appendingPathComponent("app"), copies = ["copy1","copy2"].map { c.root.appendingPathComponent($0) }; for copy in copies { try fm.copyItem(at:app,to:copy) }
@@ -979,6 +1023,49 @@ enum Worktree {
         let real = place.appendingPathComponent("gitfile"); try fm.moveItem(at:file,to:real); try fm.createSymbolicLink(at:file,withDestinationURL:real)
         kept = try refused(moved.path,d.worktree); precondition(kept && (try? fm.destinationOfSymbolicLink(atPath:file.path)) != nil,"심볼릭 링크를 고쳤습니다")
         try fm.removeItem(at:file); try fm.moveItem(at:real,to:file); _ = try Worktree.prepare(path:moved.path,id:UUID(uuidString:d.worktree.lastPathComponent)!)
+
+        // 원래 저장소가 잠시 보이지 않을 때: 이미 연결했거나 제외한 복사본으로 스토리와 worktree를 옮기지 않는다
+        let e = try group("away"), source = e.root.appendingPathComponent("app"), copy = e.root.appendingPathComponent("copy"), away = place.appendingPathComponent("disk"), gitfile = e.worktree.appendingPathComponent(".git"), linked = try text(e.worktree)
+        try fm.copyItem(at:source,to:copy); try fm.moveItem(at:source,to:away)
+        var both = e.config; both.add([copy.path]); var skipped = e.config; skipped.excluded = [copy.path]
+        var bare = e.items[0]; bare.sourceFolder = nil; let stories = e.items + [bare]
+        func still(_ config:ProjectConfig,_ items:[Feature],_ reason:String) throws {
+            let now = try text(e.worktree); for story in items where story.workPath != nil { try Worktree.reconnect(e.worktree.path,to:config.folder(story.sourceFolder).path) }
+            let after = try text(e.worktree); try Data(now.utf8).write(to:gitfile)
+            precondition(items.map(\.sourceFolder) == [source.path,source.path,nil] && config.path == source.path && now == after && items.map(\.history) == stories.map(\.history),"\(reason): \(items.map(\.sourceFolder)) \(after)")
+        }
+        items = stories; items.moveProject(project,to:project,folder:both.path,next:both.path,before:both.folders.map(\.path),after:both.folders.map(\.path)); try still(both,items,"설정을 그대로 저장하면 복사본으로 옮깁니다")
+        try repository(e.root.appendingPathComponent("late")); let found = Worktree.repositories(in:e.root)
+        next = both.refreshed(project,stories,found:found); precondition(next.added == [e.root.path + "/late"]); try still(next.config,next.items,"새 저장소를 찾으면 연결한 복사본으로 옮깁니다")
+        next = skipped.refreshed(project,stories,found:found); precondition(next.added == [e.root.path + "/late"]); try still(next.config,next.items,"새 저장소를 찾으면 제외한 복사본으로 옮깁니다")
+        // 분리한 디스크를 가리키면 복사본을 새로 찾거나 연결해도 옮기지 않는다
+        try Data("gitdir: /Volumes/orch-\(UUID())/app/.git/worktrees/\(e.worktree.lastPathComponent)\n".utf8).write(to:gitfile)
+        next = e.config.refreshed(project,stories,found:found); try still(next.config,next.items,"디스크를 분리하면 새로 찾은 복사본으로 옮깁니다")
+        items = stories; items.moveProject(project,to:project,folder:both.path,next:both.path,before:e.config.folders.map(\.path),after:both.folders.map(\.path)); try still(both,items,"디스크를 분리하면 새로 연결한 복사본으로 옮깁니다")
+        // 원래 저장소가 돌아오면 이어서 작업한다
+        try Data(linked.utf8).write(to:gitfile); try fm.moveItem(at:away,to:source); _ = try Worktree.prepare(path:source.path,id:UUID(uuidString:e.worktree.lastPathComponent)!); let returned = try text(e.worktree); precondition(returned == linked)
+
+        // 상위 폴더를 옮긴 뒤 새 위치를 지정하면 순서, 설정, 제외한 저장소, 스토리가 새 경로를 따라간다
+        var g = try group("parent"); for name in ["api","old"] { try repository(g.root.appendingPathComponent(name)) }
+        _ = g.config.connect(g.root.path); g.config.exclude(g.root.path + "/api"); g.config.folders.swapAt(0,1)
+        let present = place.appendingPathComponent("present"); try repository(present.appendingPathComponent("app"))
+        var plain = g.config; let extra = plain.connect(present.path); precondition(names(plain) == ["web","app","old","app"] && extra == [present.path + "/app"] && plain.parent == present.path && plain.excluded == nil,"상위 폴더가 디스크에 있는데 저장소의 경로를 바꿨습니다: \(plain.folders.map(\.path))")
+        let target = place.appendingPathComponent("elsewhere"), saved = g.config; try fm.moveItem(at:g.root,to:target); try fm.removeItem(at:target.appendingPathComponent("old")); try repository(target.appendingPathComponent("fresh"))
+        try git(target.appendingPathComponent("web"),"worktree","add","-q",target.path + "/old")
+        let new = g.config.connect(target.path), moved2 = ["web","app"].map { target.path + "/" + $0 }
+        precondition(g.config.folders.map(\.path) == moved2 + [g.root.path + "/old",target.path + "/fresh"] && new == [target.path + "/fresh"] && g.config.parent == target.path && g.config.excluded == [target.path + "/api"],"옮긴 상위 폴더의 저장소가 다릅니다: \(g.config.folders.map(\.path)) \(g.config.excluded ?? [])")
+        items = g.items; items.moveProject(project,to:project,folder:saved.path,next:g.config.path,before:saved.folders.map(\.path),after:g.config.folders.map(\.path))
+        precondition(items.map(\.sourceFolder) == [moved2[1],moved2[1]] && items.allSatisfy { $0.history.last == "소스 폴더의 위치가 바뀌어 연결을 옮겼습니다: \(g.root.path)/app → \(moved2[1])" },"상위 폴더를 옮기면 스토리가 예전 경로에 남습니다: \(items.map(\.sourceFolder))")
+        _ = try Worktree.prepare(path:moved2[1],id:UUID(uuidString:g.worktree.lastPathComponent)!)
+        // worktree로 확인한 스토리가 없으면 이름이 같은 저장소가 있어도 옮기지 않는다
+        for (story,after) in [(g.items[1],g.config.folders.map(\.path)),(g.items[0],[present.path + "/app"])] {
+            items = [story]; items.moveProject(project,to:project,folder:saved.path,next:after[0],before:saved.folders.map(\.path),after:after); precondition(items[0].sourceFolder == g.root.path + "/app" && items[0].history == story.history,"이름만 같은 저장소로 옮겼습니다: \(items[0].sourceFolder ?? "")")
+        }
+        // 같은 폴더를 쓰던 스토리의 새 위치가 둘로 갈리면 worktree가 없는 스토리는 그대로 둔다
+        let h = try group("split"), origin = h.root.appendingPathComponent("app"), halves = ["one","two"].map { h.root.appendingPathComponent($0) }; var second = h.items[1]; second.workPath = try Worktree.prepare(path:origin.path,id:second.workID!).path
+        for (half,lost) in zip(halves,[second.workPath!,h.worktree.path]) { try fm.copyItem(at:origin,to:half); try fm.removeItem(at:half.appendingPathComponent(".git/worktrees/" + (lost as NSString).lastPathComponent)) }
+        try fm.removeItem(at:origin); items = [h.items[0],second,h.items[1]]; items.moveProject(project,to:project,folder:origin.path,next:halves[0].path,before:[origin.path],after:halves.map(\.path))
+        precondition(items.map(\.sourceFolder) == halves.map(\.path) + [origin.path],"새 위치를 추측했습니다: \(items.map(\.sourceFolder))")
         print("Renamed repositories, copies and worktree reconnection passed")
     }
     /// 에이전트가 찾은 명령은 사용자가 확인하기 전까지 확인 전으로 남는지 확인한다.
@@ -1001,6 +1088,17 @@ enum Worktree {
         saved.unit = "npm test -- --coverage"; precondition(commands(saved) == ["빌드:npm run build"])
         // 사용자가 입력한 명령이 있어서 반영하지 않은 명령은 "기본값"으로 바꾸면 확인해야 한다
         var typed = ProjectConfig(path:"/w/app",build:"make mine"); typed.applyDetected(ProjectDefaults(build:"make found")); precondition(typed.build == "make mine" && commands(typed).isEmpty)
+        typed.confirmCommands(typed.unconfirmedCommands.map(\.command)); typed.build = typed.detected!.build; precondition(commands(typed) == ["빌드:make found"],"보여 준 적 없는 명령을 확인한 것으로 처리했습니다")
+        // 확인을 누르는 동안 분석이 끝나서 바뀐 명령은 확인 전으로 남는다
+        let shown = saved.unconfirmedCommands.map(\.command); var late = saved; late.applyDetected(ProjectDefaults(build:"npm run compile")); late.confirmCommands(shown); precondition(commands(late) == ["빌드:npm run compile"],"보여 주지 않은 명령을 확인했습니다: \(late.unconfirmed ?? [])")
+        // 제외했다가 저장하기 전에 다시 연결하면 저장된 설정을 되살리고, 이미 분석한 저장소는 다시 분석하지 않는다. 다른 값은 화면에서 고친 그대로이다
+        for path in ["/w/app","/w/web"] {
+            var draft = ProjectConfig.load(project); draft.vaultFolder = "typed"; draft.exclude(path); draft.exclude("/w/new"); let again = draft.connect(path) + ["/w/new"]; draft.add(["/w/new"]); let waiting = draft.restore(again,from:ProjectConfig.load(project))
+            var expected = saved.folder(path); expected.vaultFolder = "typed"; expected.excluded = ["/w/new"]
+            let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
+            let restored = try String(decoding:encoder.encode(draft.folder(path)),as:UTF8.self), stored = try String(decoding:encoder.encode(expected),as:UTF8.self); precondition(restored == stored && waiting == ["/w/new"] && draft.vaultFolder == "typed" && draft.folder("/w/new").build.isEmpty,"설정을 되살리지 않았습니다: \(restored)")
+        }
+        saved.folders = saved.folders.map { var item = $0; item.confirmCommands(item.unconfirmedCommands.map(\.command)); return item }; saved.save(project)
         precondition(ProjectConfig.load(project).folders.allSatisfy { $0.confirmationNotice == nil && !$0.needsConfirmation($0.build) })
         print("Command confirmation passed")
     }
@@ -1063,6 +1161,9 @@ enum Worktree {
         // 폴더가 하나이면 그 폴더에서 바로 시작하고, 읽지 못한 폴더는 제외한다
         let single = UUID(), one = try Worktree.copySources([ProjectConfig(path:place.appendingPathComponent("없음").path),ProjectConfig(path:web.path)],id:single), alone = one.prompt(1,tools:true,hints:"")
         precondition(one.root.path == Worktree.copies.appendingPathComponent(single.uuidString + "/web").path && one.skipped == ["없음"] && !one.folders[0].primary && alone.contains("안내 문서: CLAUDE.md") && !alone.contains("폴더 이름부터"))
+        // 설계할 때의 폴더 이름: 스토리의 폴더가 처음이고, 폴더가 하나이거나 스토리의 폴더가 없으면 기록하지 않는다
+        let lost = UUID(), partial = try Worktree.copySources([place.appendingPathComponent("없음").path,web.path,app.path].map { ProjectConfig(path:$0) },id:lost); Worktree.removeSources(lost)
+        precondition(copy.names(app.path) == ["app","web"] && [copy.names(""),copy.names(web.path),one.names(web.path),partial.names(place.appendingPathComponent("없음").path)].allSatisfy { $0 == nil } && partial.folders.count == 2,"설계할 때의 폴더 이름을 잘못 기록합니다")
         let other = Worktree.copies.appendingPathComponent("memo"); try fm.createDirectory(at:other,withIntermediateDirectories:false)
         let late = UUID(), cleaning = Worktree.clean(keeping:[job]); try fm.createDirectory(at:Worktree.copies.appendingPathComponent(late.uuidString),withIntermediateDirectories:false)
         await cleaning.value; precondition(exists(job) && !exists(single) && exists(late) && fm.fileExists(atPath:other.path),"정리한 뒤에 남은 사본이 다릅니다"); Worktree.removeSources(late)
@@ -1090,6 +1191,11 @@ enum Worktree {
         // 작업 공간의 최상위에 스토리 폴더와 이름이 같은 항목이 있으면 경로를 그대로 두고 확인하라고 안내한다
         let own = "\n요구사항이나 설계 설명에 ‘app/’로 시작하는 파일 경로가 있으면 ‘app/’를 뺀 경로로 읽으세요. 이 작업 공간의 최상위가 그 폴더입니다.", rest = "\n다른 폴더(web, api)로 시작하는 경로는 참고한 파일이므로 만들거나 수정하지 마세요.", plain = Worktree.pathRule(["app","web","api"],top:["src","App","app.go"],named:true), clash = Worktree.pathRule(["app","web","api"],top:["src","app"],named:true), only = Worktree.pathRule(["app"],top:["app"])
         precondition(plain.folder == "app" && plain.notice == own + rest && only.folder == nil && only.notice.isEmpty)
+        // 설계한 뒤에 폴더의 이름이나 순서를 바꿔도 설계할 때의 이름을 뺀다
+        let project = UUID().uuidString; defer { ProjectConfig.remove(project) }
+        var designed = f; designed.project = project; designed.sourceFolder = "/w/server"; designed.designFolders = ["app","web","api"]
+        for paths in [["/w/server","/w/web","/w/api"],["/w/api","/w/web","/w/server"]] { var config = ProjectConfig(); config.add(paths); config.save(project); let rule = designed.pathRule(top:["src"]); precondition(rule == ("app",own + rest),"설계할 때의 폴더 이름을 빼지 않습니다: \(rule)") }
+        designed.designFolders = nil; precondition(designed.pathRule(top:["src"]) == (nil,""))
         // 폴더가 여러 개일 때 만든 설계는 폴더를 하나로 줄여도 이름을 빼고, 하나일 때 만든 설계와 값이 없는 예전 설계는 폴더를 더 연결해도 빼지 않는다
         precondition(Worktree.pathRule(["app"],top:["src"],named:true) == ("app",own),"폴더를 하나로 줄이면 설계의 경로에 폴더 이름이 남습니다")
         precondition(Worktree.pathRule(["app","web"],top:["src"],calls:["a.go:Run"]) == (nil,""),"폴더 이름이 없는 설계의 경로를 바꿉니다")

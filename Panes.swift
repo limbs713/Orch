@@ -16,6 +16,8 @@ struct AnalysisJob: Codable, Identifiable {
     var root:String?, writes:Bool?, snapshot:String?
     /// 소스 폴더 없이 실행하는 Claude Code 작업에 할 일 목록 도구만 허용하는지.
     var todo:Bool?
+    /// 소스 폴더의 사본이 여러 개일 때 에이전트에게 알려 준 폴더 이름. 첫 항목이 스토리의 폴더이다.
+    var folders:[String]?
     var tools:String {
         guard agent.cli == "Claude Code" else { return "" }
         guard root != nil else { return todo == true ? "TaskCreate,TaskUpdate" : "" }

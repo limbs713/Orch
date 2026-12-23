@@ -144,6 +144,8 @@ struct ProjectSource: View {
     let config: ProjectConfig
     /// 아래에 소스 검색 결과를 보여 줄 폴더. 연결된 폴더가 없으면 비어 있다.
     let path: String
+    /// rescan은 상위 폴더에 새로 생긴 저장소를 찾는다.
+    let browse: () -> Void, rescan: () -> Void, cards: ([String:String]) -> FolderCards
     @State private var problems = [String:String]()
     private var paths: [String] { config.folders.map(\.path) }
     @State private var expanded = Set<SourceScan.Kind>()
@@ -167,6 +169,7 @@ struct ProjectSource: View {
                 }.padding(.leading,4)
             } else {
                 cards(problems)
+                HStack { Button("폴더 추가",action:browse); Spacer(); Button("다시 검색") { refresh += 1; rescan() } }
             }
             }
             // 연결이 끊긴 디스크는 응답이 늦을 수 있으므로 화면을 그릴 때 확인하지 않는다.
@@ -174,6 +177,7 @@ struct ProjectSource: View {
                 var found = Dictionary(paths.map { ($0,Worktree.problem($0)) }) { first,_ in first }.compactMapValues { $0 }
                 for path in paths where config.inParent(path) && Worktree.missing(path) { found[path] = "폴더를 찾을 수 없습니다. 삭제했거나 이름을 바꾼 저장소이면 제외해 주세요." }
                 // 상위 폴더는 저장소가 아니므로 폴더가 있는지만 확인한다.
+                if let parent = config.parent, Worktree.missing(parent) { found[parent] = "폴더를 찾을 수 없습니다. 디스크가 연결되어 있는지 확인해 주세요. 폴더를 옮겼으면 아래의 ‘폴더 추가’에서 새 위치를 선택해 주세요. 이름이 같은 저장소의 설정은 그대로 유지됩니다." }
             }.value
         }.task(id: [path, String(refresh)], priority: .utility) {
             scan = nil
@@ -418,6 +422,12 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
         let first = config.path.isEmpty && config.parent == nil, new = config.connect(path)
         if first && config.parent == nil { page = 1 }
     }
+    /// 저장된 저장소 목록을 디스크와 맞추고, 화면에서 고치고 있는 값에 반영한다.
+    private func rescan() async {
+        guard !original.isEmpty else { return }
+    }
+    /// 화면에 보여 준 폴더의 명령만 확인한다.
+    private func confirmCommands(_ shown:ProjectConfig) { var item = config.folder(shown.path); item.confirmCommands(shown.unconfirmedCommands.map(\.command)); config.set(item) }
     /// 진행 중인 스토리가 사용하는 폴더이면 먼저 묻는다.
         let count = using(paths), action = { action(); queue.prune(paths) }
         guard count > 0 else { return action() }
@@ -427,6 +437,7 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
         func name(_ path:String) -> String { (path as NSString).lastPathComponent }
             exclude:{ path in ask([path],"‘\(name(path))’ 저장소를 제외할까요?",exclude:true) { config.exclude(path) } },
             restore:connect,
+            release:{ ask(paths.filter(config.inParent),"‘\(name(config.parent ?? ""))’ 폴더의 연결을 해제할까요?",owner:"이 폴더에 있는 저장소") { config.release() } })
     }
     private func makePrimary(_ path:String) {
         selected = current   // 기본 폴더가 바뀌어도 보고 있던 폴더를 유지한다.
@@ -448,6 +459,7 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
             .orchConfirm(asking?.title ?? "",isPresented:Binding(get:{ asking != nil },set:{ if !$0 { asking = nil } }),message:asking?.message ?? "",confirm:asking?.button ?? "",role:.danger) { asking?.action() }
             .clipShape(RoundedRectangle(cornerRadius:20))
             .background { RoundedRectangle(cornerRadius:20).fill(.white).shadow(color:ink.opacity(0.16),radius:28,y:12) }
+            .task { await rescan() }
     }
     private var editor:some View {
         let title = name.trimmingCharacters(in:.whitespacesAndNewlines)

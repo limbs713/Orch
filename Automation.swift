@@ -353,6 +353,7 @@ enum Automation {
             do { try await run(); fatalError("확인하지 않은 명령을 실행했습니다") } catch { precondition(error is AutomationError && error.localizedDescription == config.confirmationNotice,"\(error)") }
         }
         precondition(marks.allSatisfy { !fm.fileExists(atPath:$0.path) },"확인하지 않은 명령을 실행했습니다")
+        config.confirmCommands(config.unconfirmedCommands.map(\.command)); config.save(project); for run in runs { try await run() }
         precondition(marks.allSatisfy { fm.fileExists(atPath:$0.path) }); for mark in marks { try fm.removeItem(at:mark) }
         config = before; config.unit = "sleep 20"; config.save(project)
         let task = Task { try await Automation.run(feature:f,root:root,stage:4,report:{_ in}) }

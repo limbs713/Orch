@@ -110,6 +110,7 @@ extension Workspace {
             }
         }
         // 0~2단계는 실제 폴더 대신 연결된 모든 폴더의 사본을 읽는다. 이어받은 작업은 이미 만든 사본을 쓴다.
+        let sources = resuming ? [] : original.sources
         var copy:SourceCopy?
         if stage < 3 && !sources.isEmpty {
             await report("소스 폴더의 사본을 준비하고 있습니다.")
@@ -124,6 +125,8 @@ extension Workspace {
         if !resuming && todo && job.agent.api { todo = await Task.detached { AgentCommand.supportsRestricted() }.value }
         var prompt = "", originals = [String:String](), old = [String:String]()
         if !resuming {
+            current.folders = copy?.names(config.path)
+            let rule:(folder:String?,notice:String) = stage < 3 ? (nil,"") : original.pathRule(top:root.flatMap { try? FileManager.default.contentsOfDirectory(atPath:$0.path) } ?? [])
             else {
                 if let root { old = await Task.detached { original.oldTests(stage,root:root,base:base) }.value }
             }
@@ -160,6 +163,8 @@ extension Workspace {
         if stage < 3 {
             var updated = items[id]
             if updated.ready { updated.snapshot("\(stages[stage]) 수정 전") }
+            // 결과를 받아들인 뒤에 기록해야 다시 설계하다가 실패해도 남아 있는 설계와 값이 맞는다. 앱을 다시 실행해서 이어받은 작업에는 사본을 만들 때의 이름이 저장되어 있다.
+            if stage == 2 { updated.designFolders = current.folders }
         }
         if current.writes == true {
             do {

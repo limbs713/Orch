@@ -71,6 +71,8 @@ struct Feature: Codable {
     var sourceBranch: String?
     /// 스토리의 worktree를 만든 소스 폴더의 경로. 없으면 프로젝트의 첫 폴더를 쓴다.
     var sourceFolder: String?
+    /// 상세 설계의 파일 경로가 폴더 이름부터 적혀 있으면 설계할 때의 폴더 이름. 첫 항목이 스토리의 폴더이다. 폴더가 하나였거나 값이 없는 예전 설계의 경로에는 폴더 이름이 없다.
+    var designFolders: [String]?
     var mergeCheck: MergeCheck?
     /// merge를 확인해서 자동으로 완료했을 때의 브랜치 커밋. 직접 완료로 옮긴 스토리에는 없다.
     var mergedTip: String?
