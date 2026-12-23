@@ -39,22 +39,54 @@ extension Workspace {
     }
     @ViewBuilder var agentBoard: some View {
     }
+    /// 지금 하는 일 한 줄. 에이전트가 끝났거나 아직 응답이 없으면(current가 nil) 앱이 알린 상태의 마지막 줄을 쓴다.
+        let done = FileManager.default.fileExists(atPath:job.file("done").path)
+    }
+    func elapsedTime(_ job:AnalysisJob,prefix:String = "") -> some View {
+        TimelineView(.periodic(from:.now,by:1)) { context in Text(prefix + AnalysisJob.elapsed(Int(context.date.timeIntervalSince(job.started))) + " 경과").monospacedDigit().lineLimit(1) }
+    }
         return VStack(spacing:0) {
             }
         }.background(Color.white)
     }
+    /// 끝나지 않은 일을 알리는 한 줄.
+    static func working(_ text:String) -> some View { ProgressView(text).progressViewStyle(OrchSpinner()).font(.callout).foregroundStyle(.secondary).padding(.horizontal,16) }
+        let text = e.text.trimmingCharacters(in:.whitespacesAndNewlines)
+        if e.kind == "진행 설명" {
+            HStack(alignment:.firstTextBaseline,spacing:8) {
+                Image(systemName:"text.bubble").foregroundStyle(green)
+                Text(codeText(text)).foregroundStyle(ink).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)
+            }.padding(16).panel()
+        } else if e.kind == "생각" {
+            let title = "추론 과정" + (e.tokens > 0 ? " · 약 \(e.tokens)토큰" : "")
+            if e.live { working(text) }
+            else if text == AnalysisJob.unsummarized { Text(title).font(.callout).foregroundStyle(.secondary).padding(.horizontal,16) }
+            else {
+                    VStack(alignment:.leading,spacing:6) {
+                        Text("추론 요약은 영어로 제공됩니다.").font(.caption)
+                        Text(text).textSelection(.enabled)
+                    }.frame(maxWidth:.infinity,alignment:.leading)
+                }.disclosureGroupStyle(OrchDisclosure()).font(.callout).foregroundStyle(.secondary).padding(.horizontal,16)
+            }
+        } else if e.kind == "응답" && e.live { ProgressView(AnalysisJob.writing(e.text,work:work)).progressViewStyle(OrchSpinner()).frame(maxWidth:.infinity,alignment:.leading).padding(16).panel() }
+    }
+        let color = e.title.hasSuffix(" · 실패") ? Color.red : e.kind == "응답" ? green : amber
         return VStack(alignment:.leading,spacing:8) {
             else if e.kind == "할 일" { ForEach(Array(e.text.components(separatedBy:"\n").enumerated()),id:\.offset) { Text($1).font(.callout).foregroundStyle($1.hasPrefix("완료") ? .secondary : ink).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading) } }
             else if e.kind == "수정" && !e.detail.isEmpty {
                 Text(e.text).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading).padding(8).background(Color.red.opacity(0.08),in:RoundedRectangle(cornerRadius:6))
                 Text(e.detail).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading).padding(8).background(green.opacity(0.1),in:RoundedRectangle(cornerRadius:6))
             } else if !e.text.isEmpty {
+                Text(e.text.trimmingCharacters(in:.newlines)).font(.callout).foregroundStyle(.secondary).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading)
             }
         }.padding(16).panel()
     }
     /// JSON 응답은 원문 대신 최상위 키별 요약을 보여 준다.
+        if let object = AnalysisJob.object(AnalysisJob.answer(text)) {
             VStack(alignment:.leading,spacing:4) {
                 ForEach(object.keys.sorted(),id:\.self) { key in
+                    let value = object[key], name = resultNames[key] ?? key
+                    Text(value is [Any] ? "\(name) \((value as? [Any])?.count ?? 0)건" : value is [String:Any] ? "\(name) \((value as? [String:Any])?.count ?? 0)개 항목" : "\(name): " + String(String(describing:value ?? "").prefix(120)))
                 }
             }
         } else { Text(text).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading) }
@@ -98,6 +130,12 @@ extension Workspace {
             Text(label).font(.caption).foregroundStyle(.secondary)
             Text(value ?? "–").font(.callout).monospacedDigit().foregroundStyle(ink).lineLimit(1)
         }.frame(maxWidth:.infinity,alignment:.leading)
+    }
+}
+
+private struct EventFeed: View {
+    var body: some View {
+        }
     }
 }
 

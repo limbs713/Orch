@@ -89,6 +89,7 @@ extension Workspace {
                 if let root { old = await Task.detached { original.oldTests(stage,root:root,base:base) }.value }
             }
             if let instruction = original.jobInstructions?[stage] { prompt += "\n사용자가 추가한 지시: \(instruction)" }
+            if stage == 0 && (agentic || todo) { prompt = prompt.replacingOccurrences(of:"도구를 사용하지 말고, ",with:"") }
                 await report("프로젝트 구조와 관련 소스 코드를 확인하고 있습니다.")
                 let hints = prompt
                 let context = try await Task.detached { try Worktree.context(root,hints:hints,base:base) }.value
@@ -100,6 +101,7 @@ extension Workspace {
             }
             prompt += try await consult(original,stage:stage,report:report)
                 current.root = root.path; current.writes = stage >= 3
+            } else if todo { current.todo = true }
         }
         func revert() async {
         }
@@ -107,6 +109,7 @@ extension Workspace {
         do {
             raw = try await AgentPanes.shared.run(current,prompt:prompt,originals:originals,resuming:resuming,report:report)
             try Task.checkCancellation()
+        let answer = AnalysisJob.answer(raw)
         if stage < 3 {
             if updated.ready { updated.snapshot("\(stages[stage]) 수정 전") }
         }
@@ -139,4 +142,15 @@ extension Workspace {
 }
 
 private func jobFeatureID(_ feature:Feature) throws -> UUID {
+}
+
+extension AnalysisJob {
+        let common = "\n\n여기까지가 요청과 자료입니다. 다음은 작업 방법입니다.\n모든 답변과 설명은 한국어로 작성하세요. 코드, 식별자, 경로, API 이름, JSON 키와 정해진 값은 원문을 유지하고, 자료에서 인용하는 구절은 번역하지 말고 그대로 옮기세요."
+        guard files || todo else { return common }
+        let start = common + (files ? "\n작업 공간의 파일을 직접 검색하고 읽을 수 있습니다. 필요한 파일을 확인한 뒤 작업하세요." : "")
+        return start + "\n\n" + """
+        사용자가 진행 상황을 실시간으로 봅니다. 다음 순서로 진행하세요.
+        1. TaskCreate로 할 일을 나누어 만드세요. 많아도 8개를 넘기지 말고, 기능이 많으면 관련된 기능끼리 묶으세요. 할 일 이름과 진행 설명에는 FR-01-01 같은 번호 대신 기능 이름을 쓰세요.
+        3. 앞에서 요청한 출력 형식은 마지막 메시지에만 적용합니다. 할 일 상태를 모두 갱신한 뒤, 마지막 메시지에서는 도구를 호출하지 말고 설명 없이 요청한 JSON만 출력하세요.
+    }
 }

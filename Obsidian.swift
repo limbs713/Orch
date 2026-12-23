@@ -474,6 +474,7 @@ extension VaultClient {
     }
 }
 extension Feature {
+    // 내보내거나 Obsidian에 저장하는 문서의 이력. 개인 노트의 이름이 저장소에 남지 않도록 참조한 문서는 개수만 남깁니다. 실패한 이유에도 경로가 있을 수 있어 뺍니다. 에이전트의 설명에도 개인 노트의 이름이 있을 수 있어 설명을 남겼다는 사실만 남깁니다.
     var sharedHistory:[String] {
         return history.map { $0.replacingOccurrences(of:pattern,with:"$1",options:.regularExpression) }
     }

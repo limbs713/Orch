@@ -320,10 +320,14 @@ struct FeatureDocuments {
         var story = Feature.samples[3]
         func headed(_ title:String) -> Bool { FeatureDocuments(f:story).files().values.allSatisfy { $0.contains("(UTC) · 날씨 · \(title)\n") } }
         precondition(headed("테스트 완료")); story.complete(); precondition(headed("완료"))
+        // 참조한 문서의 이름과 경로, 에이전트의 설명은 앱의 이력에만 남고, 내보내는 문서에는 개수와 설명을 남겼다는 사실만 남습니다. 비슷한 문구와 경로는 그대로 둡니다.
         story.workID = UUID(); story.designLevel = 2; let log = story.history.count
         var list = [story]; list[0].history += ["요구사항 · 수정 요청: 관련 문서 2개 참조: 사용자 의견","구현 · 관련 문서/설계.md, src/A.swift"]
         list.refer(story.workID,VaultReferences(documents:["개인 노트 · 1.md","메모/개인 노트 2.md"].map { VaultDocument(path:"docs/" + $0,name:$0) },error:"읽지 못함: 개인 노트 3.md"),stage:1)
         list.refer(story.workID,VaultReferences(error:"읽지 못함: 개인 노트 4.md"),stage:2); list.refer(story.workID,VaultReferences(),stage:3); story = list[0]
+        story.history.append("구현 · 에이전트가 결과와 함께 설명을 남겼습니다: 개인 노트 5.md를 참고했습니다.")
+        precondition(story.history.filter { $0.contains("개인 노트") }.count == 3 && story.history[log + 2].contains("개인 노트 · 1, 개인 노트 2 · 관련 문서 일부를 찾거나 읽지 못했습니다."))
+        precondition(story.sharedHistory.suffix(6) == ["요구사항 · 수정 요청: 관련 문서 2개 참조: 사용자 의견","구현 · 관련 문서/설계.md, src/A.swift","API·아키텍처 · 관련 문서 2개 참조","상세 설계 · 관련 문서를 참조하지 못했습니다.","구현 · 관련 문서를 찾지 못했습니다.","구현 · 에이전트가 결과와 함께 설명을 남겼습니다"] && story.sharedHistory.dropLast(4) == story.history.dropLast(4),"\(story.sharedHistory)")
         let shared = FeatureDocuments(f:story).files().values; precondition(!shared.contains { $0.contains("개인 노트") } && shared.filter { $0.contains("관련 문서 2개 참조|") }.count == 2)
         print("단계별 문서와 중복 저장, 참조한 문서의 이름 제외 확인 완료")
     }

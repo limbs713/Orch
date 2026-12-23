@@ -273,9 +273,11 @@ extension Feature {
     }
     func requirementID(at index:Int) -> String { String(format:"FR-%02d-01",index+1) }
     func activeRequirementID(at index:Int) -> String { requirementID(at:requirementIndices[index]) }
+    /// 에이전트가 맡은 일의 제목("단계 · 하는 일")과 요구사항 번호. 번호는 읽어도 무엇인지 알기 어려우므로 제목에 넣지 않는다. 요구사항 분석은 번호를 정하는 작업이므로 번호가 없다.
     func agentWork(_ stage:Int) -> (title:String,ids:[String]) {
         let ids = activeIndices.map { requirementID(at:$0) }
         guard let name = activeRequirements.first?.name else { return (stages[stage],[]) }
+        let doing = [1:"API와 구조를 설계하고",2:"처리 순서를 작성하고",3:"코드를 작성하고"][stage] ?? "테스트를 작성하고"
     }
     func relatedIDs(for question:String) -> [String] {
         guard let decision = reviewDecisions.first(where:{ $0.question == question }) else { return [] }
@@ -541,6 +543,8 @@ extension Feature {
             assert(f.analysisSummary == "검색 기능" && f.answers?["정렬 기준은?"] == "날짜")
         }
         assert(!f.waiting && f.blocker == nil)
+        // 에이전트가 맡은 일의 제목: 단계마다 하는 일을 문장으로 알리고, 보류한 요구사항은 뺀다.
+        assert(draft.feature(project:"테스트",number:1,gates:[true,true,true])!.agentWork(0) == ("요구사항 · 새 스토리를 분석하고 있습니다",[]) && f.agentWork(0) == ("요구사항 · 기존 내용을 다시 분석하고 있습니다",[]))
         f.advance(); assert(f.step == 1)
         do {
             var g = f; g.drafted = ["검색","정렬","필터"].map { Requirement($0,"",references:[],f.requirements[0].cases[0]) }

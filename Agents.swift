@@ -662,12 +662,18 @@ private struct AccountEditor: View {
         precondition(s.applyPreset("개발") == [stages[0]])
         precondition(s.rows[0] == Assignment() && s.rows[1] == restored.rows[1] && s.accounts == [b])
         b.models = [:]; s.update(b); precondition(s.rows[1] == Assignment())
+        let cc = #"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking"}}}"#+"\n"+#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Che"}}}"#+"\n"+#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"ck"}}}"#+"\n"+#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text"}}}"#+"\n"+#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"{\"a\":"}}}"#+"\n"+#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"1}"}}}"#+"\n"+#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text"}}}"#+"\n"+#"{"type":"result","is_error":false,"result":"안녕","total_cost_usd":0.01}"#
         precondition(AnalysisJob.minutes(0,tools:true) == 30 && AnalysisJob.minutes(0,tools:false) == 10 && AnalysisJob.minutes(45,tools:false) == 45 && AnalysisJob.minutes(3,tools:true) == 30 && AnalysisJob.minutes(999,tools:false) == 10)
         let ev = AnalysisJob.events(cli:"Claude Code",raw:cc)
+        precondition(ev.count == 2 && ev[0].kind == "생각" && ev[0].text == "Check" && ev[1].kind == "응답" && ev[1].text == #"{"a":1}"# && !ev.contains(where:\.live))
         precondition(AnalysisJob.final(cc)?["result"] as? String == "안녕" && AnalysisJob.final(#"{"response":"ok"}"#)?["response"] as? String == "ok" && AnalysisJob.final("{\n\"response\":\"ok\"\n}")?["response"] as? String == "ok")
+        let cx = #"{"type":"item.completed","item":{"type":"reasoning","text":"a"}}"#+"\n"+#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"b\":1}"}}"#
         // 추론 요약: 끝나기 전에는 진행 중으로, 요약 없이 끝나면 제공되지 않았다고 표시한다. 토큰 수는 증가분의 합이다.
         let quiet = [#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking"}}}"#] + ["150","250","null"].map { #"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"","estimated_tokens":\#($0)}}}"# }
+        let ended = #"{"type":"stream_event","event":{"type":"content_block_stop"}}"#, summary = #"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Summary","estimated_tokens":50}}}"#
+        for (lines,text,live,tokens) in [(quiet,"추론하고 있습니다. 지금까지 약 400토큰을 추론했습니다.",true,400),(quiet + [ended],"추론 요약이 제공되지 않았습니다.",false,400),(quiet + [summary,ended],"Summary",false,450)] {
             let hidden = AnalysisJob.events(cli:"Claude Code",raw:lines.joined(separator:"\n"))
+            precondition(hidden.count == 1 && hidden[0].kind == "생각" && hidden[0].text == text && hidden[0].live == live && hidden[0].tokens == tokens)
         }
         precondition(AnalysisJob.events(cli:"Codex",raw:cx).map(\.kind) == ["생각","응답"] && AnalysisJob.events(cli:"Gemini",raw:cc).isEmpty)
         let long = String(repeating:"가",count:2000)
@@ -687,6 +693,7 @@ private struct AccountEditor: View {
             #"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text"}}}"#,
             #"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"{\"files\":{}}"}}}"#].joined(separator:"\n")
         let tl = AnalysisJob.events(cli:"Claude Code",raw:tooling)
+        precondition(tl.map(\.kind) == ["파일 찾기","파일 읽기","수정","작성","수정","검색","응답"] && tl.map(\.live) == [false,false,false,true,false,true,true])
         precondition(tl[0].title == "**/*.js" && tl[0].text == "/w/a.js\n/w/b.js" && tl[1].title == "src/a.js" && tl[1].text == "1\tline")
         precondition(tl[2].title == "src/a.js" && tl[2].text == "a - b" && tl[2].detail == "a + b")
         precondition(tl[3].title == "new.js" && tl[3].text.hasPrefix(String(long.prefix(1500))) && tl[3].text.hasSuffix("… (500자 생략)"))
@@ -703,6 +710,7 @@ private struct AccountEditor: View {
         }
         precondition(task("TaskCreate",#"{"subject":"실패"}"#,#""Error: x""#,error:true).isEmpty)
         var td = task("TaskCreate",#"{"subject":"파일 확인","activeForm":"확인 중"}"#,#"{"task":{"id":"1","subject":"파일 확인"}}"#)
+        precondition(td.count == 1 && td[0].kind == "할 일" && td[0].title == "0 / 1 완료" && td[0].text == "대기 · 파일 확인" && !td[0].live)
         _ = task("Glob",#"{"pattern":"*.js"}"#,"{}"); _ = task("TaskCreate",#"{"subject":"결과 정리"}"#,#"{"task":{"id":"2","subject":"결과 정리"}}"#)
         td = task("TaskUpdate",#"{"taskId":"1","status":"in_progress"}"#,#"{"success":true,"taskId":"1"}"#)
         precondition(td.map(\.kind) == ["할 일","파일 찾기"] && td[0].title == "0 / 2 완료" && td[0].text == "진행 중 · 파일 확인\n대기 · 결과 정리")
@@ -715,7 +723,94 @@ private struct AccountEditor: View {
         precondition(td[0].title == "1 / 1 완료" && td[0].text == "완료 · 파일 확인")
         precondition(task("TaskUpdate",#"{"taskId":"1","status":"deleted"}"#,#"{"success":true,"taskId":"1"}"#).map(\.kind) == ["파일 찾기"])
         var cj = AnalysisJob(agent:Analyst(account:UUID(),cli:"Claude Code",model:"m",effort:"High",server:"",api:false),stage:3)
+        precondition(cj.tools.isEmpty); cj.todo = true; precondition(cj.tools == "TaskCreate,TaskUpdate"); cj.root = "/w"; precondition(cj.tools == "Read,Grep,Glob,TaskCreate,TaskUpdate"); cj.writes = true; precondition(cj.tools == "Read,Grep,Glob,Edit,Write,TaskCreate,TaskUpdate")
+        for cli in ["Codex","Gemini"] { var other = AnalysisJob(agent:Analyst(account:UUID(),cli:cli,model:"m",effort:"High",server:"",api:false),stage:3); other.todo = true; precondition(other.tools.isEmpty); other.root = "/w"; other.writes = true; precondition(other.tools.isEmpty) }
         let legacy = try JSONDecoder().decode(AnalysisJob.self,from:Data(#"{"id":"\#(UUID().uuidString)","agent":{"account":"\#(UUID().uuidString)","cli":"Claude Code","model":"m","effort":"High","server":"","api":false},"stage":3,"started":0,"owner":1}"#.utf8))
+        try streams(tooling:tooling,todo:todo)
+    }
+    /// 진행 상황 표시: 요약과 진행 설명의 구분, 끝나지 않은 항목, 이어 읽기, 지금 하는 일, 결과 JSON 추출, 공통 안내.
+    static func streams(tooling:String,todo:[String]) throws {
+        func line(_ o:[String:Any]) -> String { String(decoding:try! JSONSerialization.data(withJSONObject:o),as:UTF8.self) }
+        func stream(_ event:[String:Any]) -> String { line(["type":"stream_event","event":event]) }
+        let stop = stream(["type":"content_block_stop"]), result = line(["type":"result","result":"{}"])
+        func block(_ type:String,_ text:String,open:Bool = false) -> [String] {
+            [stream(["type":"content_block_start","content_block":["type":type]]),stream(["type":"content_block_delta","delta":[type:text]])] + (open ? [] : [stop])
+        }
+        func typing(_ name:String,_ input:String) -> [String] {
+            [stream(["type":"content_block_start","content_block":["type":"tool_use","id":"p","name":name]])] + input.map { stream(["type":"content_block_delta","delta":["type":"input_json_delta","partial_json":String($0)]]) }
+        }
+        func call(_ name:String,_ input:[String:Any]) -> String { line(["type":"assistant","message":["content":[["type":"tool_use","id":"p","name":name,"input":input]]]]) }
+        func reply(error:Bool) -> String { line(["type":"user","message":["content":[["type":"tool_result","tool_use_id":"p","is_error":error,"content":"r"]]]]) }
+        func read(_ lines:[String]) -> [AnalysisJob.Event] { AnalysisJob.events(cli:"Claude Code",raw:lines.joined(separator:"\n")) }
+
+        let english = #"I'm marking each new file "(신규)" and keeping the approved API unchanged."#, note = "`src/main/java/library/BookController.java`에서 도서 등록을 처리합니다.\n이제 도서 대출을 검토하겠습니다."
+        let mixed = block("thinking",english) + block("thinking",note) + block("text","먼저 할 일 목록을 만듭니다.") + block("text","검토를 마쳤습니다.\n{\"a\":1}")
+        precondition(read(mixed).map(\.kind) == ["생각","진행 설명","진행 설명","응답"] && read(mixed)[1].text == note)
+        precondition(!AnalysisJob.korean("") && !AnalysisJob.korean("123") && !AnalysisJob.korean(english) && AnalysisJob.korean(note))
+
+        for (type,text,kind) in [("thinking",english,"생각"),("thinking",note,"진행 설명"),("text",#"{"details":["#,"응답"),("text","검토를 마쳤습니다.\n{\"details\":[","응답")] {
+            precondition(read(block(type,text,open:true)).map { [$0.kind,"\($0.live)"] } == [[kind,"true"]] && read(block(type,text)).map(\.live) == [false])
+        }
+        let start = line(["type":"system","subtype":"init","cwd":"/w"]), write = call("Write",["file_path":"/w/src/a.js","content":"x"])
+        precondition(read([start,write]).map(\.live) == [true] && read([start,write,result]).map(\.live) == [false])
+        for error in [false,true] { precondition(read([start,write,reply(error:error)]).map(\.live) == [false]) }
+        for (input,title) in [(#"{"file_pa"#,""),(#"{"file_path":"/w/src/a"#,""),(#"{"file_path":"/w/src/a.js","content":"\"file_path\":\"b"#,"src/a.js")] {
+            precondition(read([start] + typing("Write",input)) == [AnalysisJob.Event(kind:"작성",title:title,live:true)])
+        }
+        precondition(read(typing("Grep",#"{"pattern":"a\"b","pa"#)) == [AnalysisJob.Event(kind:"검색",title:"a\"b",live:true)] && read(typing("TaskUpdate","{")) == [AnalysisJob.Event(kind:"할 일",title:"목록 갱신",live:true)])
+        precondition(read([start] + typing("Write","{") + [write]).map(\.title) == ["src/a.js"] && read(typing("Write","{") + block("thinking","",open:true)).isEmpty && read(typing("Write","{") + [result]).isEmpty)
+
+        for size in [7,1000] {
+            var reader = EventReader(cli:"Claude Code")
+            for at in stride(from:0,to:bytes.count,by:size) { reader.read(Data(bytes[at..<min(at+size,bytes.count)])) }
+            precondition(reader.events == AnalysisJob.events(cli:"Claude Code",raw:all) && reader.events.last?.title == "한글.js")
+        }
+        let agent = Analyst(account:UUID(),cli:"Claude Code",model:"gw/opus-5.6",effort:"XHigh",server:"",api:false), job = AnalysisJob(agent:agent)
+        try FileManager.default.createDirectory(at:job.directory,withIntermediateDirectories:false)
+        defer { try? FileManager.default.removeItem(at:job.directory) }
+        try MainActor.assumeIsolated {
+            precondition(job.events().isEmpty)
+            let first = Data(mixed.joined(separator:"\n").utf8), output = job.file("stdout")
+            try first.prefix(first.count-20).write(to:output); precondition(job.events() == read(Array(mixed.dropLast())))
+            let handle = try FileHandle(forWritingTo:output); try handle.seekToEnd(); try handle.write(contentsOf:first.suffix(20) + Data("\n".utf8)); try handle.close()
+            precondition(job.events() == read(mixed) && job.events() == read(mixed))
+            try Data((block("text","다시 시작합니다.").joined(separator:"\n") + "\n").utf8).write(to:output); precondition(job.events().map(\.text) == ["다시 시작합니다."])
+        }
+        // result.txt에는 원문을 그대로 저장하고, 결과를 반영할 때 JSON과 설명을 나눈다.
+        let full = " 검토를 마쳤습니다.\n{\"a\":1}\n"; try job.unpack(line(["type":"result","is_error":false,"result":full]))
+        let saved = try String(contentsOf:job.file("result.txt"),encoding:.utf8); precondition(saved == full)
+
+        let json = #"{"a":"{id}"}"#
+        for raw in [" \(json)\n","검토를 마쳤습니다.\n\n\(json)","```json\n\(json)\n```","`/loans/{id}/return`을 확인했습니다. \(json) 이상입니다."] { precondition(AnalysisJob.answer(raw) == json,raw) }
+        for raw in ["","확인했습니다.","/loans/{id}를 확인했습니다.",#"{"a":"#,"[1]"] { precondition(AnalysisJob.answer(" \(raw)\n") == raw && AnalysisJob.remark(" \(raw)\n") == nil,raw) }
+        let wordy = String(repeating:"가",count:301)
+        for (raw,remark) in [(" \(json)\n",nil),("```json\n\(json)\n```",nil),("```\n\(json)\n```\n",nil),("검토를 마쳤습니다.\n\n```json\n\(json)\n```\n 이상입니다.\n","검토를 마쳤습니다. 이상입니다."),
+            ("`/loans/{id}/return`을 확인했습니다. \(json) 이상입니다.","`/loans/{id}/return`을 확인했습니다. 이상입니다."),("\(wordy)\n\(json)",String(wordy.dropLast()))] as [(String,String?)] { precondition(AnalysisJob.remark(raw) == remark,raw) }
+
+        let work = [(id:"FR-01-01",name:"도서 등록"),(id:"FR-02-01",name:"도서 대출"),(id:"FR-03-01",name:"도서 반납"),(id:"FR-04-01",name:"연체 알림")]
+        let half = #"{"details":[{"fr":"FR-01-01","function":"a"},{"fr":"FR-01-01"},{"fr":"FR-02-01","calls":["\"fr\":\"FR-03-01\""],"name":"b"},{"fr":"FR-0"#
+        precondition(AnalysisJob.writing(#"{"details":[{"fr":"FR-0"#,work:work) == "결과를 작성하고 있습니다." && AnalysisJob.writing(half,work:work) == "‘도서 대출’ 작성 중 · 2/4")
+        precondition(AnalysisJob.writing(half,work:Array(work.suffix(2))) == "‘FR-02-01’ 작성 중 · 2/2" && AnalysisJob.writing(#"{"summary":"s","requirements":[{"name":"도서 \"대출\"","detail":"d"},{"name":"반"#,work:[]) == "‘도서 \"대출\"’ 작성 중")
+
+        typealias Event = AnalysisJob.Event
+        let board = Event(kind:"할 일",title:"1 / 3 완료",text:"완료 · 등록\n진행 중 · 대출 설계\n대기 · 반납"), talk = Event(kind:"진행 설명",title:"",text:"확인했습니다.\n\n이어서 봅니다.")
+        let reading = Event(kind:"파일 읽기",title:"a.js",live:true), thinking = Event(kind:"생각",title:"",text:"추론하고 있습니다.",live:true), idle = Event(kind:"할 일",title:"3 / 3 완료",text:"완료 · 등록")
+        for (events,text) in [([board,talk,Event(kind:"응답",title:"",text:half,live:true)],"‘도서 대출’ 작성 중 · 2/4"),([board,Event(kind:"응답",title:"",text:"{}")],"작성한 결과를 확인하고 있습니다."),
+            ([board,talk,reading],"대출 설계"),([idle,talk,reading],"확인했습니다. 이어서 봅니다."),([idle,reading],"파일 읽기 · a.js"),([thinking],"추론하고 있습니다."),([idle],nil),([],nil)] as [([Event],String?)] {
+            precondition(AnalysisJob.now(events,work:work) == text,text ?? "nil")
+        }
+        for (seconds,text) in [(-5,"0초"),(34,"34초"),(180,"3분"),(192,"3분 12초"),(3600,"1시간"),(3659,"1시간"),(3720,"1시간 2분")] { precondition(AnalysisJob.elapsed(seconds) == text,text) }
+
+        precondition(agent.summary == "Opus 5.6 · 추론 강도 매우 높음" && agent.label == "Claude Code · Opus 5.6 · XHigh")
+        precondition(Analyst(account:UUID(),cli:"Claude Code",model:"claude-opus-5-6",effort:"XHigh",server:"",api:true).summary == "Opus 5.6 · 추론 강도 매우 높음")
+        precondition((efforts + ["Ultra"]).map { Analyst(account:UUID(),cli:"Codex",model:"m",effort:$0,server:"",api:true).summary } == ["최소","낮음","보통","높음","매우 높음","최대","Ultra"].map { "m · 추론 강도 " + $0 })
+        for files in [true,false] {
+            for todo in [true,false] {
+                let guide = AnalysisJob.guide(files:files,todo:todo)
+                precondition(guide.hasPrefix("\n\n여기까지가 요청과 자료입니다. 다음은 작업 방법입니다.\n모든 답변과 설명은 한국어로 작성하세요.") && guide.contains("인용하는 구절은 번역하지 말고"))
+                precondition(guide.contains("사용자가 진행 상황을 실시간으로 봅니다.") == (files || todo) && guide.hasSuffix("설명 없이 요청한 JSON만 출력하세요.") == (files || todo))
+            }
+        }
     }
 }
 #endif
@@ -725,6 +820,8 @@ struct Analyst: Codable, Equatable {
     let cli, model, effort, server: String
     let api: Bool
     var label: String { "\(cli) · \(modelLabel(model)) · \(effort)" }
+    /// 화면에 표시하는 이름. label은 저장된 기록과 사용량 집계에 쓰므로 그대로 둔다.
+    var summary: String { "\(versionedName(model) ?? modelLabel(model)) · 추론 강도 " + (["Minimal":"최소","Low":"낮음","Medium":"보통","High":"높음","XHigh":"매우 높음","Max":"최대"][effort] ?? effort) }
     static func current(_ stage:Int = 0) -> Analyst? {
         guard let data = UserDefaults.standard.data(forKey:Settings.storage),
               let config = try? JSONDecoder().decode(Settings.self,from:data), config.rows.indices.contains(stage) else { return nil }

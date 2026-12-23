@@ -14,6 +14,12 @@ struct AnalysisJob: Codable, Identifiable {
     var owner = getpid()
     /// 에이전트 방식(Claude Code): 작업 공간 루트, 파일 수정 허용 여부, 작업 전 작업 공간 스냅샷(Git tree).
     var root:String?, writes:Bool?, snapshot:String?
+    /// 소스 폴더 없이 실행하는 Claude Code 작업에 할 일 목록 도구만 허용하는지.
+    var todo:Bool?
+    var tools:String {
+        guard agent.cli == "Claude Code" else { return "" }
+        guard root != nil else { return todo == true ? "TaskCreate,TaskUpdate" : "" }
+    }
     func file(_ name:String) -> URL { directory.appendingPathComponent(name) }
     func cancel() { try? Data().write(to:file("cancel")) }
     static let minutesKey = "orch.env.agentMinutes"
@@ -22,7 +28,58 @@ struct AnalysisJob: Codable, Identifiable {
         if let whole = object(raw), whole["type"] as? String ?? "result" == "result" { return whole }
         return raw.split(separator:"\n").reversed().lazy.compactMap { object(String($0)) }.first { $0["type"] as? String == "result" }
     }
+    static func events(cli:String,raw:String) -> [Event] { var reader = EventReader(cli:cli); reader.read(Data((raw + "\n").utf8)); return reader.events }
+    static let unsummarized = "추론 요약이 제공되지 않았습니다."
+    /// 추론 요약은 항상 영어로 오고 진행 설명은 한국어로 요청하는데 둘을 구분하는 표식이 없어서 한글의 비중으로 구분한다. 한국어 문장에 긴 경로가 섞이거나 영어 문장에 한국어 단어가 섞여도 바뀌지 않는다.
+    static func korean(_ text:String) -> Bool {
+        var hangul = 0, latin = 0
+        for c in text.unicodeScalars {
+            switch c { case "가"..."힣": hangul += 1; case "a"..."z","A"..."Z": latin += 1; default: break }
         }
+        return hangul > 0 && hangul * 5 > latin
+    }
+    /// 응답에서 JSON이 시작하는 위치. 설명에 나오는 {id} 같은 경로 변수와 구분하려고 줄의 첫 글자이거나 바로 뒤에 따옴표가 오는 중괄호만 찾는다.
+    static let jsonStart = #"(?m)^\s*\{|\{""#
+    /// 마지막 메시지에서 요청한 JSON만 꺼낸다. 설명이나 코드 블록이 함께 와도 객체 하나로 해석되면 그것만 쓰고, 아니면 원문을 그대로 둔다.
+    static func answer(_ raw:String) -> String {
+        let text = raw.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard object(text) == nil, let start = text.range(of:jsonStart,options:.regularExpression)?.lowerBound, let end = text.lastIndex(of:"}"), start < end else { return text }
+        let part = text[start...end].trimmingCharacters(in:.whitespacesAndNewlines)
+        return object(part) == nil ? text : part
+    }
+    /// 결과 JSON과 함께 온 설명. 기록에 한 줄로 남기므로 코드 블록 표시와 줄바꿈을 빼고 앞의 300자만 쓴다.
+    static func remark(_ raw:String) -> String? {
+        let rest = raw.replacingOccurrences(of:answer(raw),with:"\n").replacingOccurrences(of:"```(?:json)?",with:"\n",options:.regularExpression)
+        let text = rest.split(whereSeparator:\.isNewline).map { $0.trimmingCharacters(in:.whitespaces) }.filter { !$0.isEmpty }.joined(separator:" ")
+        return text.isEmpty ? nil : String(text.prefix(300))
+    }
+    /// 작성 중인 JSON에서 이미 완성된 문자열 값을 나온 순서대로 찾는다. keys는 정규식이다.
+    static func values(_ keys:String,_ partial:String) -> [String] {
+        guard let pattern = try? NSRegularExpression(pattern:#""(?:\#(keys))"\s*:\s*("[^"\\]*+(?:\\.[^"\\]*+)*+")"#) else { return [] }
+        let text = partial as NSString
+        return pattern.matches(in:partial,range:NSRange(location:0,length:text.length)).compactMap { (try? JSONSerialization.jsonObject(with:Data(text.substring(with:$0.range(at:1)).utf8),options:.fragmentsAllowed)) as? String }
+    }
+    /// 작성 중인 JSON에서 지금 쓰는 항목을 찾는다. work는 이 단계에서 작성할 요구사항이고, 요구사항 분석에서는 비어 있다.
+    static func writing(_ partial:String,work:[(id:String,name:String)]) -> String {
+        let ids = values("fr",partial)
+        if !work.isEmpty, let id = ids.last { return "‘\(work.first { $0.id == id }?.name ?? id)’ 작성 중 · \(Set(ids).count)/\(work.count)" }
+        return values("name",partial).last.map { "‘\($0)’ 작성 중" } ?? "결과를 작성하고 있습니다."
+    }
+    static func now(_ events:[Event],work:[(id:String,name:String)]) -> String? {
+        guard let last = events.last else { return nil }
+        if last.kind == "응답" { return last.live ? writing(last.text,work:work) : "작성한 결과를 확인하고 있습니다." }
+        func line(_ text:String) -> String { text.split(whereSeparator:\.isNewline).joined(separator:" ") }
+        let doing = "진행 중 · "
+        if let task = events.filter({ $0.kind == "할 일" }).flatMap({ $0.text.components(separatedBy:"\n") }).first(where:{ $0.hasPrefix(doing) }) { return String(task.dropFirst(doing.count)) }
+        if let note = events.last(where:{ $0.kind == "진행 설명" }) { return line(note.text) }
+        guard last.live else { return nil }
+        return last.kind == "생각" ? line(last.text) : last.title.isEmpty ? last.kind : last.kind + " · " + last.title
+    }
+    /// "34초", "3분 12초", "1시간 2분"
+    static func elapsed(_ seconds:Int) -> String {
+        let s = max(0,seconds), minutes = s / 60 % 60
+        if s >= 3600 { return "\(s / 3600)시간" + (minutes > 0 ? " \(minutes)분" : "") }
+        return s < 60 ? "\(s)초" : "\(minutes)분" + (s % 60 > 0 ? " \(s % 60)초" : "")
     }
     func touched() -> [String] {
         var calls:[(id:String,path:String)] = [], failed = Set<String>()
@@ -35,6 +92,100 @@ struct AnalysisJob: Codable, Identifiable {
         }
         return calls.filter { !failed.contains($0.id) }.map(\.path)
     }
+    @MainActor private static var readers:[UUID:(reader:EventReader,offset:UInt64)] = [:]
+    /// 화면이 1초마다 부르므로 지난번에 읽은 위치 뒤만 읽는다.
+    @MainActor func events() -> [Event] {
+        defer { try? output.close() }
+        if let size = try? output.seekToEnd(), size < offset { reader = EventReader(cli:agent.cli); offset = 0 }
+        if (try? output.seek(toOffset:offset)) != nil, let data = try? output.readToEnd() { reader.read(data); offset += UInt64(data.count) }
+    }
+}
+
+/// 에이전트의 stdout을 이어서 읽어 화면에 쌓을 항목으로 바꾼다. 마지막 줄이 중간에서 잘려 있으면 보관했다가 다음에 이어 붙인다.
+struct EventReader {
+    typealias Event = AnalysisJob.Event
+    let cli:String
+    private var rest = Data(), out:[Event] = [], current:Int?, calls:[String:Int] = [:], cwd = "", pending:(name:String,input:String)?
+    private var asks:[String:[String:Any]] = [:], tasks:[(id:String,subject:String,status:String)] = [], board:Int?
+    init(cli:String) { self.cli = cli }
+    mutating func read(_ data:Data) {
+        rest += data
+        guard let end = rest.lastIndex(of:10) else { return }
+        for line in rest[..<end].split(separator:10) { if let o = (try? JSONSerialization.jsonObject(with:line)) as? [String:Any] { add(o) } }
+        rest = Data(rest[(end+1)...])
+    }
+    private func relative(_ path:String) -> String { !cwd.isEmpty && path.hasPrefix(cwd + "/") ? String(path.dropFirst(cwd.count + 1)) : path }
+    private func clip(_ text:String,lines:Int = .max) -> String {
+    }
+    private mutating func add(_ o:[String:Any]) {
+        if cli == "Claude Code", let e = o["event"] as? [String:Any] {
+            if e["type"] as? String == "content_block_start" {
+                if let n = current { out[n].live = false }
+                current = nil; pending = nil
+                let block = e["content_block"] as? [String:Any], type = block?["type"] as? String ?? ""
+                if let kind = ["thinking":"생각","text":"응답"][type] { current = out.count; out.append(Event(kind:kind,title:"",live:true)) }
+                else if type == "tool_use", let name = block?["name"] as? String, Self.kinds[name] != nil { pending = (name,"") }
+            }
+            else if e["type"] as? String == "content_block_delta", let d = e["delta"] as? [String:Any] {
+                if let n = current { out[n].text += (d["text"] ?? d["thinking"]) as? String ?? ""; out[n].tokens += d["estimated_tokens"] as? Int ?? 0 }
+                pending?.input += d["partial_json"] as? String ?? ""
+            }
+            else if e["type"] as? String == "content_block_stop", let n = current { out[n].live = false; current = nil }
+        } else if cli == "Claude Code", let content = (o["message"] as? [String:Any])?["content"] as? [[String:Any]] {
+            for c in content {
+                if o["type"] as? String == "assistant", c["type"] as? String == "tool_use" {
+                    pending = nil
+                    let input = c["input"] as? [String:Any] ?? [:], name = c["name"] as? String ?? "", kind = Self.kinds[name] ?? ""
+                    func value(_ key:String) -> String { input[key] as? String ?? "" }
+                    let scope = value("path").isEmpty ? "" : " · " + relative(value("path"))
+                    let item:Event? = switch name {
+                    case "Glob","Grep": Event(kind:kind,title:value("pattern") + scope,live:true)
+                    case "Read": Event(kind:kind,title:relative(value("file_path")),live:true)
+                    case "Edit": Event(kind:kind,title:relative(value("file_path")),text:clip(value("old_string")),detail:clip(value("new_string")),live:true)
+                    case "Write": Event(kind:kind,title:relative(value("file_path")),text:clip(value("content")),live:true)
+                    default: nil
+                    }
+                    if let item { calls[c["id"] as? String ?? ""] = out.count; out.append(item) }
+                    else if kind == "할 일" { asks[c["id"] as? String ?? ""] = input }
+                } else if o["type"] as? String == "user", c["type"] as? String == "tool_result", let n = calls[c["tool_use_id"] as? String ?? ""] {
+                    let text = c["content"] as? String ?? ((c["content"] as? [[String:Any]])?.compactMap { $0["text"] as? String }.joined(separator:"\n") ?? "")
+                    out[n].live = false
+                    else if ["파일 찾기","검색","파일 읽기"].contains(out[n].kind) { out[n].text = clip(text,lines:12) }
+                } else if o["type"] as? String == "user", let input = asks[c["tool_use_id"] as? String ?? ""], c["is_error"] as? Bool != true, let result = o["tool_use_result"] as? [String:Any] {
+                    // 없는 할 일을 고치려 한 호출은 is_error 없이 success만 false로 온다.
+                    if let task = result["task"] as? [String:Any], let id = task["id"] as? String {
+                        if board == nil { board = out.count; out.append(Event(kind:"할 일",title:"")) }
+                        tasks.append((id,input["subject"] as? String ?? "","pending"))
+                    } else if result["success"] as? Bool != false, let n = tasks.firstIndex(where:{ $0.id == input["taskId"] as? String }) {
+                        tasks[n].subject = input["subject"] as? String ?? tasks[n].subject
+                        tasks[n].status = input["status"] as? String ?? tasks[n].status
+                    }
+                }
+            }
+        else if cli == "Claude Code", o["type"] as? String == "system", o["subtype"] as? String == "init" { cwd = o["cwd"] as? String ?? "" }
+        else if cli == "Codex", o["type"] as? String == "item.completed", let item = o["item"] as? [String:Any], let t = item["text"] as? String, let k = ["reasoning":"생각","agent_message":"응답"][item["type"] as? String ?? ""] { out.append(Event(kind:k,title:"",text:t)) }
+    }
+    /// 지금까지 읽은 항목. 할 일 목록은 카드 하나로 모으고, 도구 입력을 작성하는 동안에는 그 도구를 맨 끝에 붙인다.
+    var events:[Event] {
+        var list = out
+        let tasks = tasks.filter { $0.status != "deleted" }
+        if let board, !tasks.isEmpty {
+            list[board].title = "\(tasks.count { $0.status == "completed" }) / \(tasks.count) 완료"
+            list[board].text = tasks.map { (["completed":"완료","in_progress":"진행 중"][$0.status] ?? "대기") + " · " + $0.subject }.joined(separator:"\n")
+        }
+        return list.compactMap { item in
+            var e = item
+            guard ["생각","응답"].contains(e.kind) else { return e.live || !e.text.isEmpty || !e.title.isEmpty ? e : nil }
+            if e.text.isEmpty {
+                // 추론 요약은 추론이 끝날 무렵에 오고, 그 전에는 새로 추론한 토큰 수만 온다. 요약이 끝까지 오지 않을 수도 있다.
+                guard e.tokens > 0 else { return nil }
+                e.text = e.live ? "추론하고 있습니다. 지금까지 약 \(e.tokens)토큰을 추론했습니다." : AnalysisJob.unsummarized
+            } else if e.kind == "생각" ? AnalysisJob.korean(e.text) : note(e.text) { e.kind = "진행 설명" }
+            return e
+        }
+    }
+    /// 응답 가운데 결과 JSON이 아닌 문장. 작성 중인 JSON은 해석되지 않으므로 JSON이 시작됐는지로 구분한다.
+    private func note(_ text:String) -> Bool { !text.drop(while:\.isWhitespace).hasPrefix("```") && text.range(of:AnalysisJob.jsonStart,options:.regularExpression) == nil }
 }
 
 actor AgentPanes {
@@ -113,6 +264,7 @@ extension AnalysisJob {
         #endif
         let task = Process()
         task.executableURL = URL(fileURLWithPath:command.executable); task.arguments = command.arguments
+        task.environment = command.environment; task.currentDirectoryURL = tools.isEmpty ? directory : root.map { URL(fileURLWithPath:$0) } ?? directory
         task.standardInput = try FileHandle(forReadingFrom:file("prompt"))
         #if PANE_CHECK
         let output = file("result.txt")
