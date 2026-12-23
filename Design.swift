@@ -114,7 +114,9 @@ extension Plan {
     var requestBlocks: [(String,String)] {
         if let json = APIResponse.pretty(input) {
             // {"path":{…},"query":{…},"body":…}처럼 위치별로 묶은 예시는 위치마다 나눈다.
+            let titles = [("path","경로 매개변수"),("query","쿼리 매개변수"),("headers","요청 헤더"),("header","요청 헤더"),("body","요청 본문")]
             guard let object = (try? JSONSerialization.jsonObject(with:Data(input.utf8))) as? [String:Any], !object.isEmpty,
+                  object.allSatisfy({ k,v in k == "body" ? object.count > 1 : titles.contains { $0.0 == k } && v is [String:Any] }), object["header"] == nil || headed(object) else { return [("요청 본문",json)] }
             return titles.compactMap { k,title in
                 guard let v = object[k], let data = try? JSONSerialization.data(withJSONObject:v,options:[.prettyPrinted,.sortedKeys,.fragmentsAllowed]) else { return nil }
                 return (title,String(decoding:data,as:UTF8.self))
@@ -136,6 +138,14 @@ extension Plan {
         }
         return blocks
     }
+    /// 예시의 header가 요청 헤더인지 확인한다. 본문에 header라는 필드가 있을 수 있으므로 다른 위치가 함께 있거나, 본문이 없는 메서드이거나, 파라미터 설명의 위치가 예시와 맞을 때만 헤더로 본다.
+    private func headed(_ object:[String:Any]) -> Bool {
+        func root(_ item:APIParam) -> String { item.key.components(separatedBy:".")[0].lowercased() }
+        let described = params ?? []
+        if described.contains(where:{ root($0) == "header" && $0.place == "body" }) { return false }
+        if ["path","query","headers"].contains(where:{ object[$0] != nil }) || ["GET ","HEAD "].contains(where:{ endpoint.uppercased().hasPrefix($0) }) { return true }
+        return described.contains { item in (object[item.place] as? [String:Any])?.keys.contains { $0.lowercased() == root(item) } == true }
+    }
     /// 본문만 있는 예시를 {"body":{…}}로 감싼 경우 안쪽이 실제 본문입니다. body라는 필드를 설명한 API는 그대로 둡니다.
     var unwrapped: Plan {
         guard params?.contains(where:{ $0.key.components(separatedBy:".")[0] == "body" }) != true, let object = (try? JSONSerialization.jsonObject(with:Data(input.utf8))) as? [String:Any], object.count == 1,
@@ -147,10 +157,12 @@ extension Plan {
         let blocks = unwrapped.requestBlocks, described = params ?? []
         // 위치별로 묶지 않은 예시는 위치를 알 수 없으므로 이름만 비교한다.
         let located = blocks.count > 1 || blocks.first?.0 != "요청 본문"
+        var headers = Set<String>()   // headers와 header에 같은 이름이 있어도 한 번만 넣는다.
         return described + blocks.flatMap { title,text -> [APIParam] in
             guard let location = ["경로 매개변수":"path","쿼리 매개변수":"query","요청 헤더":"header","요청 본문":"body"][title] else { return [] }
             // 위치를 알 수 없으면 비워 둔다. {"body":{…}}로 감싼 예시는 본문이 확실하다.
             return exampleParams(try? JSONSerialization.jsonObject(with:Data(text.utf8)),location:located || unwrapped.input != input ? location : nil)
+        }.filter { item in (item.place != "header" || headers.insert(item.key).inserted) && !described.contains { $0.key == item.key && (!located || $0.place == item.place) } }
     }
     /// 설명 템플릿의 값이 하나라도 있는 설계인지 확인합니다. 없으면 버전 비교와 내보낸 문서가 예전과 같아야 합니다.
     var templated: Bool {

@@ -363,6 +363,7 @@ extension Feature {
         guard !rows.isEmpty else { return Spec(text:[:],shape:[]) }
         // APIParam.place는 알 수 없는 위치를 body로 돌려주므로 위치를 아는 필드에만 붙인다.
         func place(_ item:APIParam) -> String { item.location?.lowercased().hasPrefix(item.place) == true ? item.place + " " : "" }
+        var text = [String:String](), written = [String:Set<String>](), shape = Set<String>()
         for p in rows {
             var lines = [p.summary,p.caution.map { "주의: " + $0 },"인증: " + p.auth,"요청: " + p.input].compactMap { $0 } + p.parameters.map { "요청 필드 " + place($0) + $0.line }
             // 설명과 예시 값은 다시 설계할 때마다 달라지므로 비교하는 shape에는 이름만 넣는다.
@@ -375,6 +376,9 @@ extension Feature {
                 let rest = (object?.fields ?? []).map(\.key).filter { key in !names.contains { $0 == key || $0.hasSuffix("." + key) } }
                 shape.formUnion(["\(p.endpoint) \(r.status)"] + (names + rest).map { "\(p.endpoint) \(r.status) \($0)" })
             }
+            // 같은 endpoint를 쓰는 요구사항마다 되풀이되는 줄은 처음 한 번만 넣는다. 응답의 줄에는 모두 상태 코드가 있어서 앞의 줄이 빠져도 다른 상태로 읽히지 않는다.
+            let new = lines.filter { written[p.endpoint,default:[]].insert($0).inserted }
+            text[p.endpoint] = [text[p.endpoint],new.joined(separator:"\n").nonEmpty].compactMap { $0 }.joined(separator:"\n\n")
         }
         for o in commonObjects { text["공통 객체 · " + o.name] = ([o.description].compactMap { $0 } + o.fields.map(\.line)).joined(separator:"\n") }
         text["공통 헤더"] = apiCommon?.headers; text["API 버전"] = apiCommon?.version
@@ -440,6 +444,21 @@ extension [Feature] {
         guard f.step > 0 else { return nil }
         let changed = changedAPIs(for:f), given = f.part?.apis ?? [:]
         if !changed.isEmpty { return changed.names + "의 API가 바뀌어 자동 승인을 멈췄습니다. 위의 안내에서 설계를 유지하거나 다시 설계해 주세요." }
+        if !reviewing.isEmpty { return reviewing.names + "의 API를 다시 검토하고 있어 자동 승인을 멈췄습니다." }
+        return missingAPIs(for:f) == nil ? nil : "기다리는 API를 만드는 태스크가 없어 자동 승인을 멈췄습니다. 위의 안내를 확인해 주세요. 이대로 진행하려면 직접 승인해 주세요."
+    }
+    /// 1단계의 설계가 기다리지만 만드는 태스크가 없는 API와, 그 API를 요구사항으로 추가할 수 있는 상대 태스크. 상대가 삭제되었으면 peers가 비어 있다. 안내할 것이 없으면 nil이다.
+    /// 상대가 모두 승인되기 전에는 기다리면 되고, 상대의 API가 바뀌었으면 changedAPIs가 안내한다. 설계를 유지하기로 했으면(seen) 이미 확인한 것으로 본다.
+    func missingAPIs(for f:Feature) -> (apis:[String],peers:[Feature])? {
+        guard let part = f.part, f.step == 1, (f.designLevel ?? 0) >= 1, part.seen?.isEmpty != false else { return nil }
+        let apis = f.awaitedAPIs.map(\.api).reduce(into:[String]()) { if !$0.contains($1) { $0.append($1) } }
+    }
+    /// missingAPIs의 안내 문구. 에이전트가 적은 API의 이름에 상대 태스크의 이름이 들어 있으므로 다음 할 일에는 이름을 다시 적지 않는다.
+    func missingNotice(_ f:Feature) -> String? {
+        missingAPIs(for:f).map { apis,peers in
+            "기다리는 API를 만드는 태스크가 없습니다.\n기다리는 API: \(apis.joined(separator:", "))\n" + (peers.isEmpty ? "필요한 API의 위치나 대신할 방법을 수정 요청에 적어 이 태스크의 설계를 다시 해 주세요."
+                : "상대 태스크에 요구사항으로 추가하거나, 이미 있는 API이면 그 위치를 수정 요청에 적어 이 태스크의 설계를 다시 해 주세요.")
+        }
     }
     func changedAPIs(for f:Feature) -> [Feature] {
             // 설계를 유지한 뒤에 상대의 명세가 설계할 때 받은 명세로 돌아오면 설계와 맞으므로 안내하지 않는다.
@@ -564,6 +583,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         try checkWaiting(); print("API 대기와 명세 전달 확인 완료")
         try checkNoAPI(); print("API가 없는 태스크 확인 완료")
         try checkChanges(); print("API 변경 안내와 분리된 태스크 확인 완료")
+        try checkSpec(); try checkMissing(); print("되풀이되는 명세의 줄, 만드는 태스크가 없는 API의 안내 확인 완료")
         checkRemoval(); print("삭제할 수 있는 조건과 삭제한 뒤의 화면, 확인 문구 확인 완료")
         try checkUnits(); print("태스크를 부르는 말과 승인 단계 설정 확인 완료")
     }
@@ -1220,6 +1240,8 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         try receive(&moved); precondition(changed(moved).isEmpty); moved[s].edits?[0]?.input = #"{"path":{"bookId":"1"},"body":{"on":true}}"#; precondition(changed(moved) == [s])
         func fields(_ input:String,_ params:[APIParam]? = nil) -> [String] { var f = items[s]; f.edits?[0]?.input = input; f.edits?[0]?.params = params; return f.apiSpec.shape.filter { $0.contains(" 요청 ") }.map { String($0.dropFirst("GET /books 요청 ".count)) } }
         precondition(fields(#"{"on":true}"#) == ["on"] && fields(#"{"body":{"on":true}}"#) == ["body on"] && fields("{}",[APIParam(name:"on"),APIParam(name:"sid",location:"cookie"),APIParam(name:"X-Id",location:"Headers")]) == ["header X-Id","on","sid"])
+        precondition(fields(#"{"path":{"id":"1"},"query":{"date":"d"},"header":{"X-Id":"a"}}"#) == ["header X-Id","path id","query date"] && fields(#"{"header":{"title":"a"},"content":"b"}"#) == ["content","header","header.title"])   // 명세에 header라는 필드가 생기지 않는다.
+        precondition(fields(#"{"header":{"title":"a"},"body":{"text":"b"}}"#,[APIParam(name:"header.title",location:"body")]) == ["body","body header.title","body.text","header"])   // 본문에 있는 header 필드는 그대로이다.
         var words = items; try redo(&words,"id","다른 설명과 다른 예시"); precondition(changed(words).isEmpty && words[s].apiSpec.text != spec.text && words[s].apiSpec.shape == spec.shape && approves(words,ui))
         for edit in [{ $0.endpoint = "GET /books/list" },{ $0.input = #"{"path":{"bookId":"1"},"body":{"on":true,"at":1}}"# },{ $0.customResponses?[1].status = 409 },{ $0.customResponses?[0].body = #"{"items":[],"total":1}"# }] as [(inout Plan) -> Void] {
             var list = items; edit(&list[s].edits![0]!); precondition(changed(list) == [s] && !approves(list,ui))
@@ -1267,6 +1289,63 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         // 보류한 요구사항과 추가한 요구사항으로 만든 태스크도 같은 방법으로 추가된다.
         var source = waiting; source[s].amendments = ["필터"]; source[s].proposal = Amendment(added:[Requirement("필터","필터",references:["필터"],Scenario("a","b","c"))],decisions:[[]],modified:[:])
         source.adopt(source[s].applyAmendment(number:9).added!); precondition(source[u].part?.needs?.suffix(2).allSatisfy { $0.workID == source[3].workID } == true)
+    }
+
+    static func checkSpec() throws {
+        // 같은 endpoint를 쓰는 요구사항이 여럿이어도 같은 줄은 한 번만 있고, 요구사항마다 다른 줄은 처음 나온 순서로 남는다.
+        let id = UUID(), path = "PUT /books/{bookId}", words = "도서를 신청합니다."; var one = piece(id,"backend"), four = piece(id,"backend",4)
+        try one.acceptDesign(design(one,[path]),stage:1); try four.acceptDesign(design(four,Array(repeating:path,count:4)),stage:1); let single = one.apiSpec
+        precondition(four.plans.count == 4 && four.apiSpec == single && single.text[path]!.hasPrefix("\(words)\n주의: \(words)\n인증: \(words)\n요청: {") && single.text[path]!.components(separatedBy:"\n응답: ").count == 3)
+        four.edits?[1]?.summary = "두 번째 설명"; four.edits?[2]?.caution = "세 번째 주의"
+        precondition(four.apiSpec.text[path] == single.text[path]! + "\n\n두 번째 설명\n\n주의: 세 번째 주의" && four.apiSpec.shape == single.shape)
+        // 이름과 설명이 같은 응답 필드도 상태 코드가 다르면 남기고, 여러 줄로 적은 예시는 나누지 않는다. 응답의 줄은 모두 상태 코드로 시작한다.
+        let body = "{\n  \"code\" : \"A\"\n}"; four.edits?[3]?.customResponses?[1].fields = [APIParam(name:"items",type:"array",description:words)]; four.edits?[3]?.customResponses?[1].body = body
+        let text = four.apiSpec.text[path]!; precondition(text.contains("\n200 응답 필드 items(array): \(words)\n") && text.hasSuffix("\n\n응답: 404 · \(words) · \(body)\n404 응답 필드 items(array): \(words)"),text)
+        // 고치기 전에 받아 둔 명세에는 같은 줄이 되풀이되지만 비교하는 값은 같으므로 API가 바뀌었다고 안내하지 않는다.
+        var ui = piece(id,"frontend",uses:[one]); one.advance(); ui.part?.apis = [one.workID!:Spec(text:[path:Array(repeating:single.text[path]!,count:4).joined(separator:"\n\n")],shape:single.shape)]; ui.designLevel = 1
+        precondition(ui.part?.apis?[one.workID!] != one.apiSpec && [one,ui].changedAPIs(for:ui).isEmpty && [one,ui].pauseNotice(ui) == nil)
+    }
+
+    @MainActor static func checkMissing() throws {
+        func screen(_ items:[Feature],busy:[UUID] = []) -> Workspace { Workspace(tasks:Dictionary(uniqueKeysWithValues:busy.map { ($0,Task {}) }),items:items,stories:[],unread:[],vaultLink:nil,folders:[:]) }
+        func status(_ items:[Feature],busy:[UUID] = []) -> String { let w = screen(items,busy:busy), i = items.firstIndex { $0.title == "frontend" }!, state = w.workState(i); return state.rawValue + " / " + w.workStatus(i,state) }
+        let story = UUID(), role = "‘backend’의 역할 조회 API", server = piece(story,"backend"), batch = piece(story,"batch"), ui = piece(story,"frontend",3,uses:[server,batch]), s = server.workID!, b = batch.workID!, u = ui.workID!
+        func todo(_ items:[Feature]) -> [String] { screen(items).noticeStories.first { $0.id == u }!.todo.map { $0.id.replacingOccurrences(of:"\(u).",with:"") } }
+        var items = [server,batch,ui]
+        for (id,path) in [(s,"GET /books"),(b,"GET /reports")] { try items[id].acceptDesign(design(items[id],[path]),stage:1); items[id].advance() }
+
+        // 상대가 모두 승인됐는데 기다리는 API가 남아 있으면 이름을 한 번씩만 알리고, 요구사항을 추가할 상대를 돌려준다.
+        let found = items.missingAPIs(for:items[u])!, start = "기다리는 API를 만드는 태스크가 없습니다.\n기다리는 API: \(role), ‘batch’의 이력 API\n"
+        precondition(found.apis == [role,"‘batch’의 이력 API"] && found.peers.map(\.workID) == [s,b] && items.missingNotice(items[u]) == start + "상대 태스크에 요구사항으로 추가하거나, 이미 있는 API이면 그 위치를 수정 요청에 적어 이 태스크의 설계를 다시 해 주세요.")
+        precondition(items.missingAPIs(for:items[s]) == nil && items.missingNotice(items[s]) == nil)
+        // 자동 승인을 멈추고 확인이 필요하다고 표시한다. 직접 승인하면 다음 단계로 가고, 그 뒤에는 안내하지 않는다.
+        precondition(items.pauseNotice(items[u]) == "기다리는 API를 만드는 태스크가 없어 자동 승인을 멈췄습니다. 위의 안내를 확인해 주세요. 이대로 진행하려면 직접 승인해 주세요." && !approves(items,ui) && items[u].blocker == nil)
+        precondition(status(items) == "확인 필요 / API 확인" && status(items,busy:[u]) == "작업 중 / 작업 중" && todo(items) == ["problem.api.missing"])
+        var next = items; next[u].advance(); precondition(next[u].step == 2 && next.missingAPIs(for:next[u]) == nil && next.pauseNotice(next[u]) == nil && status(next) == "승인 대기 / 설계 전"); try next[u].acceptDesign(#"{"details":["# + (1...3).map { details.dropFirst(12).dropLast(2).replacingOccurrences(of:"FR-01",with:"FR-0\($0)") }.joined(separator:",") + "]}",stage:2); precondition(approves(next,ui) && todo(next).isEmpty)
+        // 자동으로 승인하는 단계도 승인을 멈춘 동안에는 수정을 요청할 수 있다.
+        var asked = items; asked[u].revise("GET /me를 사용하세요."); precondition(asked[u].revisions[1] == "GET /me를 사용하세요." && asked[u].designPrompt(1).contains("GET /me를 사용하세요."))
+        // 직접 승인하는 설정이면 승인을 요청하는 알림만 나간다.
+        var manual = items; manual[u].gates[1] = true; precondition(manual.missingNotice(manual[u]) != nil && status(manual) == "확인 필요 / API 확인" && todo(manual) == ["approval.1"]); manual[u].advance(); precondition(manual[u].step == 2)
+
+        // 조건이 하나라도 맞지 않으면 안내하지 않는다.
+        let edits: [(inout [Feature]) -> Void] = [{ $0[u].part = nil },{ $0[u].step = 0 },{ $0[u].designLevel = 0 },{ $0[s].goBack() },{ $0[b].goBack() },{ $0[b].edits?[0]?.endpoint = "GET /changed" },{ $0[u].part?.seen = [s:["GET /old"]] },
+            { list in for i in 0..<3 { list[u].edits?[i]?.noAPI?.waiting = nil } }]
+        for (i,edit) in edits.enumerated() { var list = items; edit(&list); precondition(list.missingAPIs(for:list[u]) == nil && list.missingNotice(list[u]) == nil && !todo(list).contains("problem.api.missing") && !status(list).hasSuffix("API 확인"),"\(i)") }
+        // 상대의 API가 바뀌었으면 그 안내만 나온다. 검토하는 중이면 검토가 끝나기를 기다린다.
+        var changed = items; edits[5](&changed); precondition(status(changed) == "확인 필요 / API 변경" && todo(changed) == ["problem.api"] && changed.pauseNotice(changed[u])?.hasPrefix("‘batch’의 API가 바뀌어") == true)
+        var review = items; edits[3](&review); precondition(review.pauseNotice(review[u]) == "‘backend’의 API를 다시 검토하고 있어 자동 승인을 멈췄습니다." && todo(review).isEmpty)
+        // 삭제된 상대는 빼고, 상대가 없으면 수정 요청만 안내한다.
+        var gone = items; gone.remove(at:0); precondition(gone.missingAPIs(for:gone[u])?.peers.map(\.workID) == [b]); gone.remove(at:0); var free = items; free[u].part?.needs = nil
+        for list in [gone,free] { precondition(list.missingAPIs(for:list[u])?.peers.isEmpty == true && list.missingNotice(list[u]) == start + "필요한 API의 위치나 대신할 방법을 수정 요청에 적어 이 태스크의 설계를 다시 해 주세요." && !approves(list,ui)) }
+
+        // 서로를 기다리는 두 태스크: 먼저 시작한 태스크에는 상대가 승인되기 전에도 후에도 이 안내가 나오지 않는다. 상대가 만든 API가 있으면 API 변경으로 안내한다.
+        var first = piece(story,"frontend"), second = piece(story,"backend",uses:[first]); first.part?.needs = [Need(workID:second.workID!,api:"역할 조회 API")]; first.part?.loose = [second.workID!]
+        var pair = [first,second]; let f = first.workID!, o = second.workID!; precondition(!pair.hold(f,stage:1) && pair.hold(o,stage:1))
+        for early in [false,true] {   // early는 먼저 시작한 태스크를 승인하기 전에 상대를 기다리지 않고 진행한 경우이다.
+            var list = pair; if early { list[o].part?.loose = [f]; list[o].part?.held = nil } else { list[f].advance(); precondition(list.released == [1] && !list.hold(o,stage:1)) }
+            try list[o].acceptDesign(design(second,["GET /me"]),job:deliver(list,o).job); precondition(list.missingAPIs(for:list[f]) == nil && list.missingAPIs(for:list[o]) == nil); list[o].advance()
+            precondition(list[o].step == 2 && list.missingAPIs(for:list[f]) == nil && list.missingAPIs(for:list[o]) == nil && list.changedAPIs(for:list[f]).map(\.workID) == [o] && status(list) == "확인 필요 / API 변경")
+        }
     }
 
     @MainActor static func checkScreens() throws {

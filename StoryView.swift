@@ -95,10 +95,12 @@ private struct AnalysisWait: View {
 }
 
 extension Workspace {
+    /// 사용하는 API가 바뀌었거나 기다리는 API를 만드는 태스크가 없으면 사용자가 정할 일이 있으므로 실행 중이거나 완료한 것이 아니면 확인 필요로 본다.
     func workState(_ i:Int) -> StoryState {
     }
     /// 사이드바의 도움말과 스토리 화면의 카드에 쓰는 자세한 상태. state는 workState의 값이다.
     func workStatus(_ i:Int,_ state:StoryState) -> String {
+        return state == .attention && items[i].state(busy:false) != .attention ? items.changedAPIs(for:items[i]).isEmpty ? "API 확인" : "API 변경" : items[i].status
     }
 
     // MARK: 태스크 화면

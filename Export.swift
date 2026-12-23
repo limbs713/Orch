@@ -692,6 +692,26 @@ extension String { var nonEmpty: String? { isEmpty ? nil : self } }
             precondition(blocks("{\"query\":{\"owner\":\"A\"}}").parameters.map { ($0.location ?? "") + "." + $0.name } == ["query.owner"])
             precondition(blocks("{\"path\":{\"id\":1},\"body\":{\"on\":true}}").requestBlocks.map(\.0) == ["경로 매개변수","요청 본문"])
             precondition(["{\"query\":\"글\"}","{\"query\":{},\"name\":1}","{\"body\":{\"a\":1}}","{}"].allSatisfy { blocks($0).requestBlocks.map(\.0) == ["요청 본문"] })
+            // 위치별로 묶은 예시의 header도 요청 헤더이다. 이미 저장된 설계도 위치별로 나누고, 위치의 이름은 파라미터가 되지 않는다.
+            func request(_ endpoint:String,_ input:String,_ params:[(String,String?)] = []) -> Plan { var p = blocks(input); p.endpoint = endpoint; p.params = params.isEmpty ? nil : params.map { APIParam(name:$0.0,location:$0.1) }; return p }
+            func titles(_ p:Plan) -> [String] { p.requestBlocks.map(\.0) }
+            let grouped = #"{"path":{"branchId":"p"},"query":{"date":"2026-12-23"},"header":{"X-Caller":"night-batch"}}"#, places = [("branchId","path"),("date","query"),("X-Caller","header")] as [(String,String?)]
+            for (endpoint,params) in [("GET /a",[]),("POST /a",[]),("GET /a",places)] {
+                let p = request(endpoint,grouped,params); precondition(titles(p) == ["경로 매개변수","쿼리 매개변수","요청 헤더"] && p.parameters.map { $0.place + "." + $0.name } == ["path.branchId","query.date","header.X-Caller"])
+            }
+            // 본문에 있는 header 필드는 헤더로 읽지 않는다. 예시만으로 알 수 없으면 메서드와 파라미터 설명으로 확인하고, 그래도 알 수 없으면 본문이다.
+            let message = #"{"header":{"title":"a"}}"#, both = #"{"header":{"X-Caller":"a"},"body":{"name":"b"}}"#, body = ["요청 본문"], head = ["요청 헤더"]
+            precondition(titles(request("POST /a",#"{"header":{"title":"a"},"content":"b"}"#)) == body && titles(request("GET /a",#"{"header":"글","query":{}}"#)) == body)
+            precondition(titles(request("POST /a",message)) == body && request("POST /a",message).parameters.map(\.name) == ["header","header.title"] && titles(request("POST /a",message,[("header.title","body")])) == body && titles(request("POST /a",message,[("title",nil)])) == body)
+            precondition(titles(request("GET /a",message)) == head && titles(request("POST /a",message,[("Title","header")])) == head && titles(request("GET /a",message,[("header.title","body")])) == body)
+            precondition(titles(request("POST /a",both)) == body && titles(request("POST /a",both,[("header.X-Caller","body"),("body.name","body")])) == body && titles(request("POST /a",both,[("name","body")])) == head + body && titles(request("POST /a",both,[("X-Caller","header")])) == head + body)
+            // headers의 동작은 그대로이고, 둘이 함께 있어도 값이 사라지지 않는다.
+            precondition(titles(request("POST /a",#"{"headers":{"A":"1"}}"#)) == head && titles(request("POST /a",#"{"headers":{"A":"1"},"body":{"b":1}}"#)) == head + body)
+            let twice = request("POST /a",#"{"headers":{"A":"v1","B":"v2"},"header":{"B":"v3","C":"v4"}}"#), values = twice.requestBlocks.map(\.1).joined()
+            precondition(titles(twice) == head + head && ["v1","v2","v3","v4"].allSatisfy { values.contains($0) } && twice.parameters.map { $0.place + "." + $0.name } == ["header.A","header.B","header.C"])
+            // 내보낸 문서에도 위치별로 적는다.
+            var kept = a; kept.edits?[0]?.input = grouped; kept.edits?[0]?.params = nil; precondition(FeatureDocuments(f:kept).files()["API_열람실-빈자리-보기.md"]!.contains("**요청 헤더**\n\n```json\n{\n  \"X-Caller\" : \"night-batch\"\n}\n```"))
+            kept.edits?[0]?.summary = "요약"; let listed = FeatureDocuments(f:kept).files()["API_열람실-빈자리-보기.md"]!; precondition(listed.contains("|X-Caller|header|string|") && !listed.contains("\n|header") && !listed.contains("\n|path|"))
             func tree(_ names:[String]) -> [String] { paramTree(names.map { APIParam(name:$0) }).map { "\($0.depth)\($0.label)" } }
             precondition(tree(["card.number","amount","card","card.owner.name","items[]","items[].id","x.y"]) == ["0amount","0card","1number","1owner.name","0items[]","1id","0x.y"])
             precondition(tree(["a","a","a.b"]) == ["0a","1b","0a"] && tree([]).isEmpty)

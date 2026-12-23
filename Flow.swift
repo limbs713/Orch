@@ -140,6 +140,7 @@ struct Feature: Codable {
         title = name; return true
     }
     mutating func revise(_ note: String) {
+        guard waiting || running else { return }   // 자동으로 승인하는 단계도 승인을 멈춘 동안 수정을 요청할 수 있다.
         revisions[step] = note
         history.append("\(stages[step]) · 수정 요청: \(note)")
 

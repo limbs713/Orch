@@ -62,6 +62,7 @@ struct NoticeStory: Equatable {
         // 사용자가 직접 중단한 것은 알리지 않는다. failSplit에서 저장하는 문구와 같아야 한다.
         let error = busy || story.splitError == "나누기를 중단했습니다." ? nil : story.splitError
     }
+    /// changed는 이 태스크를 설계한 뒤에 API가 바뀐 상대 태스크이고, missing은 이 태스크가 기다리지만 만드는 태스크가 없는 API이다.
         guard let id = f.workID else { return nil }
         // 요구사항 추가 분석은 현재 단계를 바꾸지 않으므로 실행 중으로 보지 않는다. 기준은 resumeAgent와 같다.
         let working = busy && !(f.pendingJob != nil && f.lastStage == 0 && f.step > 0)
@@ -78,6 +79,8 @@ struct NoticeStory: Equatable {
             add(.approval,0,"추가한 요구사항의 변경 내용을 검토해 주세요","\(stages[0]) · 추가 \(proposal.added.count)건, 수정 \(proposal.modified.count)건" + (holds > 0 ? ", 보류 결정 \(holds)건" : ""),request:"amendment")
         }
             if !changed.isEmpty { add(.problem,1,"사용하는 API가 바뀌었습니다",changed.names + "의 API가 바뀌었습니다. 설계를 유지할지 다시 설계할지 정해 주세요.",request:"api") }
+            // 직접 승인하는 설정이면 승인을 요청하는 알림이 나가므로 자동 승인을 멈춘 태스크만 알린다.
+            else if !missing.isEmpty && state == .waiting && f.running { add(.problem,1,"기다리는 API를 만드는 태스크가 없습니다","기다리는 API · " + brief(missing.joined(separator:", ")),request:"api.missing") }
             if state == .attention {
                 let message = f.analysisError ?? f.testError
             } else if f.step == 0 && f.ready && f.unansweredCount > 0 {
@@ -457,6 +460,15 @@ func noticeCheck() throws {
     assert(compare(watch(designed1,[backend]),watch(designed1,[backend])) == ([],[]) && compare(watch(designed1,[backend]),watch(designed1,[])) == ([],[api]) && compare(watch(designed1,[]),watch(designed1,[backend]),viewing:id).post.isEmpty)
     assert(watch(designed1,busy:true,[backend])[0].todo.isEmpty && watch(edited(designed1) { $0.step = 7; $0.complete() },[backend])[0].todo.isEmpty && NoticeStory(designed1,busy:false)?.todo.map(\.id) == ["\(id).approval.1"])
     assert(watch(edited(designed1) { $0.step = 1; $0.gates[1] = false },[backend])[0].todo.map(\.id) == [api])   // 자동 승인을 멈춘 태스크도 알린다.
+    // 기다리는 API를 만드는 태스크가 없으면 자동 승인을 멈춘 태스크만 알린다. 직접 승인하는 태스크는 승인을 요청하는 알림이, API가 바뀐 태스크는 그 알림이 대신한다.
+    let paused = edited(designed1) { $0.gates[1] = false }, none = "\(id).problem.api.missing"
+    func wait(_ f:Feature,busy:Bool = false,_ changed:[Feature] = [],_ missing:[String] = ["‘backend’의 역할 조회 API","‘backend’의 이력 API"]) -> [NoticeStory] { [NoticeStory(f,busy:busy,changed:changed,missing:missing)!] }
+    func ids(_ list:[NoticeStory]) -> [String] { list[0].todo.map(\.id) }
+    made = compare(wait(paused,[],[]),wait(paused))
+    assert(made.post.map(\.id) == [none] && made.clear.isEmpty && made.post[0].kind == .problem && made.post[0].stage == 1 && made.post[0].title == "기다리는 API를 만드는 태스크가 없습니다" && made.post[0].body == "기다리는 API · ‘backend’의 역할 조회 API, ‘backend’의 이력 API")
+    assert(compare(wait(paused),wait(paused)) == ([],[]) && compare(wait(paused),wait(paused,[],[])) == ([],[none]) && ids(wait(designed1)) == ["\(id).approval.1"])
+    assert(ids(wait(paused,[backend])) == [api] && compare(wait(paused),wait(paused,[backend])).post.map(\.id) == [api] && compare(wait(paused),wait(paused,[backend])).clear == [none])
+    assert(ids(wait(paused,busy:true)).isEmpty && ids(wait(edited(paused) { $0.analysisError = "오류" })) == ["\(id).problem.1"])
     // 태스크의 완료는 태스크라고 부른다.
     let last7 = edited(designed1) { $0.step = 7 }
     assert(change([last7],[edited(last7) { $0.complete() }],on:all).post.map(\.title) == ["태스크를 완료했습니다"] && change([review],[finished],on:all).post.map(\.title) == ["스토리를 완료했습니다"])
