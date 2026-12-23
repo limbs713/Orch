@@ -1041,9 +1041,16 @@ private struct SavedList: View {
     }
 }
 extension VaultClient {
+    /// 이름이 같은 다른 스토리의 폴더와 구분하려고 문서의 표식을 확인한다. Orch가 만드는 이름의 파일만 읽고 돌려주므로, 사용자가 폴더에 넣은 메모는 요청 수와 결과에 영향을 주지 않는다.
     func documents(of story:Feature,in folder:String) async throws -> [VaultDocument] {
         guard let id = story.workID else { return [] }
         for target in [name,"\(name) (\(id.uuidString.prefix(8).lowercased()))"] {
+            let rows = try await documents("\(folder)/Orch/\(target)").rows.filter { names.contains(VaultPath.key($0.name)) }
+            for row in rows {
+                let owner = docOwner(try await read(row.path,in:folder).text)
+                if owner == id { return rows }
+                if owner != nil { break }   // 이름이 같은 다른 스토리의 폴더
+            }
         }
         throw PaneError("저장한 문서를 찾지 못했습니다. 관련 문서 폴더에서 확인해 주세요.")
     }

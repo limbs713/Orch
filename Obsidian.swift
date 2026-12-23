@@ -41,6 +41,8 @@ struct VaultError: LocalizedError, Equatable {
     static let unreadable = Self(.other,"Obsidian의 응답을 읽을 수 없습니다. 주소와 플러그인 버전을 확인해 주세요.")
 }
 enum VaultPath {
+    // macOS의 파일 이름은 대소문자와 유니코드 표기를 구분하지 않습니다.
+    static func key(_ path:String) -> String { path.precomposedStringWithCanonicalMapping.lowercased() }
     // 상대 경로를 나눕니다. 절대 경로, "..", 숨김 폴더, 빈 이름, 제어 문자가 있으면 nil입니다.
     // 결합 문자가 붙은 "/"도 서버는 구분자로 읽으므로 글자가 아니라 바이트로 나눕니다.
     static func parts(_ path:String) -> [String]? {
@@ -293,8 +295,10 @@ actor VaultClient {
             let base = root + "/" + target
             let found = all.truncated ? try await list(base) : all
             guard !found.truncated else { throw VaultError(.other,"기존 문서가 너무 많아 덮어써도 되는지 확인하지 못했습니다: \(base)") }
+            let existing = Dictionary(found.paths.map { (VaultPath.key($0),$0) },uniquingKeysWith:{ first,_ in first })
             var writes = [(path:String,text:String)](), foreign:String?, taken = false
             for (file,text) in content {
+                let path = existing[VaultPath.key(base + "/" + file)]
                 if let path {
                     let owner = docOwner(try await read(path,in:folder).text)
                     if owner == nil { foreign = foreign ?? path } else if owner != id { taken = true; break }
@@ -988,6 +992,25 @@ final class MockVault: @unchecked Sendable {
         mock.with { $0.files = saved }
         var renamed = first; renamed.vaultSavedAt = renamed.completedAt; precondition(renamed.rename("복사 개선"))
         let found = try await writer.documents(of:renamed,in:"docs"); precondition(found.count == count)
+        // 사용자가 폴더에 넣은 메모는 요청 수와 결과에 영향을 주지 않습니다.
+        func opened() async -> (rows:[VaultDocument]?,reads:Int) { mock.clear(); let rows = try? await writer.documents(of:renamed,in:"docs"); return (rows,mock.calls("get_vault_file").count) }
+        let memos = [base + "메모.md",base + "2026-회의.md",base + "testcase/개요.md"]
+        mock.with { m in for path in memos { m.files[path] = "사용자" } }
+        var seen = await opened(); precondition(seen.rows?.count == count && seen.rows?.allSatisfy { !memos.contains($0.path) } == true && seen.reads == 1)
+        mock.with { m in for i in 0..<300 { m.files[base + "\(i).md"] = "사용자" } }
+        seen = await opened(); precondition(seen.rows?.count == count && seen.reads == 1)
+        // 앞쪽 문서의 표식을 지웠으면 다음 문서로 확인합니다.
+        mock.with { $0.files[found[0].path] = "# 고침" }
+        seen = await opened(); precondition(seen.rows?.count == count && seen.reads == 2)
+        // 이름이 같은 다른 스토리의 폴더가 먼저 있으면 작업 번호를 붙인 자기 폴더를 찾습니다.
+        let ownFolder = "docs/Orch/행사- 복사 (\(first.workID!.uuidString.prefix(8).lowercased()))/", twin = UUID()
+        mock.with { m in m.files = [:]; for (path,text) in saved { m.files[path] = docMarker(twin) + "다른 스토리"; m.files[ownFolder + path.dropFirst(base.count)] = text } }
+        seen = await opened(); precondition(seen.rows?.count == count && seen.rows?.allSatisfy { $0.path.hasPrefix(ownFolder) } == true && seen.reads == 2)
+        // 저장한 적이 없으면 메모만 있는 폴더에서 찾지 못합니다.
+        mock.with { $0.files = Dictionary(uniqueKeysWithValues:memos.map { ($0,"사용자") }) }
+        var missed = false; do { _ = try await writer.documents(of:renamed,in:"docs") } catch is PaneError { missed = true }
+        precondition(missed)
+        mock.with { $0.files = saved }
         renamed.vaultSavedAt = nil; try await save(renamed)
         let updated = mock.with { $0.files }
         precondition(Set(updated.keys) == Set(saved.keys) && updated.contains { $0.key.hasPrefix(base + "LLD_") && $0.value.contains("복사 개선") })
