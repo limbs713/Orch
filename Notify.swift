@@ -137,6 +137,23 @@ func noticeChanges(from old:[NoticeStory]?,to new:[NoticeStory],viewing:UUID?,on
 func openNotices(_ stories:[NoticeStory],on:Set<NoticeKind>) -> [Notice] { stories.flatMap(\.todo).filter { on.contains($0.kind) } }
 func enabledNotices(_ saved:[String:Bool]) -> Set<NoticeKind> { Set(NoticeKind.allCases.filter { saved[$0.rawValue] ?? $0.todo }) }
 
+/// 그 태스크를 보고 있을 때나 앱이 꺼진 동안 생겨 배너가 가지 않은 명령 승인 요청을 고른다.
+struct MissedNotices {
+    private var sent = Set<String>(), left: ContinuousClock.Instant?   // 배너를 보낸 요청, 비활성이 된 시각
+    mutating func due(_ open:[Notice],sending post:[Notice],active:Bool,now:ContinuousClock.Instant) -> [Notice] {
+        sent.formUnion(post.map(\.id))
+        if active { left = nil; return [] }
+        let since = left ?? now; left = since
+        guard now - since >= .seconds(5) else { return [] }
+        return open.filter { $0.kind == .command && sent.insert($0.id).inserted }
+    }
+    /// 알림 센터의 목록에서 지울 것을 돌려주고, 남기는 것은 보낸 것으로 기억한다.
+    mutating func stale(_ delivered:[String],keeping:(String) -> Bool) -> [String] {
+        sent.formUnion(delivered.filter(keeping))
+        return delivered.filter { !keeping($0) }
+    }
+}
+
 enum NoticeAccess { case unknown, undecided, off, silent, on }
 @MainActor final class Notifier: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     static let shared = Notifier()
@@ -154,6 +171,7 @@ enum NoticeAccess { case unknown, undecided, off, silent, on }
     nonisolated static func denial(_ action:String,_ request:String?) -> String? { action == "deny" ? request : nil }
     var stories: [NoticeStory]?   // 마지막으로 확인한 상태. 다음 확인에서 비교할 기준이다.
     private var wanted = [String:Notice](), cleared = Set<String>()
+    var missed = MissedNotices()
     var on: Set<NoticeKind> { enabledNotices(choices) }
 
     // 앱 실행이 끝나기 전에 delegate가 있어야 알림을 눌러 실행한 경우에도 응답을 받는다. 권한은 이유를 알 수 있을 때 묻도록 여기서 묻지 않는다.
@@ -205,6 +223,8 @@ enum NoticeAccess { case unknown, undecided, off, silent, on }
     func prune(keeping ids:Set<String>) {
         guard let center else { return }
         Task {
+            let delivered = await center.deliveredNotifications().map(\.request.identifier)
+            let old = missed.stale(delivered) { ids.contains($0) || wanted[$0] != nil }
             if !old.isEmpty { center.removeDeliveredNotifications(withIdentifiers:old) }
         }
     }
@@ -256,6 +276,9 @@ extension Workspace {
         for request in Notifier.shared.denied { answer(.deny,to:request) }
         Notifier.shared.denied = []
         let notifier = Notifier.shared, stories = noticeStories, on = notifier.on, open = openNotices(stories,on:on)
+        let change = noticeChanges(from:notifier.stories,to:stories,viewing:viewing,on:on)
+        notifier.apply(change)
+        notifier.apply((notifier.missed.due(open,sending:change.post,active:NSApplication.shared.isActive,now:.now),[]))
         if notifier.stories == nil { notifier.prune(keeping:Set(open.map(\.id))) }
         notifier.stories = stories
         openNotice()
@@ -562,6 +585,42 @@ func noticeCheck() throws {
     let both = NoticeStory(testing,busy:true,commands:[first,last])!, left = NoticeStory(testing,busy:true,commands:[last])!
     assert(noticeChanges(from:[running],to:[both],viewing:nil,on:base).post.map(\.id) == ["\(id).command.job/tool-1","\(id).command.job/tool-2"] && openNotices([both],on:base).count == 2)
     assert(noticeChanges(from:[both],to:[left],viewing:nil,on:base) == ([],["\(id).command.job/tool-1"]))
+
+    // 놓친 배너. 시각은 시작부터 지난 밀리초로 넘긴다.
+    let start = ContinuousClock.now
+    var missed = MissedNotices()
+    func due(_ ms:Int,_ stories:[NoticeStory] = [asking],active:Bool = false,post:[Notice] = [],on:Set<NoticeKind> = base) -> [String] {
+        missed.due(openNotices(stories,on:on),sending:post,active:active,now:start + .milliseconds(ms)).map(\.id)
+    }
+    // 보고 있을 때 생긴 요청은 비활성이 되고 5초 뒤에 한 번만 보낸다. 답하면 그 배너를 지운다.
+    assert(due(0,active:true) == [] && due(60_000,active:true) == [])
+    assert(due(61_000) == [] && due(65_900) == [])
+    let late = due(66_000)
+    assert(late == [short.id] && due(67_000) == [] && due(68_000,active:true) == [] && due(70_000) == [] && due(80_000) == [])
+    assert(noticeChanges(from:[asking],to:[running],viewing:nil,on:base).clear == late)
+    // 5초 전에 다시 활성이 되면 처음부터 센다.
+    missed = MissedNotices()
+    assert(due(0) == [] && due(4_000) == [] && due(4_500,active:true) == [] && due(6_000) == [] && due(10_900) == [] && due(11_000) == [short.id])
+    // 보통의 경로로 보낸 요청은 다시 보내지 않는다.
+    missed = MissedNotices()
+    assert(due(0,active:true,post:[short]) == [] && due(1_000) == [] && due(6_000) == [])
+    // 앱을 다시 실행한 직후
+    missed = MissedNotices()
+    assert(due(0) == [] && due(5_000) == [short.id] && due(6_000) == [])
+    missed = MissedNotices()
+    assert(due(0,active:true) == [] && due(60_000,active:true) == [])
+    missed = MissedNotices()
+    assert(missed.stale([short.id,"old"]) { $0 == short.id } == ["old"] && due(0) == [] && due(5_000) == [])
+    missed = MissedNotices()
+    assert(missed.stale([short.id]) { _ in false } == [short.id] && due(0) == [] && due(5_000) == [short.id])   // 지운 것은 보낸 것이 아니다.
+    // 보내지 않은 명령 요청만 보낸다. 다른 할 일과 꺼 둔 명령 알림은 보내지 않는다.
+    missed = MissedNotices()
+    let posted = Array(openNotices([both],on:base).prefix(1))
+    assert(due(0,[both],post:posted) == [] && due(5_000,[both]) == ["\(id).command.job/tool-2"])
+    missed = MissedNotices()
+    assert(!openNotices([NoticeStory(ready,busy:false)!],on:base).isEmpty && due(0,[NoticeStory(ready,busy:false)!]) == [] && due(5_000,[NoticeStory(ready,busy:false)!]) == [])
+    let muted = base.subtracting([.command])
+    assert(due(6_000,on:muted) == [] && due(20_000,on:muted) == [])
 }
 private extension Feature {
     func analyzed(_ json:String) throws -> Feature { var f = self; try f.acceptAnalysis(json); return f }
