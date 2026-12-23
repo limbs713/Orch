@@ -22,6 +22,8 @@ extension Workspace {
         guard !locked, let item = items[i].spinOff(number:items.count+1) else { return }
     }
         }
+        // 바깥의 i를 가려서 await 뒤에 예전 위치를 쓰면 컴파일되지 않게 한다. `_ = i`는 쓰지 않는 값이라는 경고를 막는다.
+        tasks[id] = Task { @MainActor [i = ()] in _ = i
             do {
                 let evidence = try await Automation.run(feature:feature,root:root,stage:stage) { text in
                     await MainActor.run { outputs[id] = text }
@@ -57,6 +59,8 @@ extension Workspace {
             save(); return
         }
         let job = resume ?? AnalysisJob(agent:agent,stage:stage)
+        // runTests와 같은 이유로 바깥의 i를 가린다. 끝부분에서 다시 구한 i만 쓸 수 있다.
+        tasks[id] = Task { @MainActor [i = ()] in _ = i
             do {
                 if amending { items[id].amendmentError = nil } else { items[id].analysisState = "완료"; items[id].repairReason = nil }
                 if stage < 3 && !amending { items[id].repairCount = 0 }

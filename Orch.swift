@@ -331,6 +331,7 @@ struct Workspace: View {
                         VStack(alignment:.leading,spacing:14) {
                             if let error = f.docsError { Text("문서 갱신 실패 · " + error).foregroundStyle(.red) }
                             if tab == 0, let found = f.vaultReferences?[selected] { ReferencedDocuments(references:found,project:f.project) }
+                            Group { if selected == 0 { review(tab) } else { stageContent } }.disabled(tasks[f.workID] != nil && ![0,7].contains(selected))                        }.textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading).padding(20).panel().id("\(f.workID?.uuidString ?? String(index))-\(selected)-\(tab)")
                         }
                     }.padding(26)
                 }
