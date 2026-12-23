@@ -1302,9 +1302,15 @@ enum Worktree {
             items = [story]; items.moveProject(project,to:project,folder:saved.path,next:after[0],before:saved.folders.map(\.path),after:after); precondition(items[0].sourceFolder == g.root.path + "/app" && items[0].history == story.history,"이름만 같은 저장소로 옮겼습니다: \(items[0].sourceFolder ?? "")")
         }
         var k = try group("documents"); try repository(k.root.appendingPathComponent("api")); _ = k.config.connect(k.root.path)
+        k.config.folders = k.config.folders.map { var item = $0; item.document = "문서"; item.analyzedCommit = item.path.hasSuffix("/api") ? nil : Worktree.head(item.path); item.analyzedAt = Date(timeIntervalSince1970:1)
         let stored = k.config, commit = stored.analyzedCommit, there = place.appendingPathComponent("documents-moved"), replaced = there.appendingPathComponent("web"); try fm.moveItem(at:k.root,to:there); try fm.removeItem(at:replaced); try write(replaced,["b.txt":"b\n"]); try repository(replaced)
         let stale = k.config.restore(k.config.connect(there.path),from:stored), documents = k.config.folders.map { [$0.document,$0.analyzedCommit,$0.analyzedAt?.description].compactMap { $0 }.count }
         precondition(names(k.config) == ["app","web","api"] && documents == [3,0,0] && k.config.document == "문서" && commit != nil && k.config.analyzedCommit == commit && stale == ["api","web"].map { there.path + "/" + $0 },"다른 저장소의 문서를 물려받았습니다: \(documents) \(stale)")
+        // 직접 입력한 명령은 남아서 계속 확인받고, 분석이 끝나면 새 저장소에서 찾은 명령을 확인 전으로 채운다
+        for path in stale {
+            other.apply(RepositoryAnalysis(defaults:ProjectDefaults(build:"cargo build",unit:"cargo test",baseURL:"http://localhost:2",summary:"Rust"),document:"새 문서"),renew:false)
+            precondition(other.build == "cargo build" && other.unit == "typed test" && other.baseURL == "http://localhost:2" && other.detected?.summary == "Rust" && other.document == "새 문서" && other.unconfirmedCommands.map(\.command) == ["cargo build","typed test","newman run"],"새 저장소의 분석 결과를 반영하지 않았습니다: \(other)")
+        }
         // 같은 폴더를 쓰던 스토리의 새 위치가 둘로 갈리면 worktree가 없는 스토리는 그대로 둔다
         let h = try group("split"), origin = h.root.appendingPathComponent("app"), halves = ["one","two"].map { h.root.appendingPathComponent($0) }; var second = h.items[1]; second.workPath = try Worktree.prepare(path:origin.path,id:second.workID!).path
         for (half,lost) in zip(halves,[second.workPath!,h.worktree.path]) { try fm.copyItem(at:origin,to:half); try fm.removeItem(at:half.appendingPathComponent(".git/worktrees/" + (lost as NSString).lastPathComponent)) }
