@@ -79,6 +79,56 @@ extension Workspace {
     }
 }
 
+/// 확인 창에서 묻는 것. 기존 스토리와 태스크는 위치이고 나눈 스토리는 id이다.
+extension Workspace {
+    /// 열려 있는 창이 없어서 화면의 내용이 저절로 바뀌어도 되는지. 자동 승인은 이때만 한다.
+    func busyNotice(_ unit:String) -> String { "이 \(unit)의 작업이 실행 중이어서 삭제할 수 없습니다." }
+    /// 확인 창의 내용. 창을 연 뒤에 작업이 시작되어 할 수 없게 되면 그 이유를 보여 준다. 기존 스토리의 문구는 바꾸지 않는다.
+    var question: (title:String,message:String,confirm:String,role:OrchButton.Kind)? {
+        switch asking {
+        case .remove(let i)?: items.indices.contains(i) ? ("‘\(items[i].title)’ \(items[i].unit)를 삭제할까요?",items[i].part != nil && removable([i]) == nil ? busyNotice(items[i].unit) : items.removalNotice(i),"삭제",.danger) : nil
+        case .removeStory(let id)?: stories[id].map { ("‘\($0.title)’ 스토리를 삭제할까요?",removable(story:id) == nil ? busyNotice("스토리") : items.removalNotice(story:id),"삭제",.danger) }
+        case .resplit(let id)?: stories[id].map { ("‘\($0.title)’ 스토리의 태스크를 다시 나눌까요?",resplitBlock($0) ?? $0.resplitNotice(in:items) ?? "","다시 나누기",.primary) }
+        case nil: nil
+        }
+    }
+    func confirmed() {
+        switch asking {
+        case .remove(let i)?: if items.indices.contains(i) { remove([i]) }
+        case .removeStory(let id)?: remove(story:id)
+        case .resplit(let id)?: resplit(id,confirmed:true)
+        case nil: break
+        }
+    }
+    /// "다시 나누기" 버튼이 모두 부른다. 태스크가 있으면 확인을 받고 없으면 바로 시작한다. 확인하는 동안 작업이 시작될 수 있으므로 매번 다시 확인하고, 나눌 수 없으면 false를 돌려준다.
+    @discardableResult func resplit(_ id:UUID,confirmed:Bool = false) -> Bool {
+        guard let story = stories[id], resplitBlock(story) == nil else { return false }
+        if confirmed || story.resplitNotice(in:items) == nil { startSplit(id) } else { asking = .resplit(id) }
+        return true
+    }
+    /// 태스크를 추가할 수 없는 이유
+    func addBlock(_ story:Story) -> String? {
+        storyFolders.isEmpty ? "연결된 저장소가 없습니다." : story.addable(storyFolders,items:items).isEmpty ? "모든 저장소에 태스크가 있습니다." : nil
+    }
+    /// 요구사항을 추가할 수 없는 이유. "요구사항 추가" 버튼이 나오는 조건과 같다.
+    func amendBlock(_ f:Feature) -> String? {
+        if locked { return "저장되지 않는 상태여서 요구사항을 추가할 수 없습니다." }
+        if f.proposal != nil { return "‘\(f.title)’에 검토할 요구사항 변경이 있습니다. 검토를 마치면 요구사항을 추가할 수 있습니다." }
+        return f.amendable ? nil : "‘\(f.title)’의 요구사항을 승인하면 요구사항을 추가할 수 있습니다."
+    }
+    /// 상대 태스크로 이동해서, 지금 태스크가 기다리는 API를 적은 "요구사항 추가" 창을 연다.
+    func requestAPI(from peer:Feature) {
+        guard amendBlock(peer) == nil, let i = items.firstIndex(where:{ $0.workID == peer.workID }) else { return }
+        focus(i); selected = 0; show("요구사항 추가"); note = text
+    }
+    /// 태스크의 "결정할 사항"을 연다.
+    func showDecisions(_ i:Int) { focus(i); selected = 0; tab = 6 }
+}
+    @ObservedObject private var queue = AnalysisQueue.shared
+    @ViewBuilder let content:() -> Content
+    var body: some View { content() }
+}
+
 /// 태스크를 나누기 전의 안내. 저장소 하나의 분석이 끝날 때마다 문구를 바꾸려고 대기열을 지켜본다.
 private struct AnalysisWait: View {
     @ObservedObject private var queue = AnalysisQueue.shared
@@ -109,6 +159,14 @@ extension Workspace {
             let changed = items.changedAPIs(for:f)
             }
         }
+    }
+    /// 만드는 태스크가 없는 API를 상대 태스크에 요청하거나 이 태스크의 설계를 다시 하는 버튼
+    @ViewBuilder private var missingActions: some View {
+        ForEach(items.missingAPIs(for:f)?.peers ?? [],id:\.workID) { peer in
+            let block = amendBlock(peer)
+            Button("‘\(peer.title)’에 요구사항 추가") { requestAPI(from:peer) }.disabled(block != nil).help(block ?? "‘\(peer.title)’ 태스크로 이동해서 기다리는 API를 요구사항으로 추가합니다.").fixedSize()
+        }.buttonStyle(OrchButton(small:true))
+        Button("수정 요청") { show("수정 요청") }.buttonStyle(OrchButton(small:true)).disabled(locked || tasks[f.workID] != nil).fixedSize()
     }
     /// 바뀐 API나 기다리던 API에 맞춰 1단계를 다시 여는 버튼. 요구사항 단계로 돌아가 있으면 1단계를 열 수 없으므로 요구사항을 승인한 뒤에 누를 수 있다.
     var redesignButton: some View {
@@ -165,7 +223,11 @@ extension Workspace {
                             .padding(.leading,single ? 9 : 0).padding(.trailing,9).padding(.vertical,9).contentShape(Rectangle())
                     }.buttonStyle(.plain).help(story.title + "\n" + note).accessibilityLabel("\(story.title), \(note)")
                     if hovered == key {
+                        Button { renaming = key } label: { Image(systemName:"pencil") }.buttonStyle(.plain).padding(.trailing,8)
                             .help("이름 수정").accessibilityLabel("\(story.title) 이름 수정")
+                        let busy = removable(story:story.id) == nil
+                        Button { asking = .removeStory(story.id) } label: { Image(systemName:"trash") }.buttonStyle(.plain).padding(.trailing,9).disabled(busy)
+                            .help(busy ? busyNotice("스토리") : "스토리 삭제").accessibilityLabel("\(story.title) 삭제")
                     }
                 }
             }.background(openStory == story.id ? purple.opacity(0.11) : .clear,in:RoundedRectangle(cornerRadius:7))
@@ -204,6 +266,8 @@ extension Workspace {
             VStack(alignment:.leading,spacing:8) {
                 HStack(alignment:.firstTextBaseline,spacing:16) {
                     Text(story.title).font(.system(size:25,weight:.bold)).lineLimit(2).textSelection(.enabled).help(story.title); Spacer(minLength:0)
+                    // 처음 나누기를 기다리는 동안 태스크를 추가하면 저절로 나누지 않게 되므로 그때는 메뉴를 보여 주지 않는다.
+                    if !story.unsplit(in:items) { OrchMenu("나눈 결과 고치기") { splitMenu(story) }.fixedSize() }
                     if let url = story.source { Link("원본 티켓 ↗",destination:url).fixedSize() }
                 }
                 if let goal = story.split?.summary, !goal.isEmpty { Text(goal).lineSpacing(4).textSelection(.enabled) }
@@ -213,10 +277,15 @@ extension Workspace {
             if !cards.isEmpty {
                 VStack(alignment:.leading,spacing:12) {
                     Text("태스크 \(cards.count)개 · " + cards.map(workState).counts).font(.headline)
+                    ForEach(cards,id:\.self) { taskCard($0,story) }
                 }
             }
             VStack(alignment:.leading,spacing:14) {
+                let decisions = items.decisions(cards), unchanged = story.unchanged(in:items)
+                if !unchanged.isEmpty {
+                    DisclosureGroup("변경이 필요 없는 저장소 \(unchanged.count)개") {
                         VStack(alignment:.leading,spacing:10) {
+                            ForEach(unchanged,id:\.folder) { item in
                                 VStack(alignment:.leading,spacing:3) { Text(folderTitle(item.folder,in:storyFolders)).bold().help(item.folder); Text(item.reason).lineSpacing(3) }
                             }
                         }.textSelection(.enabled)
@@ -241,6 +310,33 @@ extension Workspace {
                 }
             }.disclosureGroupStyle(OrchDisclosure())
         }.frame(maxWidth:.infinity,alignment:.leading)
+    }
+    /// "나눈 결과 고치기" 메뉴의 내용
+    func splitMenu(_ story:Story) -> some View {
+        QueueWatch {
+            VStack(alignment:.leading,spacing:0) {
+                splitAction("다시 나누기",resplitBlock(story)) { resplit(story.id) }
+                splitAction("태스크 추가",addBlock(story)) { show("태스크 추가") }
+            }
+        }
+    }
+    @ViewBuilder private func splitAction(_ name:String,_ block:String?,action:@escaping () -> Void) -> some View {
+        Button(name,action:action).disabled(locked || block != nil)
+        // 메뉴는 내용의 폭에 맞춰 넓어지므로 이유의 폭을 정해서 줄을 바꾼다.
+        if let block { Text(block).font(.caption).foregroundStyle(.secondary).lineSpacing(2).fixedSize(horizontal:false,vertical:true).frame(width:240,alignment:.leading).padding(.horizontal,10).padding(.bottom,8) }
+    }
+    private func resplitButton(_ story:Story) -> some View {
+        QueueWatch {
+            let block = resplitBlock(story)
+            Button("다시 나누기") { resplit(story.id) }.buttonStyle(OrchButton(.primary)).disabled(locked || block != nil).fixedSize().help(block ?? "")
+        }
+    }
+    @ViewBuilder var addTaskView: some View {
+        if let story = openedStory {
+            AddTask(folders:story.addable(storyFolders,items:items),all:storyFolders,locked:locked,peers:{ items.suppliers(story.id,except:$0) },close:{ modal = "" }) { folder,note,needs in
+                let done = addTask(folder,to:story.id,note:note,needs:needs); if done { modal = "" }; return done
+            }
+        }
     }
     /// 태스크를 나누는 상태. 다 나눴으면 아무것도 보여 주지 않는다.
     @ViewBuilder private func splitStatus(_ story:Story,empty:Bool) -> some View {
@@ -267,8 +363,10 @@ extension Workspace {
                 }
             } else if story.unsplit(in:items) {
                 AnalysisWait(analyzing:{ analyzing(story.project) }) { startSplit(story.id,now:true) }
+            } else if empty { HStack(spacing:12) { Text("남은 태스크가 없습니다."); Spacer(minLength:0); resplitButton(story) } }
         }.padding(16).frame(maxWidth:.infinity,alignment:.leading).background(mist,in:RoundedRectangle(cornerRadius:12)).panel()
     }
+    private func taskCard(_ i:Int,_ story:Story) -> some View {
         let made = part?.provides ?? []
         let used: [String] = (part?.needs ?? []).map { need in
             let name = items.first { $0.workID == need.workID }?.title
@@ -284,6 +382,18 @@ extension Workspace {
                 Button("열기") { focus(i) }.buttonStyle(OrchButton(small:true)).accessibilityLabel("\(f.title) 열기")
             }
             Text(verbatim:f.partReason).lineSpacing(4).textSelection(.enabled)
+            if left > 0 {
+                Button { showDecisions(i) } label: { Label("결정할 사항 \(left)개에 답해 주세요.  ›",systemImage:"exclamationmark.circle").contentShape(Rectangle()) }
+                    .buttonStyle(.plain).foregroundStyle(amber).accessibilityLabel("\(f.title)의 결정할 사항 \(left)개에 답해 주세요.")
+            }
+            if story.dropped(f) {
+                let busy = removable([i]) == nil
+                HStack(spacing:12) {
+                    Text("다시 나눈 결과에는 없는 태스크입니다.").lineSpacing(3).fixedSize(horizontal:false,vertical:true); Spacer(minLength:0)
+                    Button("삭제") { asking = .remove(i) }.buttonStyle(OrchButton(.danger,small:true)).disabled(busy).fixedSize()
+                        .help(busy ? busyNotice("태스크") : "태스크 삭제").accessibilityLabel("\(f.title) 삭제")
+                }.padding(12).background(mist,in:RoundedRectangle(cornerRadius:9))
+            }
             if let lines = part?.quotes, !lines.isEmpty { DisclosureGroup("맡은 원문 \(lines.count)곳") { quotes(lines,purple) }.disclosureGroupStyle(OrchDisclosure()) }
             if !made.isEmpty { apis("만드는 API",made) }
             if !used.isEmpty { apis("사용하는 API",used) }
@@ -312,5 +422,85 @@ extension Workspace {
     }
     /// 기다리던 API 설계를 기다리지 않고 시작한다. 검토할 요구사항 변경이 있으면 검토를 마친 뒤에 2초 반복이 시작한다.
     func proceed(_ i:Int) {
+    }
+}
+
+/// 모든 태스크의 "결정할 사항"과 고른 답. 답이 서로 맞는지 비교할 수 있게 답을 한 열에 놓고, 다른 태스크의 비슷한 질문에 다른 답을 골랐으면 그 답도 보여 준다. 답은 태스크 화면에서 고친다.
+    @State private var expanded:Bool
+        _expanded = State(initialValue:groups.contains { items[$0.task].unansweredCount > 0 })   // 답할 것이 있으면 다른 태스크의 답을 보면서 정할 수 있게 펼친다.
+    }
+    var body: some View {
+        let left = groups.reduce(0) { $0 + items[$1.task].unansweredCount }
+        DisclosureGroup(isExpanded:$expanded) {
+            VStack(alignment:.leading,spacing:18) {
+                ForEach(groups,id:\.task) { group in
+                    VStack(alignment:.leading,spacing:8) {
+                        Text(items[group.task].title).bold().help(items[group.task].sourceFolder ?? "")
+                        VStack(spacing:0) {
+                            ForEach(group.rows.indices,id:\.self) { i in
+                                if i > 0 { Divider() }
+                                row(group.rows[i],group.task)
+                            }
+                        }.panel()
+                    }
+                }
+            }.padding(.top,4)
+        } label: { Text("결정할 사항 \(groups.reduce(0) { $0 + $1.rows.count })개") + Text(left > 0 ? " · 답하지 않음 \(left)개" : "").foregroundColor(amber) }
+    }
+    private func row(_ item:StoryDecision,_ task:Int) -> some View {
+        let state = item.answer != nil ? "선택한 답" : item.held ? "보류" : "답하지 않음"
+        return Button { open(task) } label: {
+            HStack(alignment:.top,spacing:16) {
+                Text(verbatim:item.question).lineSpacing(3).frame(maxWidth:.infinity,alignment:.leading)
+                VStack(alignment:.leading,spacing:4) {
+                    if let answer = item.answer { Text(state).font(.caption).foregroundStyle(.secondary); Text(verbatim:answer).bold().lineSpacing(3) }
+                    else { pill(state,item.held ? .gray : amber) }
+                    ForEach(item.others,id:\.self) { Text(verbatim:$0).font(.callout).foregroundStyle(item.answer == nil ? Color.secondary : amber).lineSpacing(2) }
+                }.frame(width:240,alignment:.leading)
+                Image(systemName:"chevron.right").font(.system(size:10,weight:.semibold)).foregroundStyle(.tertiary).padding(.top,4)
+            }.multilineTextAlignment(.leading).fixedSize(horizontal:false,vertical:true).padding(12).contentShape(Rectangle())
+        }.buttonStyle(.plain).help("‘\(items[task].title)’의 결정할 사항 보기")
+            .accessibilityLabel("\(items[task].title), \(item.question)").accessibilityValue(([state,item.answer].compactMap { $0 } + item.others).joined(separator:", "))
+    }
+}
+
+/// 저장소의 태스크를 직접 추가하는 창. 열려 있는 동안 나누기가 끝나서 태스크가 생길 수 있으므로 고를 수 있는 저장소와 태스크는 그릴 때마다 다시 받는다.
+struct AddTask: View {
+    let folders:[String], all:[String], locked:Bool   // folders는 태스크를 추가할 수 있는 저장소, all은 연결된 모든 저장소
+    let peers:(String?) -> [Feature], close:() -> Void, add:(String,String,[UUID]) -> Bool
+    @State var chosen = ""
+    @State var note = ""
+    @State var needs = Set<UUID>()
+    @State var failed = false
+    /// 태스크를 추가할 저장소. 분석을 바로 시작하므로 하나뿐일 때만 대신 고른다. 고른 저장소에 그사이 태스크가 생겼으면 다른 저장소로 바꾸지 않고 다시 고르게 한다.
+    static func picked(_ chosen:String,in folders:[String]) -> String? { folders.contains(chosen) ? chosen : chosen.isEmpty && folders.count == 1 ? folders[0] : nil }
+    var body: some View {
+        let folder = Self.picked(chosen,in:folders), peers = peers(folder)
+        VStack(alignment:.leading,spacing:14) {
+            Text("태스크 추가").font(.title2.bold())
+            Text("고른 저장소를 맡을 태스크를 추가하고 바로 요구사항을 분석합니다.").foregroundStyle(.secondary)
+            Text("저장소").font(.headline)
+            OrchSelect("저장소를 선택해 주세요.",selection:Binding(get:{ folder ?? "" },set:{ chosen = $0; failed = false }),options:folders.map { ($0,folderTitle($0,in:all) + "  ·  " + ($0 as NSString).abbreviatingWithTildeInPath) }).help(folder ?? "")
+            Text("맡길 내용 (선택)").font(.headline)
+            OrchInput(hint:"이 저장소에서 할 일을 적어 주세요. 적지 않으면 에이전트가 원문에서 고릅니다.",text:$note,axis:.vertical,lineLimit:3...8)
+            if !peers.isEmpty {
+                VStack(alignment:.leading,spacing:4) {
+                    Text("API를 받을 태스크 (선택)").font(.headline)
+                    Text("고른 태스크의 API 설계가 승인되면 그 명세를 받아 설계를 시작합니다.").font(.callout).foregroundStyle(.secondary)
+                }
+                VStack(spacing:10) {
+                    ForEach(peers,id:\.workID) { peer in
+                        Toggle(isOn:Binding(get:{ peer.workID.map(needs.contains) == true },set:{ on in if let id = peer.workID { if on { needs.insert(id) } else { needs.remove(id) } } })) {
+                            Text(peer.title).lineLimit(1).truncationMode(.middle).help(peer.sourceFolder ?? "")
+                        }.toggleStyle(OrchToggle())
+                    }
+                }.padding(12).panel()
+            }
+            if failed { Text("태스크를 추가하지 못했습니다. 이 저장소에 이미 태스크가 있거나 프로젝트에서 저장소의 연결이 해제되었는지 확인해 주세요.").foregroundStyle(.red).lineSpacing(3).fixedSize(horizontal:false,vertical:true) }
+            HStack {
+                Spacer(); Button("취소",action:close).keyboardShortcut(.cancelAction)
+                Button("추가 후 분석") { if let folder { failed = !add(folder,note,peers.compactMap(\.workID).filter(needs.contains)) } }.buttonStyle(OrchButton(.primary)).disabled(locked || folder == nil)
+            }
+        }.padding(24).frame(width:590)
     }
 }

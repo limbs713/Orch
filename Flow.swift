@@ -99,6 +99,8 @@ struct Feature: Codable {
     var unitEvidence: String?
     var qualityConfirmed: Bool?
     var running: Bool { step < 3 && !waiting && !failed }
+    /// 승인한 요구사항에 새 요구사항을 추가할 수 있는지
+    var amendable: Bool { step > 0 && drafted != nil }
     // 7단계는 리뷰이고, 완료는 completedAt으로 구분합니다.
     var stageTitle: String { step < 7 ? stages[step] : completedAt == nil ? "리뷰 중" : "완료" }
     // 이력과 내보내는 문서에 쓰는 이름. 이미 저장된 이력과 문구를 같게 유지하고, 커밋한 문서에 "리뷰 중"이 남지 않게 합니다.

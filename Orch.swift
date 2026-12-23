@@ -315,6 +315,7 @@ struct Workspace: View {
     @State var stage = DiagramState()
     @State var pair = 0
     @State var hovered: AnyHashable?   // 사이드바의 줄. 태스크와 기존 스토리는 위치, 나눈 스토리는 id이다.
+    @State var asking: Asking?   // 확인 창에서 묻고 있는 것
     @State var renaming: AnyHashable?
     @State var mergeRun = MergeRun()
     @State var reviews = ReviewStore()
@@ -395,6 +396,8 @@ struct Workspace: View {
                 ZStack { ink.opacity(0.26).ignoresSafeArea(); projectManager }
             }
         }
+        .orchConfirm(question?.title ?? "",isPresented:Binding(get:{ asking != nil },set:{ if !$0 { asking = nil } }),
+            message:question?.message ?? "",confirm:question?.confirm ?? "확인",role:question?.role ?? .primary) { confirmed() }
         .sheet(isPresented:Binding(get:{ !modal.isEmpty && modal != "프로젝트 설정" },set:{ if !$0 && modal != "프로젝트 설정" { modal = "" } })) {
             Group {
             if modal == "설정" {
@@ -402,6 +405,7 @@ struct Workspace: View {
             } else if modal == "버전 비교" { versionView
             } else if modal == "실행 기록" { activityView
             } else if modal == "달라진 API" { apiChangesView
+            } else if modal == "태스크 추가" { addTaskView
             } else if modal == "새 스토리" {
                 NewFeature(project:settingsProject.isEmpty ? f.project : settingsProject, number:items.count+1, refreshFolders:{ await refreshFolders($0); AnalysisQueue.shared.add(AnalysisQueue.shared.pending(ProjectConfig.load($0))) }, openSettings:{ settingsProject = $0; show("프로젝트 설정") }) { feature in
                     if ProjectConfig.load(feature.project).splitNotice == nil { items.append(feature); focus(items.count-1); save(); modal = ""; startAnalysis(index); return }
@@ -448,7 +452,9 @@ struct Workspace: View {
             do { try await AgentPanes.shared.prepare() } catch { paneError = error.localizedDescription }
             while !Task.isCancelled {
                 // 기다리는 동안 위치가 바뀔 수 있어 workID로 기억한다. 실행한 적이 없는 예전 스토리의 workID는 nil이다.
+                let active = items.indices.filter { canAdvance($0) && undisturbed }.map { items[$0].workID }
                 do { try await Task.sleep(for:.seconds(2)) } catch { return }
+                for i in items.indices where active.contains(items[i].workID) && canAdvance(i) && undisturbed {
                     advance(i)
                 }
                 // 요청한 작업을 이어서 하는 것이므로 창이 열려 있어도 시작한다.
@@ -535,6 +541,9 @@ struct Workspace: View {
                         Button { renaming = key } label: { Image(systemName:"pencil") }.buttonStyle(.plain).padding(.trailing,8)
                             .help("이름 수정").accessibilityLabel("\(a.title) 이름 수정")
                     }
+                    let busy = removable([i]) == nil
+                    Button { asking = .remove(i) } label: { Image(systemName:"trash") }.buttonStyle(.plain).padding(.trailing,9).disabled(busy)
+                        .help(busy ? busyNotice(unit) : "\(unit) 삭제").accessibilityLabel("\(a.title) 삭제")
                 }
             }
         }.background(showsWork && index == i ? purple.opacity(0.11) : .clear,in:RoundedRectangle(cornerRadius:7))
@@ -548,8 +557,10 @@ struct Workspace: View {
     }
     var footer: some View {
         HStack {
+                if selected == 0 && f.amendable {
                     if let error = f.amendmentError { Text(error).foregroundStyle(.red).lineLimit(2).help(error) }
                     if f.proposal != nil { Button("변경 검토") { show("요구사항 변경 검토") } }
+                    else { Button("요구사항 추가") { show("요구사항 추가") }.disabled(amendBlock(f) != nil) }
                 }
                 Button("현재 단계로 돌아가기") { focus(index) }
             } else if f.managed && (4...6).contains(f.step) && jobs[f.workID] == nil {
@@ -573,6 +584,7 @@ struct Workspace: View {
                 if f.hasNextResult { Button("\(stages[f.step+1]) 다시 실행") { advance(index,rerun:true) }.disabled(blocker != nil) }
             } else if f.running, let notice = items.pauseNotice(f) {
                 Text(notice).lineSpacing(3).fixedSize(horizontal:false,vertical:true); Spacer()
+                if items.missingAPIs(for:f) != nil { Button("수정 요청") { show("수정 요청") }.fixedSize() }
             } else if f.running { ProgressView().progressViewStyle(OrchSpinner()); Text("자동 승인 대기 중"); Spacer() }
             else { stageFooter }
         }.controlSize(.large)
