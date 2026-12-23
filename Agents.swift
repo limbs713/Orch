@@ -153,6 +153,7 @@ struct AgentSettings: View {
                     }.buttonStyle(OrchButton())
                     if !sourceStart.isEmpty && startFolder(sourceStart,home:"").isEmpty { Text("존재하는 폴더가 아닙니다. 폴더 선택 창은 홈 폴더에서 시작합니다.").foregroundStyle(.red) }
                 }
+                variable("에이전트 작업 시간 제한","에이전트 작업 한 건이 이 시간을 넘기면 중단하고 에이전트가 바꾼 파일을 되돌립니다. 등록한 명령이 바꾼 파일은 되돌리지 않습니다. 기본값은 명령 실행을 허용한 작업 60분, Claude Code가 파일이나 할 일 목록을 다루는 작업 30분, 그 밖의 작업 10분입니다. 명령의 승인을 기다리는 시간은 빼고 셉니다.") {
                     HStack {
                         OrchSelect("시간 제한",selection:$agentMinutes,options:[(0,"기본값")] + [10,20,30,45,60,90,120].map { ($0,"\($0)분") }).frame(width:140)
                         Spacer()
@@ -767,10 +768,14 @@ private struct AccountEditor: View {
         func shell(_ id:String,_ command:String) -> String { line(["type":"assistant","message":["content":[["type":"tool_use","id":id,"name":"Bash","input":["command":command,"description":"설명"]]]]]) }
         func printed(_ id:String,_ text:String,error:Bool = false) -> String { line(["type":"user","message":["content":[["type":"tool_result","tool_use_id":id,"is_error":error,"content":text]]]]) }
         let script = "cat <<EOF\n본문\nEOF", output = String(repeating:"출력\n",count:900)
+        let quoted = "Exit code 1\nPreToolUse:Bash hook error: 거부" + Command.retry + "\n끝"   // 명령이 출력한 글
+        var ran = [shell("b1",script),shell("b2","mvn test"),printed("b1",output),shell("b3","exit 3"),printed("b3","Exit code 3",error:true),shell("b4","git push"),printed("b4","git push 명령은 에이전트가 실행할 수 없습니다." + Command.retry,error:true),shell("b5","cat /etc/hosts"),printed("b5","Permission denied",error:true),
         func item(_ id:String,_ title:String,_ command:String,_ text:String = "",live:Bool = false) -> AnalysisJob.Event { .init(kind:"명령",title:title,text:text,live:live,call:id,command:command) }
         var items = [item("b1","cat <<EOF 본문 EOF",script,output),item("b2","mvn test","mvn test",live:true),item("b3","exit 3 · 실패","exit 3","Exit code 3"),
+            item("b4","git push · 실행하지 않음","git push","git push 명령은 에이전트가 실행할 수 없습니다."),item("b5","cat /etc/hosts · 실패","cat /etc/hosts","Permission denied"),
         precondition(read(ran) == items,"\(read(ran))")
         // 관리자 정책이 막은 호출은 결과가 나온 뒤에 알 수 있다.
+        ran.append(line(["type":"result","result":"{}","permission_denials":[["tool_name":"Bash","tool_use_id":"b4"],["tool_name":"Bash","tool_use_id":"b5"],["tool_name":"Bash","tool_use_id":"b6"],["tool_name":"Read","tool_use_id":"없음"]]])); items[1].live = false; items[4].title = "cat /etc/hosts · 실행하지 않음"; items[4].text = Command.policy
         precondition(read(ran) == items,"\(read(ran))")
         // 카드의 표시는 번호가 같은 기록을 보고 정한다. 기록에는 실행한 것으로 남아도 실행하지 않은 명령은 차단한 것이다.
         for (decision,mark) in [(.query,"묻지 않고 실행"),(.registered,"묻지 않고 실행"),(.saved,"항상 허용"),(.always,"항상 허용"),(.once,"이번만 허용"),(.denied,"거부함"),(.blocked,"차단함"),(nil,"차단함")] as [(Command.Decision?,String)] {

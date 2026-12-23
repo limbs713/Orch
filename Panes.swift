@@ -213,6 +213,13 @@ struct EventReader {
                 } else if o["type"] as? String == "user", c["type"] as? String == "tool_result", let n = calls[c["tool_use_id"] as? String ?? ""] {
                     let text = c["content"] as? String ?? ((c["content"] as? [[String:Any]])?.compactMap { $0["text"] as? String }.joined(separator:"\n") ?? "")
                     out[n].live = false
+                    if out[n].kind == "명령" {
+                        out[n].text = text
+                        // 실행하지 않은 명령은 이유만 남긴다. 앞부분은 Claude Code가 붙이고 뒷부분은 에이전트에게 하는 말이다. 명령의 출력에도 같은 문장이 있을 수 있으므로 끝나는지로 구분한다.
+                            let reason = text.dropLast(Command.retry.count), mark = "PreToolUse:Bash hook error: "
+                            out[n].title += Self.refused; out[n].text = String(reason.hasPrefix(mark) ? reason.dropFirst(mark.count) : reason)
+                        } else if c["is_error"] as? Bool == true { out[n].title += " · 실패" }
+                    }
                     else if c["is_error"] as? Bool == true { out[n].title += " · 실패"; out[n].text = clip(text,lines:12); out[n].detail = "" }
                     else if ["파일 찾기","검색","파일 읽기"].contains(out[n].kind) { out[n].text = clip(text,lines:12) }
                 } else if o["type"] as? String == "user", let input = asks[c["tool_use_id"] as? String ?? ""], c["is_error"] as? Bool != true, let result = o["tool_use_result"] as? [String:Any] {
@@ -562,7 +569,15 @@ extension AnalysisJob {
             return (job,(text("calls") ?? "").split(separator:"\n").map(String.init),(text("order") ?? "").replacingOccurrences(of:"\n",with:" "),text("unavailable"),error)
         }
         let all = "Read,Grep,Glob,Edit,Write,TaskCreate,TaskUpdate,Bash", fallback = String(all.dropLast(5))
+        // 명령 실행은 파일을 고치는 Claude Code 작업(3~6단계)에만 허용한다.
         let config = ProjectConfig(path:"/w",build:"make",baseURL:"http://localhost:1",allowed:["mvn test"])
+        let reading = "Read,Grep,Glob,TaskCreate,TaskUpdate"
+        for (cli,stages,writes,root,tools) in [("Claude Code",3...6,true,"/w",all),("Claude Code",0...2,false,"/w",reading),("Claude Code",3...6,nil,"/w",reading),("Claude Code",3...6,true,nil,""),("Codex",0...6,true,"/w",""),("Gemini",0...6,true,"/w","")] as [(String,ClosedRange<Int>,Bool?,String?,String)] {
+            for stage in stages {
+                var job = AnalysisJob(agent:Analyst(account:UUID(),cli:cli,model:"m",effort:"High",server:"",api:false),stage:stage); job.writes = writes; job.root = root; job.rules = job.commandRules(config)
+                var found = [String](); if let rules = job.rules { found = [rules.root] + rules.registered + rules.allowed + [rules.baseURL ?? ""] }
+                precondition(found == (tools == all ? ["/w","make","mvn test","http://localhost:1"] : []) && job.tools == tools,"\(cli) \(stage) \(found) \(job.tools)")
+            }
         }
         // 정상. init 줄이 중간까지만 쓰였을 때는 기다린다.
         for body in ["touch ready; \(start); sleep 0.6; \(finish)",#"printf '{"type":"system","subtype":"init",'; sleep 0.7; touch ready; echo '"cwd":"/w"}'; "# + finish] {

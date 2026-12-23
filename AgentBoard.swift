@@ -107,6 +107,7 @@ extension Workspace {
             }
         } else if e.kind == "응답" && e.live { ProgressView(AnalysisJob.writing(e.text,work:work)).progressViewStyle(OrchSpinner()).frame(maxWidth:.infinity,alignment:.leading).padding(16).panel() }
     }
+    /// 셸 명령 하나. 명령은 줄이지 않고 출력은 접어 둔다. 실행하지 않은 명령은 이유를 바로 보여 준다. 답을 기다리는 명령은 아직 실행하지 않았으므로 진행 표시를 하지 않는다.
         let state = [" · 실패"," · 실행하지 않음"].first(where:e.title.hasSuffix) ?? "", asking = mark == "승인 대기"
         let color = asking ? amber : ["거부함","차단함"].contains(mark) ? .red : mark == "묻지 않고 실행" ? .gray : green
         return VStack(alignment:.leading,spacing:8) {
@@ -115,6 +116,7 @@ extension Workspace {
                 Spacer(minLength:0); if let mark { pill(mark,color) }
             }
             Text(verbatim:Command.visible(command)).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+            if state == " · 실행하지 않음" { if !e.text.isEmpty { Text(verbatim:e.text).font(.callout).foregroundStyle(.secondary) } }
             else if !e.text.isEmpty {
                     .disclosureGroupStyle(OrchDisclosure()).font(.callout).foregroundStyle(.secondary)
             }

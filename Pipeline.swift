@@ -343,6 +343,8 @@ extension AnalysisJob {
         return ["에이전트가 바꾼 파일","확인이 필요한 파일","직접 고친 파일 가운데"].contains(where:last.hasPrefix) ? (String(text[..<end]),String(last)) : (text,nil)
     }
     /// 셸 명령의 판정에 쓸 규칙. 파일을 고치는 Claude Code 작업에만 명령 실행을 허용하고, 허용하지 않으면 nil이다.
+    func commandRules(_ config:ProjectConfig) -> Command.Rules? {
+        guard agent.cli == "Claude Code", writes == true, let root else { return nil }
         return config.rules(root:root)
     }
     /// 명령을 실행할 수 있는 작업의 안내. 명령을 실행하지 않고 다시 시작하면 프롬프트에서 이 글을 찾아 지우므로 같은 규칙이면 결과가 같아야 한다.

@@ -684,6 +684,7 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
                     VStack(alignment:.leading,spacing:10) {
                         picker(names)   // 허용한 명령은 작업이 실행되는 동안에도 폴더를 바꾸어 지울 수 있어야 한다.
                         Group {
+                            Text("구현과 테스트를 작성하는 에이전트가 아래 명령을 묻지 않고 샌드박스 밖에서 실행합니다. 이 Mac의 파일과 네트워크를 사용할 수 있고, 명령이 바꾼 파일은 작업이 실패해도 되돌리지 않습니다.").font(.callout)
                             field("빌드", "빌드 명령을 입력해 주세요.", folder.build,folder.wrappedValue.detected?.build.nonEmptyDefault)
                             field("단위 테스트", "테스트 및 커버리지 측정 명령을 입력해 주세요.", folder.unit,folder.wrappedValue.detected?.unit.nonEmptyDefault)
                             field("테스트 서버", "예: http://localhost:8080", folder.baseURL,folder.wrappedValue.detected?.baseURL.nonEmptyDefault)
@@ -731,6 +732,7 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
                 HStack(alignment:.top,spacing:12) {
                     VStack(alignment:.leading,spacing:4) {
                         Text("실행할 명령을 확인해 주세요.").bold()
+                        Text("자동으로 찾았거나 이전 설정에서 이어받은 명령입니다. 확인하고 저장하면 구현과 테스트 단계에서 묻지 않고 샌드박스 밖에서 실행합니다.").font(.callout).fixedSize(horizontal:false,vertical:true)
                     }
                     Spacer()
                 }

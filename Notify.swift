@@ -335,6 +335,7 @@ struct NoticeOptions: View {
         }.frame(maxWidth:620,alignment:.leading)
     }
     @ViewBuilder private func group(_ title:String,todo:Bool) -> some View {
+        let kinds = NoticeKind.allCases.filter { $0.todo == todo }, on = enabledNotices(choices)
         Text(title).bold().padding(.top,6)
         VStack(spacing:0) { ForEach(kinds,id:\.self) { kind in
             if kind != kinds.first { Divider() }

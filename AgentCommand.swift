@@ -290,6 +290,7 @@ struct AgentCommand {
             let command = try make(secret,root,server:server)
             precondition(command.arguments == options + ["Edit(**/.gitattributes)","Bash(git push *)","Bash(sudo *)"] + common,"\(command.arguments)")
             func entry(_ matcher:String?) -> [[String:Any]] { [matcher.map { ["matcher":$0,"hooks":[hook]] } ?? ["hooks":[hook]]] }
+            expected["sandbox"] = ["enabled":true,"failIfUnavailable":true,"autoAllowBashIfSandboxed":false,"allowUnsandboxedCommands":true,
                 "filesystem":files] as [String:Any]
             if secret == nil { expected["showThinkingSummaries"] = true }
             precondition(settings as NSDictionary == expected as NSDictionary,command.arguments[3])
