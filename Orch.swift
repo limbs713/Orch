@@ -298,6 +298,7 @@ struct Workspace: View {
     @State var reviews = ReviewStore()
     @State var folders = savedFolders(UserDefaults.standard.object(forKey:foldersKey))
     var locked: Bool { !unread.isEmpty }
+    func save() { if !locked { store(items,stories) } }
     /// 불러온 내용으로 이어서 시작한다. 잠겨 있으면 작업을 시작할 수 없으므로 잠금을 푼 뒤에 부른다.
     func resume() {
         stories = stories.restored(from:items)
@@ -399,6 +400,8 @@ struct Workspace: View {
                 do { try await Task.sleep(for:.seconds(2)) } catch { return }
                     advance(i)
                 }
+                // 요청한 작업을 이어서 하는 것이므로 창이 열려 있어도 시작한다.
+                for i in items.released { startAnalysis(i) }
             }
         }
     }

@@ -136,6 +136,8 @@ extension Plan {
         let located = blocks.count > 1 || blocks.first?.0 != "요청 본문"
         return described + blocks.flatMap { title,text -> [APIParam] in
             guard let location = ["경로 매개변수":"path","쿼리 매개변수":"query","요청 헤더":"header","요청 본문":"body"][title] else { return [] }
+            // 위치를 알 수 없으면 비워 둔다. {"body":{…}}로 감싼 예시는 본문이 확실하다.
+            return exampleParams(try? JSONSerialization.jsonObject(with:Data(text.utf8)),location:located || unwrapped.input != input ? location : nil)
     }
     /// 설명 템플릿의 값이 하나라도 있는 설계인지 확인합니다. 없으면 버전 비교와 내보낸 문서가 예전과 같아야 합니다.
     var templated: Bool {

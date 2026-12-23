@@ -26,6 +26,7 @@ struct Feature: Codable {
     var expected: String
     var source: URL? = nil
     // 이전 단계로 돌아가는 모든 경로에서 완료 상태가 함께 풀립니다.
+    // API 대기도 1단계를 벗어나면 풀립니다. 남아 있으면 돌아간 단계를 승인할 수 없습니다.
     var gates = [true,true,true]
     var history = ["Orch · 요구사항 접수"]
     var revisions = [Int:String]()
@@ -103,6 +104,7 @@ struct Feature: Codable {
     // 사이드바의 동그라미가 나타내는 상태. 위에서부터 먼저 맞는 것을 씁니다.
         if completedAt != nil { return .done }
         if failed || analysisError != nil || (managed && (4...6).contains(step) && testError != nil) { return .attention }
+        if held { return .held }
         return step == 7 ? .review : .waiting
     }
     var status: String {
@@ -113,6 +115,7 @@ struct Feature: Codable {
         }
         if failed { return step == 3 ? "빌드 실패" : "테스트 실패" }
         if analysisError != nil { return analysisState ?? "확인 필요" }
+        if held { return StoryState.held.rawValue }
         if managed && step > 0 && !ready { return "설계 전" }
         if step == 7 { return stageTitle }
         if step == 0 && requirements.isEmpty { return "분석 전" }
@@ -460,6 +463,7 @@ extension Feature {
         drafted = rows
         let ids = changed.map { requirementID(at:$0) }.joined(separator:", ")
         let reopened = step >= 1 && changed.contains(where:active.contains)
+            reopenDesign("요구사항 변경 · \(ids)",note:"\(ids)의 요구사항이 변경되었습니다. 해당 항목만 다시 설계하고 나머지 항목의 API는 그대로 유지하세요.")
             for i in changed { edits?[i] = nil }
         }
         var item: Feature?
@@ -469,6 +473,11 @@ extension Feature {
         for r in resolved { decide(r.question,answer:r.answer) }
         history.append("요구사항 추가 · 추가 \(proposal.added.count)건, 수정 \(changed.count)건\(resolved.isEmpty ? "" : ", 보류 결정 \(resolved.count)건") 반영")
         return (item,reopened)
+    }
+    /// 1단계를 다시 연다. 요구사항별 설계(edits)는 지우지 않으므로 designPrompt가 다시 설계할 때 참고 자료로 전달한다.
+    mutating func reopenDesign(_ reason:String,note:String) {
+        reopen(1,reason:reason)
+        revisions[1] = note
     }
     struct HistoryRow {
         let index: Int

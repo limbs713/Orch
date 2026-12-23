@@ -321,6 +321,12 @@ func noticeCheck() throws {
     let auto = edited(ready) { $0.gates = [false,true,true] }
     assert(auto.state(busy:false) == .waiting && change([fresh],[auto]).post.isEmpty)
 
+    // 다른 태스크의 API를 기다리는 동안에는 예전 설계가 있어도 승인을 요청하지 않는다. 기다림이 끝나면 다시 요청한다.
+    let designed1 = edited(ready) { $0.step = 1; $0.designLevel = 1; $0.edits = [0:Feature.samples[2].plans[0]]; $0.part = StoryPart(story:UUID(),storyTitle:"도서 신청",quotes:[]) }, held = edited(designed1) { $0.part?.held = true }
+    assert(NoticeStory(designed1,busy:false)?.todo.map(\.id) == ["\(id).approval.1"] && held.state(busy:false) == .held && NoticeStory(held,busy:false)?.todo == [])
+    assert(change([ready],[held],on:all).post.map(\.kind) == [.progress] && change([designed1],[held]).clear == ["\(id).approval.1"] && change([held],[designed1]).post.map(\.id) == ["\(id).approval.1"])
+    assert(NoticeStory(edited(held) { $0.designLevel = 0; $0.edits = nil },busy:false)?.todo == [])
+
     // 자동 승인이어도 답할 결정이 있으면 알린다. 보류한 질문은 세지 않고, 답한 뒤에는 같은 단계의 승인으로 바뀐다.
     let asked = try edited(fresh) { $0.gates = [false,true,true] }.analyzed(analysis + question)
     made = change([fresh],[asked],was:true)

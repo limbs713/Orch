@@ -67,6 +67,7 @@ extension Feature {
     }
     var blocker: String? {
         if failed { return "실패 원인을 확인해 주세요." }
+        if held { return "다른 태스크의 API 설계가 승인되면 시작합니다." }
         if requirements.isEmpty { return "요구사항을 먼저 작성해 주세요." }
         if !ready { return "해당 단계의 설계를 먼저 완료해 주세요." }
         if step > 0 && plans.count != requirements.count { return "연결되지 않은 API가 있습니다." }

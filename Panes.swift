@@ -14,6 +14,8 @@ struct AnalysisJob: Codable, Identifiable {
     var owner = getpid()
     /// 에이전트 방식(Claude Code): 작업 공간 루트, 파일 수정 허용 여부, 작업 전 작업 공간 스냅샷(Git tree).
     var root:String?, writes:Bool?, snapshot:String?
+    /// 1단계에 전달한 상대 태스크의 명세. 설계를 받아들이면 태스크에 기록한다. 앱을 다시 실행해 이어받아도 실제로 전달한 명세가 남도록 작업과 함께 저장한다.
+    var apis:[UUID:Spec]?
     /// 소스 폴더 없이 실행하는 Claude Code 작업에 할 일 목록 도구만 허용하는지.
     var todo:Bool?
     /// 소스 폴더의 사본이 여러 개일 때 에이전트에게 알려 준 폴더 이름. 첫 항목이 스토리의 폴더이다.
@@ -22,6 +24,7 @@ struct AnalysisJob: Codable, Identifiable {
         guard agent.cli == "Claude Code" else { return "" }
         guard root != nil else { return todo == true ? "TaskCreate,TaskUpdate" : "" }
     }
+    /// 차례가 왔을 때 지금 선택한 에이전트로 다시 만든 작업. 기다리는 동안 설정이 바뀌었으면 예전 에이전트로는 실행할 수 없다. 시작 시각도 지금으로 바뀐다.
     func file(_ name:String) -> URL { directory.appendingPathComponent(name) }
     func cancel() { try? Data().write(to:file("cancel")) }
     static let minutesKey = "orch.env.agentMinutes"

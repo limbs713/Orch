@@ -1,6 +1,7 @@
 import SwiftUI
 
 private struct ValidationFailure: LocalizedError { let errorDescription:String? }
+private struct APIWithdrawn: Error {}   // 설계를 시작하기 전에 상대 태스크의 승인이 풀렸다.
 
 extension Workspace {
 
@@ -20,6 +21,7 @@ extension Workspace {
     /// Adds the feature split off from answered holds (its own work space) and starts its design.
     func splitHeld(_ i:Int) {
         guard !locked, let item = items[i].spinOff(number:items.count+1) else { return }
+        items.adopt(item); save(); startAnalysis(items.count-1)
     }
         }
         // 바깥의 i를 가려서 await 뒤에 예전 위치를 쓰면 컴파일되지 않게 한다. `_ = i`는 쓰지 않는 값이라는 경고를 막는다.
@@ -51,10 +53,13 @@ extension Workspace {
     }
     func resumeAgent(_ i:Int) {
         guard let job = AnalysisJob.restore(id), job.stage == (amending ? 0 : items[i].step) else {
+            if let stage = items[i].lostJob() { startAnalysis(i,stage:stage) }
+            return
         }
         startAnalysis(i,resume:job)
     }
         // A stage-0 job after review analyzes added requirements only; it must not change or block this pipeline.
+        if resume == nil, items.hold(id,stage:stage) { save(); return }
         guard let agent = resume?.agent ?? Analyst.current(stage) else {
             save(); return
         }
@@ -62,9 +67,18 @@ extension Workspace {
         // runTests와 같은 이유로 바깥의 i를 가린다. 끝부분에서 다시 구한 i만 쓸 수 있다.
         tasks[id] = Task { @MainActor [i = ()] in _ = i
             do {
+                if resume == nil {
+                    try await turn(id)
+                    items[id].analysisAgent = job.agent.label
+                    if !amending { items[id].analysisState = "실행 중" }
+                    save()
+                }
                 if amending { items[id].amendmentError = nil } else { items[id].analysisState = "완료"; items[id].repairReason = nil }
                 if stage < 3 && !amending { items[id].repairCount = 0 }
                 items[id].history.append("\(stages[stage]) · 작업 완료")
+            } catch is APIWithdrawn where !Task.isCancelled {
+                again = true; items[id].analysisState = nil; items[id].analysisError = nil
+                items[id].history.append("상대 태스크의 API 설계를 다시 기다립니다.")
             } catch {
                 let cancelled = Task.isCancelled
                 let state = cancelled ? "중단됨" : "실패"
@@ -89,6 +103,10 @@ extension Workspace {
             Task.detached(priority:.utility) { Worktree.removeSources(job.id) }
             if let restart {
         }
+    }
+    func turn(_ id:UUID) async throws {
+        outputs[id] = "다른 작업이 끝나면 시작합니다."
+        outputs[id] = nil; jobs[id] = jobs[id].map { $0.renewed(Analyst.current($0.stage)) }
     }
         let stage = job.stage, original = items[id]
         let config = original.config
@@ -127,8 +145,12 @@ extension Workspace {
         if !resuming {
             current.folders = copy?.names(config.path)
             let rule:(folder:String?,notice:String) = stage < 3 ? (nil,"") : original.pathRule(top:root.flatMap { try? FileManager.default.contentsOfDirectory(atPath:$0.path) } ?? [])
+            // 순서를 기다리거나 사본을 만드는 동안 상대의 승인이 풀렸으면 명세 없이 설계하지 않는다.
+            if stage == 1 && !items.awaited(by:items[id]).isEmpty { throw APIWithdrawn() }
+            else if stage < 3 { prompt = original.designPrompt(stage) + contracts }
             else {
                 if let root { old = await Task.detached { original.oldTests(stage,root:root,base:base) }.value }
+                prompt = original.codePrompt(stage,failure:original.repairReason,agentic:agentic,old:old.keys.sorted(),folder:rule.folder) + contracts
             }
             if let instruction = original.jobInstructions?[stage] { prompt += "\n사용자가 추가한 지시: \(instruction)" }
             if stage == 0 && (agentic || todo) { prompt = prompt.replacingOccurrences(of:"도구를 사용하지 말고, ",with:"") }
@@ -196,6 +218,21 @@ extension Workspace {
         } else {
             items[id].failed = true; items[id].repairReason = String(evidence.log.suffix(6000))
         }
+    }
+}
+
+    waiting.wrappedValue.append(id)
+    defer { waiting.wrappedValue.removeAll { $0 == id } }
+}
+extension Feature {
+    /// 앱을 다시 실행했는데 저장된 작업이 없을 때의 처리. 처음부터 다시 시작할 단계를 돌려주고, 다시 시작하지 않으면 오류로 표시한다.
+    mutating func lostJob() -> Int? {
+        pendingJob = nil
+        // 요구사항 추가는 analysisState를 바꾸지 않아 순서를 기다렸는지 알 수 없다. 사용자의 요청을 지우지 않도록 언제나 다시 분석한다.
+        let queued = analysisState == "순서 대기"
+        analysisState = "중단됨"
+        if queued { return step }
+        analysisError = "저장된 작업을 찾지 못했습니다. 이 단계부터 다시 실행해 주세요."; return nil
     }
 }
 
