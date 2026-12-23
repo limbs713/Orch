@@ -364,6 +364,8 @@ private struct DesignComparison: View {
                         ForEach(changes,id:\.self) { key in
                             Text(key).font(.headline)
                             HStack(alignment:.top,spacing:10) {
+                                comparisonColumn("이전",before[key] ?? "항목 없음",amber)
+                                comparisonColumn("현재",current[key] ?? "항목 없음",green)
                             }
                         }
                     }.frame(maxWidth:.infinity,alignment:.leading).textSelection(.enabled)
@@ -378,5 +380,12 @@ private struct DesignComparison: View {
         }.padding(24).frame(width:820,height:580)
             .orchConfirm("\(stages[target]) 단계로 돌아갈까요?",isPresented:$confirm,message:"현재 설계를 저장하고 이후 단계의 승인과 검증 결과를 초기화합니다.",confirm:"재검토 시작",role:.danger) { reopen(target) }
     }
+}
+/// 두 내용을 나란히 비교하는 화면의 한쪽
+func comparisonColumn(_ label:String,_ value:String,_ color:Color) -> some View {
+    VStack(alignment:.leading,spacing:6) {
+        Text(label).font(.caption.bold()).foregroundStyle(color)
+        jsonText(value)
+    }.frame(maxWidth:.infinity,alignment:.leading).padding(10).background(color.opacity(0.07),in:RoundedRectangle(cornerRadius:8))
 }
 #endif

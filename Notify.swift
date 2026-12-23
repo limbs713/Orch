@@ -57,6 +57,11 @@ private func brief(_ text:String) -> String {
 struct NoticeStory: Equatable {
     enum Next: String { case generate, run, record, redesign, move }   // 테스트 단계에서 사용자가 눌러야 하는 버튼. record는 직접 확인한 결과의 기록, redesign은 상대 API가 정해진 뒤의 재설계
     let todo: [Notice]
+    /// 저장소별 태스크로 나누는 스토리. 태스크의 상태는 태스크마다 알리므로 나누지 못한 것만 알린다.
+    init(_ story:Story,busy:Bool) {
+        // 사용자가 직접 중단한 것은 알리지 않는다. failSplit에서 저장하는 문구와 같아야 한다.
+        let error = busy || story.splitError == "나누기를 중단했습니다." ? nil : story.splitError
+    }
         guard let id = f.workID else { return nil }
         // 요구사항 추가 분석은 현재 단계를 바꾸지 않으므로 실행 중으로 보지 않는다. 기준은 resumeAgent와 같다.
         let working = busy && !(f.pendingJob != nil && f.lastStage == 0 && f.step > 0)
@@ -72,6 +77,7 @@ struct NoticeStory: Equatable {
             let holds = proposal.resolved?.count ?? 0
             add(.approval,0,"추가한 요구사항의 변경 내용을 검토해 주세요","\(stages[0]) · 추가 \(proposal.added.count)건, 수정 \(proposal.modified.count)건" + (holds > 0 ? ", 보류 결정 \(holds)건" : ""),request:"amendment")
         }
+            if !changed.isEmpty { add(.problem,1,"사용하는 API가 바뀌었습니다",changed.names + "의 API가 바뀌었습니다. 설계를 유지할지 다시 설계할지 정해 주세요.",request:"api") }
             if state == .attention {
                 let message = f.analysisError ?? f.testError
             } else if f.step == 0 && f.ready && f.unansweredCount > 0 {
@@ -96,6 +102,7 @@ struct NoticeStory: Equatable {
         func add(_ kind:NoticeKind,_ stage:Int,_ title:String,_ body:String,request:String? = nil) {
             list.append(Notice(kind:kind,story:id,stage:stage,request:request,title:title,place:place,body:body))
         }
+        if done && !old.done { add(.done,step,"\(unit)를 완료했습니다","모든 단계를 마치고 완료로 옮겼습니다.") }
         else if next == .run && old.next != .run && step == old.step { add(.progress,step,"\(stages[step]) 파일을 만들었습니다","테스트를 실행할 수 있습니다.") }
         // 다시 요청하기 전까지 값이 남아 있으므로 할 일로 세지 않는다.
         return list
@@ -224,6 +231,7 @@ struct NoticeWatch: ViewModifier {
 extension Workspace {
     /// 사용자가 지금 보고 있는 스토리
         guard NSApplication.shared.isActive, NSApplication.shared.keyWindow != nil, !["설정","프로젝트 설정","새 스토리"].contains(modal) else { return nil }
+        guard showAgents else { return openedStory?.id ?? f.workID }
         return session.flatMap { jobs[$0] != nil ? $0 : nil }
     }
     func checkNotices() {
@@ -236,9 +244,11 @@ extension Workspace {
         let notifier = Notifier.shared
         // 첫 확인 전에는 onAppear가 화면을 다시 정하므로 기다린다.
         guard let target = notifier.opened, notifier.stories != nil else { return }
+        guard i != nil || stories[target.story] != nil else { notifier.opened = nil; return }
         // 알림이 가리키는 검토 창이 이미 열려 있다. 남겨 두면 검토를 마친 뒤에 화면이 다시 바뀐다.
         if modal == "요구사항 변경 검토" && i == index && target.stage == 0 { notifier.opened = nil; return }
         // 그 밖의 창은 입력 중일 수 있으므로 닫힐 때까지 기다린다.
+        guard ["","변경 내역","버전 비교","실행 기록","설계와 테스트 비교","검증 요약","달라진 API"].contains(modal) else { return }
         // 문서 내보내기 창은 modal을 쓰지 않는다. 열려 있을 때 이동하면 다른 스토리의 문서를 저장하게 된다. 읽기 전용 창 위에 열린 경우도 기다린다.
         notifier.opened = nil; modal = ""
     }
@@ -436,6 +446,32 @@ func noticeCheck() throws {
     assert(change([ready,other],[other]) == ([],(news + [approval]).sorted()) && change([ready,other],[ready,other],viewing:id) == ([],news))
     assert(Set(news).isSuperset(of:[made.post[0].id] + change([files],[tested],on:quiet).post.map(\.id) + change([review],[finished],on:all).post.map(\.id)))
     assert(change([edited(fresh) { $0.workID = second },fresh],[ready,other]).post.map(\.id) == [approval,"\(second).problem.0"])
+
+    // 사용하는 API가 바뀐 태스크: 다른 할 일과 따로 한 번만 알린다. 실행하는 동안과 완료한 뒤에는 알리지 않고, 정하면 지운다.
+    var backend = designed1; backend.workID = UUID(); backend.title = "backend"
+    func watch(_ f:Feature,busy:Bool = false,_ changed:[Feature]) -> [NoticeStory] { [NoticeStory(f,busy:busy,changed:changed)!] }
+    func compare(_ old:[NoticeStory],_ new:[NoticeStory],viewing:UUID? = nil) -> (post:[Notice],clear:[String]) { noticeChanges(from:old,to:new,viewing:viewing,on:all) }
+    let api = "\(id).problem.api"
+    made = compare(watch(designed1,[]),watch(designed1,[backend]))
+    assert(made.post.map(\.id) == [api] && made.clear.isEmpty && made.post[0].kind == .problem && made.post[0].stage == 1 && made.post[0].title == "사용하는 API가 바뀌었습니다" && made.post[0].body == "‘backend’의 API가 바뀌었습니다. 설계를 유지할지 다시 설계할지 정해 주세요." && made.post[0].place == "테스트 · 도서 신청 · 검색")
+    assert(compare(watch(designed1,[backend]),watch(designed1,[backend])) == ([],[]) && compare(watch(designed1,[backend]),watch(designed1,[])) == ([],[api]) && compare(watch(designed1,[]),watch(designed1,[backend]),viewing:id).post.isEmpty)
+    assert(watch(designed1,busy:true,[backend])[0].todo.isEmpty && watch(edited(designed1) { $0.step = 7; $0.complete() },[backend])[0].todo.isEmpty && NoticeStory(designed1,busy:false)?.todo.map(\.id) == ["\(id).approval.1"])
+    assert(watch(edited(designed1) { $0.step = 1; $0.gates[1] = false },[backend])[0].todo.map(\.id) == [api])   // 자동 승인을 멈춘 태스크도 알린다.
+    // 태스크의 완료는 태스크라고 부른다.
+    let last7 = edited(designed1) { $0.step = 7 }
+    assert(change([last7],[edited(last7) { $0.complete() }],on:all).post.map(\.title) == ["태스크를 완료했습니다"] && change([review],[finished],on:all).post.map(\.title) == ["스토리를 완료했습니다"])
+
+    // 태스크를 나누지 못한 스토리. 나누는 중이거나 사용자가 중단했으면 알리지 않는다.
+    var split = Story(project:"테스트",title:"도서 신청",spec:"원문",gates:[true,true,true],history:[]); let whole = split; split.splitError = "연결된 소스 폴더를\n읽지 못했습니다."
+    let broken = "\(split.id).problem.0"
+    made = compare([NoticeStory(whole,busy:true)],[NoticeStory(split,busy:false)])
+    assert(made.post.map(\.id) == [broken] && made.post[0].title == "태스크를 나누지 못했습니다" && made.post[0].place == "테스트 · 도서 신청" && made.post[0].body == "연결된 소스 폴더를 읽지 못했습니다." && made.post[0].stage == 0 && made.post[0].story == split.id)
+    assert(compare([NoticeStory(split,busy:false)],[NoticeStory(split,busy:false)]) == ([],[]) && compare([NoticeStory(split,busy:false)],[NoticeStory(split,busy:true)]).clear == [broken] && compare([NoticeStory(whole,busy:true)],[NoticeStory(split,busy:false)],viewing:split.id).post.isEmpty)
+    var halted = whole; _ = halted.failSplit(CancellationError(),cancelled:true,retried:false)
+    assert(halted.splitError != nil && NoticeStory(halted,busy:false).todo.isEmpty && compare([NoticeStory(whole,busy:true)],[NoticeStory(halted,busy:false)]) == ([],[]) && NoticeStory(whole,busy:false).todo.isEmpty)
+    // 형식 오류의 자세한 내용은 알림에도 넣지 않는다.
+    var format = whole; _ = format.failSplit(SplitFormatError(errorDescription:"tasks[0] · 오류"),cancelled:false,retried:true)
+    assert(NoticeStory(format,busy:false).todo.map(\.id) == [broken] && !NoticeStory(format,busy:false).todo[0].body.contains("tasks["))
 
     func command(_ text:String) -> Notice { Notice.command(testing,stage:3,request:"r1",command:text)! }
     let short = command("npm run build"), fifty = String(repeating:"a",count:50)

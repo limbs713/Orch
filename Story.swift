@@ -76,6 +76,7 @@ struct StoryLine: Equatable {
     let id: UUID?          // 나눈 스토리는 Story.id, 기존 스토리는 workID. 실행한 적이 없는 스토리에는 없다.
     let split: Bool        // 태스크로 나누는 스토리인지
     let project: String, folder: StoryFolder
+    let items: [Int]       // 태스크의 위치. 순서는 스토리 화면의 카드와 같다. 기존 스토리이면 자기 위치 하나이다.
     /// 화면에서 줄을 구분하는 값. 기존 스토리는 지금처럼 위치로 구분한다.
     var key: AnyHashable { if split, let id { AnyHashable(id) } else { AnyHashable(items[0]) } }
 }
@@ -85,6 +86,7 @@ func storyLines(_ items:[Feature],_ stories:[Story]) -> [StoryLine] {
     let lines = items.indices.compactMap { i -> StoryLine? in
         // 스토리 정보를 읽지 못했으면 태스크를 각각 한 줄로 보여 준다.
         guard let id = items[i].part?.story, let all = own[id] else { return StoryLine(id:items[i].workID,split:false,project:items[i].project,folder:items[i].folder,items:[i]) }
+        return all[0] == i ? StoryLine(id:id,split:true,project:items[i].project,folder:all.allSatisfy { items[$0].folder == .done } ? .done : .active,items:items.cards(id)) : nil
     }
     return lines + stories.filter { own[$0.id] == nil }.map { StoryLine(id:$0.id,split:true,project:$0.project,folder:.active,items:[]) }
 }
@@ -115,11 +117,16 @@ extension Feature {
         if vaultSavedAt != nil { vaultTitle = vaultName }
         part?.storyTitle = name
     }
+    /// Agent 화면에 쓰는 이름. 태스크의 이름은 저장소의 이름이라 다른 스토리와 겹치므로 스토리 이름을 붙인다.
+    var agentName: String { part.map { "\($0.storyTitle) › \(title)" } ?? title }
+    /// 저장소를 맡은 이유. 나누기 결과로 만든 태스크가 아니면 어떻게 만들었는지 알린다.
+    var partReason: String { part?.reason ?? (part?.origin == nil ? "직접 추가한 태스크입니다." : "다른 태스크에서 분리한 태스크입니다.") }
 }
 
 /// 나누기 결과에서 검사를 통과한 내용
     let droppedQuotes, droppedUses: Int   // 버린 구절과 의존의 수
 }
+/// 오류 내용을 덧붙여 한 번만 자동으로 다시 실행할 형식 오류. 문구는 에이전트에게 전달하고 이력에 남긴다.
 struct SplitFormatError: LocalizedError { let errorDescription: String? }
 
 extension ProjectConfig {
@@ -149,6 +156,7 @@ extension Story {
         pendingJob = nil
     }
     /// 나누지 못하고 끝났을 때의 처리. 자동으로 다시 실행해야 하면 에이전트에게 알려 줄 형식 오류를 돌려주고, 아니면 이유를 남긴다. retried는 이미 자동으로 다시 실행한 작업인지를 나타낸다.
+        // 형식 오류의 문구는 에이전트가 읽는 내용이라 화면에는 결과만 알린다.
         return again ? message : nil
     }
 }
@@ -275,6 +283,21 @@ extension Story {
         }
     }
 }
+/// 설계할 때 받은 명세와 지금 명세의 endpoint 하나에서 달라진 내용
+struct APIChange: Equatable { let endpoint: String, removed, added: [String] }
+/// 두 명세의 모양(Spec.shape)을 비교해서 빠진 줄과 추가된 줄을 endpoint별로 묶는다.
+func apiChanges(_ old:[String],_ new:[String]) -> [APIChange] {
+    // 한 줄은 "GET /books", "GET /books 요청 id", "GET /books 200", "GET /books 200 name" 가운데 하나이다. endpoint는 acceptDesign에서 확인하므로 언제나 두 단어이다.
+    func grouped(_ lines:Set<String>,whole:String) -> [String:[String]] {
+        lines.reduce(into:[String:[String]]()) { list,line in
+            let words = line.split(separator:" ",maxSplits:3).map(String.init)
+            let text = words.count < 3 ? whole : words[2] == "요청" ? words.dropFirst(2).joined(separator:" ") : "응답 " + words.dropFirst(2).joined(separator:" · ")
+            list[words.prefix(2).joined(separator:" "),default:[]].append(text)
+        }.mapValues { $0.sorted() }   // API 전체, 요청, 응답의 순서가 된다.
+    }
+    let removed = grouped(Set(old).subtracting(new),whole:"삭제된 API"), added = grouped(Set(new).subtracting(old),whole:"새 API")
+    return Set(removed.keys).union(added.keys).sorted().map { APIChange(endpoint:$0,removed:removed[$0] ?? [],added:added[$0] ?? []) }
+}
 extension Feature {
     /// 다른 태스크가 이 태스크의 API를 사용해도 되는지. 1단계로 돌아가면 다시 승인할 때까지 false이다.
     /// 다른 태스크의 API 설계를 기다리는 중인지
@@ -338,6 +361,12 @@ extension [Feature] {
         return wait
     }
     /// 기다리던 API가 모두 승인되어 설계를 시작할 태스크의 위치. 검토할 요구사항 변경이 있으면 검토를 마친 뒤에 시작한다.
+    /// 자동으로 승인해도 되는지
+    func autoApproves(_ f:Feature) -> Bool { !f.held && pauseNotice(f) == nil }
+    func pauseNotice(_ f:Feature) -> String? {
+        guard f.step > 0 else { return nil }
+        let changed = changedAPIs(for:f), given = f.part?.apis ?? [:]
+        if !changed.isEmpty { return changed.names + "의 API가 바뀌어 자동 승인을 멈췄습니다. 위의 안내에서 설계를 유지하거나 다시 설계해 주세요." }
     }
     func changedAPIs(for f:Feature) -> [Feature] {
             // 설계를 유지한 뒤에 상대의 명세가 설계할 때 받은 명세로 돌아오면 설계와 맞으므로 안내하지 않는다.
@@ -351,9 +380,20 @@ extension [Feature] {
         self[id].part?.seen = seen
         self[id].history.append(others.names + "의 API 변경 확인 · 설계 유지")
     }
+    /// 바뀐 API나 기다리던 API에 맞춰 다시 설계하도록 1단계를 연다. 실행 중이 아닐 때만 부르고, true이면 이어서 startAnalysis를 부른다.
+    /// 상대의 명세가 비었거나 설계를 유지하기로 했으면 바뀐 API가 없어도 기다리는 요구사항이 남는다.
     mutating func redesign(_ id:UUID) -> Bool {
+        let others = changedAPIs(for:self[id])
+        if !others.isEmpty {
+            self[id].snapshot("API 변경 전")
+            self[id].reopenDesign("\(others.names)의 API 변경",note:"\(others.names)의 API가 변경되었습니다. 바뀐 API를 사용하는 항목만 다시 설계하고 나머지 항목의 API는 그대로 유지하세요. 기다리던 API가 정해진 항목도 다시 설계하세요.")
+        } else if !self[id].awaitedAPIs.isEmpty {
+            self[id].snapshot("기다리던 API 확인 전")
+            self[id].reopenDesign("기다리던 API 확인",note:"기다리던 API가 정해진 항목을 다시 설계하고, 나머지 항목의 API는 그대로 유지하세요.")
+        } else { return false }
         return true
     }
+    var names: String { map { "‘\($0.title)’" }.joined(separator:", ") }
     /// 분리된 항목을 추가한다. 원래 태스크의 API를 사용하던 태스크는 분리된 태스크의 API도 사용한다.
     mutating func adopt(_ item:Feature) {
         if let id = item.workID, let origin = item.part?.origin {
@@ -682,6 +722,9 @@ import SwiftUI
         let broken = SplitFormatError(errorDescription:"tasks[0] · 오류"); var s = running, job = AnalysisJob(agent:agent)
         precondition(job.retried == nil && s.failSplit(broken,cancelled:false,retried:job.retried == true) == "tasks[0] · 오류" && s.splitError == nil && s.history.count == 1)
         job.retried = true; job = try JSONDecoder().decode(AnalysisJob.self,from:JSONEncoder().encode(job))
+        // 자세한 오류는 이력에만 남기고, 화면에는 에이전트에게 돌려주는 문구를 보여 주지 않는다.
+        precondition(s.failSplit(broken,cancelled:false,retried:job.retried == true) == nil && s.splitError?.hasPrefix("에이전트가 출력한 결과의 형식이 맞지 않아 태스크를 만들지 못했습니다.") == true && s.splitError?.contains("tasks[") == false)
+        precondition(s.history == ["형식 오류로 다시 실행","실패"].map { "태스크 나누기 · \($0) · tasks[0] · 오류" })
         // 다른 실패와 중단은 다시 실행하지 않는다. 형식 오류가 난 순간에 중단해도 같다.
         for (error,cancelled,text) in [(PaneError("작업 시간이 초과됐습니다."),false,"작업 시간이 초과됐습니다."),(CancellationError(),true,"나누기를 중단했습니다."),(broken,true,"나누기를 중단했습니다.")] as [(Error,Bool,String)] {
             var s = running; precondition(s.failSplit(error,cancelled:cancelled,retried:false) == nil && s.splitError == text && s.history.last?.hasSuffix(text) == true); s.pendingJob = nil; precondition(starts([s]).isEmpty)
@@ -903,6 +946,10 @@ import SwiftUI
         func count(_ project:String,_ folder:StoryFolder) -> Int { lines.count { $0.project == project && $0.folder == folder } }
         precondition(count("P",.active) == 3 && count("P",.done) == 0 && count("Q",.active) == 1 && count("Q",.done) == 2)
         precondition(lines.map(\.key) == [AnyHashable(0),AnyHashable(a.id),AnyHashable(2),AnyHashable(b.id),AnyHashable(new.id),AnyHashable(next.id)])
+        // 태스크는 스토리 화면의 카드와 같은 순서로 놓고, 스토리의 자리는 첫 태스크의 자리 그대로이다.
+        var user = piece(a), maker = piece(a); maker.part?.provides = ["신청 API"]; user.part?.needs = [Need(workID:maker.workID!,api:"신청 API")]
+        let mixed = [user,plain,piece(a),maker], line = storyLines(mixed,[a])
+        precondition(line.map(\.items) == [[3,0,2],[1]] && line.map(\.id) == [a.id,plain.workID] && line[0].items == mixed.cards(a.id) && relocated(storyLines(Array(mixed.dropLast()),[a]),line) == [])
         // 기존 스토리만 있으면 스토리마다 한 줄이고 순서와 위치가 같다.
         let olds = storyLines(Feature.samples,[]); precondition(olds.map(\.items) == Feature.samples.indices.map { [$0] } && olds.map(\.folder) == Feature.samples.map(\.folder) && olds.allSatisfy { !$0.split })
         // 스토리 정보를 읽지 못했으면 태스크를 각각 한 줄로 보여 준다.
@@ -1100,8 +1147,22 @@ import SwiftUI
         try redo(&kept,"name","또 다른 설명"); precondition(changed(kept).isEmpty); try redo(&kept,"title"); precondition(changed(kept) == [s])
         // 다시 설계하면 요구사항이 변경됐을 때처럼 1단계를 열고, 지금 API를 참고 자료로 남긴다. 새 설계를 받아들이면 확인한 기록을 지운다.
         kept[u].step = 5; let versions = kept[u].versions?.count ?? 0; precondition(kept.redesign(u) && kept[u].step == 1 && kept[u].gates[1] && !kept[u].ready && changed(kept).isEmpty && kept[u].versions?.count == versions + 1)
+        precondition(kept[u].revisions[1] == "‘backend’의 API가 변경되었습니다. 바뀐 API를 사용하는 항목만 다시 설계하고 나머지 항목의 API는 그대로 유지하세요. 기다리던 API가 정해진 항목도 다시 설계하세요." && kept[u].versions?.last?.label == "API 변경 전" && kept[u].designPrompt(1).contains("FR-01-01 · 기존 API") && kept[u].history.contains { $0.hasSuffix("→ API·아키텍처 · ‘backend’의 API 변경") })
         precondition(!kept.hold(u,stage:1)); try kept[u].acceptDesign(design(ui,["GET /ui"]),job:deliver(kept,u).job)
         precondition(changed(kept).isEmpty && kept[u].part?.seen == nil && kept[u].part?.apis?[s]?.shape.contains("GET /books 200 items.title") == true)
+
+        // 상대의 API가 바뀌지 않아도 기다리는 요구사항이 남아 있으면 다시 설계할 수 있다. 상대의 명세가 비어 있어서 바뀐 것이 없다.
+        items = [server,ui]; items[u].part?.loose = [s]
+        let awaiting = #"{"architecture":{"components":[{"name":"화면","role":"요청"}],"links":[]},"contracts":[{"fr":"FR-01-01","noAPI":{"waiting":"‘backend’의 조회 API","reason":"이유","targets":[{"kind":"화면","name":"a.tsx","change":"목록"}]}}]}"#
+        try items[u].acceptDesign(awaiting,job:deliver(items,u).job); items[u].advance(); try items[u].acceptDesign(details,stage:2); items[u].step = 5
+        try items[s].acceptDesign(design(server,[path]),stage:1); items[s].edits?[0]?.endpoint = ""; items[s].advance()
+        let stuck = items[u], saved = stuck.versions!.count; precondition(changed(items).isEmpty && stuck.awaitedAPIs.count == 1 && stuck.blocker == "상대 API가 정해진 뒤 설계를 다시 해 주세요.")
+        precondition(items.redesign(u) && items[u].step == 1 && items[u].gates[1] && !items[u].ready && items[u].edits?[0]?.noAPI?.waiting == "‘backend’의 조회 API" && items[u].designPrompt(1).contains("‘backend’의 조회 API"))
+        precondition(items[u].revisions[1] == "기다리던 API가 정해진 항목을 다시 설계하고, 나머지 항목의 API는 그대로 유지하세요." && items[u].history.contains { $0.hasSuffix("→ API·아키텍처 · 기다리던 API 확인") } && items[u].versions?.count == saved + 1 && items[u].versions?.last?.label == "기다리던 API 확인 전")
+        // 바뀐 상대와 기다리는 요구사항이 함께 있으면 바뀐 상대를 알린다. 둘 다 없으면 아무것도 바꾸지 않는다.
+        var together = items; together[u] = stuck; together[s].edits?[0]?.endpoint = path; precondition(changed(together) == [s] && together.redesign(u) && together[u].step == 1 && together[u].revisions[1]?.hasPrefix("‘backend’의 API가 변경되었습니다.") == true && together[u].revisions[1]?.hasSuffix("기다리던 API가 정해진 항목도 다시 설계하세요.") == true)
+        var settled = items; settled[u] = stuck; settled[u].edits?[0]?.noAPI?.waiting = nil
+        precondition(changed(settled).isEmpty && !settled.redesign(u) && settled[u].step == 5 && settled[u].revisions == stuck.revisions && settled[u].designLevel == stuck.designLevel && settled[u].gates == stuck.gates && settled[u].history == stuck.history && settled[u].versions?.count == saved)
 
         // 분리된 태스크의 API도 사용하는 것으로 본다. 이미 설계했으면 승인될 때 안내하고, 설계하기 전이면 함께 기다린다.
         items = [server,ui,Feature.samples[0]]; try items[s].acceptDesign(design(server,[path]),stage:1); items[s].advance()
@@ -1117,6 +1178,48 @@ import SwiftUI
         // 보류한 요구사항과 추가한 요구사항으로 만든 태스크도 같은 방법으로 추가된다.
         var source = waiting; source[s].amendments = ["필터"]; source[s].proposal = Amendment(added:[Requirement("필터","필터",references:["필터"],Scenario("a","b","c"))],decisions:[[]],modified:[:])
         source.adopt(source[s].applyAmendment(number:9).added!); precondition(source[u].part?.needs?.suffix(2).allSatisfy { $0.workID == source[3].workID } == true)
+    }
+
+    @MainActor static func checkScreens() throws {
+        // 달라진 줄만 endpoint별로 묶는다. API 전체, 요청, 응답의 순서로 놓고, 순서만 다르면 달라진 것이 아니다.
+        let old = ["GET /a","GET /a 200","GET /a 200 id","GET /a 404","GET /a 요청 path id","GET /b","GET /b 200"]
+        precondition(apiChanges(old,old.reversed()).isEmpty && apiChanges([],[]).isEmpty)
+        precondition(apiChanges(old,["GET /a","GET /a 200","GET /a 200 name","GET /a 200 items.a b","GET /a 409","GET /a 요청 path id","GET /a 요청 on","POST /c","POST /c 201","POST /c 요청 body on"]) == [
+            APIChange(endpoint:"GET /a",removed:["응답 200 · id","응답 404"],added:["요청 on","응답 200 · items.a b","응답 200 · name","응답 409"]),
+            APIChange(endpoint:"GET /b",removed:["삭제된 API","응답 200"],added:[]),
+            APIChange(endpoint:"POST /c",removed:[],added:["새 API","요청 body on","응답 201"])])
+
+        // 상대의 명세가 바뀐 태스크
+        let story = UUID(), server = piece(story,"backend"), ui = piece(story,"frontend",uses:[server]), s = server.workID!, u = ui.workID!, path = "GET /books"
+        var items = [server,ui,Feature.samples[0]]
+        try items[s].acceptDesign(design(server,[path]),stage:1); items[s].advance(); try items[u].acceptDesign(design(ui,["GET /ui"]),job:deliver(items,u).job)
+        let same = items; items[s].reopenDesign("재검토",note:""); let review = items; try items[s].acceptDesign(design(server,[path],field:"name"),stage:1); items[s].advance(); let changed = items
+        precondition(apiChanges(changed[u].part!.apis![s]!.shape,changed[s].apiSpec.shape) == [APIChange(endpoint:path,removed:["응답 200 · items.id"],added:["응답 200 · items.name"])])
+
+        // 자동 승인을 멈춘 이유는 멈추는 조건과 함께 바뀐다. API가 바뀐 것을 먼저 알린다.
+        precondition(same.pauseNotice(same[u]) == nil && same.autoApproves(same[u]) && same.pauseNotice(same[2]) == nil)
+        precondition(changed.pauseNotice(changed[u]) == "‘backend’의 API가 바뀌어 자동 승인을 멈췄습니다. 위의 안내에서 설계를 유지하거나 다시 설계해 주세요." && !changed.autoApproves(changed[u]))
+        precondition(review.pauseNotice(review[u]) == "‘backend’의 API를 다시 검토하고 있어 자동 승인을 멈췄습니다." && !review.autoApproves(review[u]))
+        var first = changed; first[u].step = 0; precondition(first.pauseNotice(first[u]) == nil && first.autoApproves(first[u]))
+        var held = same; held[u].part?.held = true; precondition(held.pauseNotice(held[u]) == nil && !held.autoApproves(held[u]))   // 기다리는 이유는 따로 보여 준다.
+
+        // API가 바뀌면 확인 필요이고, 실행 중이거나 완료한 태스크와 실패한 태스크의 상태는 그대로이다.
+        func screen(_ items:[Feature],jobs:[UUID] = [],waiting:[UUID] = [],stories:[Story] = []) -> Workspace {
+            Workspace(jobs:Dictionary(uniqueKeysWithValues:jobs.map { ($0,AnalysisJob(agent:agent,stage:1)) }),tasks:Dictionary(uniqueKeysWithValues:jobs.map { ($0,Task {}) }),waiting:waiting,items:items,stories:stories,unread:[],vaultLink:nil,folders:[:])
+        }
+        func status(_ w:Workspace,_ i:Int = 1) -> String { let state = w.workState(i); return state.rawValue + " / " + w.workStatus(i,state) }
+        var done = changed, failed = changed; done[u].step = 7; done[u].designLevel = 2; done[u].completedAt = Date(); failed[u].analysisError = "오류"; failed[u].analysisState = "실패"
+        precondition([same,changed,review,held,done,failed].map { status(screen($0)) } == ["승인 대기 / 진행 중","확인 필요 / API 변경","승인 대기 / 진행 중","API 대기 / API 대기","완료 / 완료","확인 필요 / 실패"])
+        var step7 = changed; step7[u].step = 7; precondition(status(screen(step7)) == "확인 필요 / API 변경" && status(screen(changed),0) == "승인 대기 / 설계 전")
+        // 순서를 기다려도 상태는 작업 중이고 문구만 다르다. 실행 중인 수에는 넣지 않는다.
+        let waits = screen(changed,jobs:[s,u],waiting:[u]); precondition(status(waits) == "작업 중 / 순서 대기" && status(waits,0) == "작업 중 / 작업 중" && waits.runningJobs == 1 && waits.queued(u) && !waits.queued(s) && !waits.queued(nil))
+        precondition(status(screen([Feature.samples[2]]),0) == "승인 대기 / " + Feature.samples[2].status && screen([]).runningJobs == 0)
+
+        // Agent 화면은 태스크와 태스크를 나누는 스토리를 같은 함수로 읽는다. 나누는 스토리의 id는 items에 없다.
+        var plain = Feature.samples[2]; plain.workID = UUID(); let own = Self.story(), board = screen(changed + [plain],stories:[own])
+        let task = board.agentInfo(u,1), split = board.agentInfo(own.id,0), usual = board.agentInfo(plain.workID!,0)
+        // 나눈 이유가 없으면 어떻게 만든 태스크인지 알린다.
+        var part = ui; part.part?.reason = "이유"; precondition(part.partReason == "이유"); part.part?.reason = nil; precondition(part.partReason == "직접 추가한 태스크입니다."); part.part?.origin = s; precondition(part.partReason == "다른 태스크에서 분리한 태스크입니다.")
     }
 }
 #endif

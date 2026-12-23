@@ -397,6 +397,7 @@ struct Workspace: View {
             } else if modal == "변경 내역" { changesView
             } else if modal == "버전 비교" { versionView
             } else if modal == "실행 기록" { activityView
+            } else if modal == "달라진 API" { apiChangesView
             } else if modal == "새 스토리" {
                 NewFeature(project:settingsProject.isEmpty ? f.project : settingsProject, number:items.count+1, refreshFolders:{ await refreshFolders($0); AnalysisQueue.shared.add(AnalysisQueue.shared.pending(ProjectConfig.load($0))) }, openSettings:{ settingsProject = $0; show("프로젝트 설정") }) { feature in
                     if ProjectConfig.load(feature.project).splitNotice == nil { items.append(feature); focus(items.count-1); save(); modal = ""; startAnalysis(index); return }
@@ -453,6 +454,10 @@ struct Workspace: View {
         }
     }
     func badge(_ str:String,_ color:Color) -> some View { pill(str,color) }
+    /// 태스크나 기존 스토리 화면의 제목과 상태
+    @ViewBuilder var taskTitle: some View {
+        if f.step < 7, let check = f.mergeCheck, check.state == .merged { badge(check.summary,green).help(check.checkedAt) }
+    }
     var sidebar: some View {
         VStack(alignment:.leading,spacing:16) {
             HStack(spacing:9) {
@@ -507,6 +512,8 @@ struct Workspace: View {
         }
     }
     func storyRow(_ i:Int) -> some View {
+        let state = workState(i), status = workStatus(i,state)
+        let note = state == .working || state.rawValue == status ? status : "\(state.rawValue) · \(status)"
         let name = a.title
         return HStack(spacing:0) {
             if renaming == key {
@@ -542,6 +549,10 @@ struct Workspace: View {
                 Button("현재 단계로 돌아가기") { focus(index) }
             } else if f.managed && (4...6).contains(f.step) && jobs[f.workID] == nil {
                 testControls
+            } else if f.held && jobs[f.workID] == nil && f.analysisError == nil {
+                backButton.fixedSize()
+                Text(waitNotice(f)).lineSpacing(3).fixedSize(horizontal:false,vertical:true); Spacer()
+                if !items.awaited(by:f).isEmpty { Button("기다리지 않고 진행") { proceed(index) }.disabled(locked).fixedSize() }
             } else if jobs[f.workID] != nil || f.analysisError != nil || (f.step < 3 && !f.ready) {
                 analysisControls
             } else if f.waiting {
@@ -555,6 +566,8 @@ struct Workspace: View {
                 Spacer()
                 Button("수정 요청") { show("수정 요청") }
                 if f.hasNextResult { Button("\(stages[f.step+1]) 다시 실행") { advance(index,rerun:true) }.disabled(blocker != nil) }
+            } else if f.running, let notice = items.pauseNotice(f) {
+                Text(notice).lineSpacing(3).fixedSize(horizontal:false,vertical:true); Spacer()
             } else if f.running { ProgressView().progressViewStyle(OrchSpinner()); Text("자동 승인 대기 중"); Spacer() }
             else { stageFooter }
         }.controlSize(.large)

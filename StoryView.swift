@@ -71,6 +71,52 @@ private struct AnalysisWait: View {
 }
 
 extension Workspace {
+    func workState(_ i:Int) -> StoryState {
+    }
+    /// 사이드바의 도움말과 스토리 화면의 카드에 쓰는 자세한 상태. state는 workState의 값이다.
+    func workStatus(_ i:Int,_ state:StoryState) -> String {
+    }
+
+    // MARK: 태스크 화면
+    @ViewBuilder var taskNotes: some View {
+        if f.part != nil {
+            let changed = items.changedAPIs(for:f)
+            }
+        }
+    }
+    /// 바뀐 API나 기다리던 API에 맞춰 1단계를 다시 여는 버튼. 요구사항 단계로 돌아가 있으면 1단계를 열 수 없으므로 요구사항을 승인한 뒤에 누를 수 있다.
+    var redesignButton: some View {
+        Button("다시 설계") { if let id = f.workID, items.redesign(id) { save(); focus(index); startAnalysis(index) } }
+            .disabled(locked || tasks[f.workID] != nil || f.step == 0).help(f.step == 0 ? "요구사항을 승인한 뒤에 다시 설계할 수 있습니다." : "")
+    }
+    /// 설계할 때 받은 명세와 지금 명세를 상대 태스크와 endpoint별로 비교하는 창
+    var apiChangesView: some View {
+        let changed = items.changedAPIs(for:f)
+        return VStack(alignment:.leading,spacing:14) {
+            HStack { Text("달라진 API").font(.title2.bold()); Spacer(); Button("닫기") { modal = "" }.buttonStyle(OrchButton()).keyboardShortcut(.cancelAction) }
+            Divider()
+            ScrollView {
+                VStack(alignment:.leading,spacing:26) {
+                    // 창을 연 뒤에 상대 태스크가 API를 다시 검토하거나 원래대로 되돌릴 수 있다.
+                    if changed.isEmpty { Text("지금은 달라진 내용이 없습니다.") }
+                    ForEach(changed,id:\.workID) { other in
+                        let given = f.part?.apis?[other.workID]
+                        VStack(alignment:.leading,spacing:12) {
+                            Text(other.title).font(.title3.bold())
+                            if given == nil { Text("설계할 때는 승인된 명세가 없었으므로 지금 명세의 모든 내용을 보여 줍니다.").foregroundStyle(.secondary) }
+                            ForEach(apiChanges(given?.shape ?? [],other.apiSpec.shape),id:\.endpoint) { change in
+                                Text(verbatim:change.endpoint).font(.headline)
+                                HStack(alignment:.top,spacing:10) {
+                                    comparisonColumn("빠진 내용",change.removed.isEmpty ? "없음" : change.removed.joined(separator:"\n"),amber)
+                                    comparisonColumn("추가된 내용",change.added.isEmpty ? "없음" : change.added.joined(separator:"\n"),green)
+                                }
+                            }
+                        }
+                    }
+                }.frame(maxWidth:.infinity,alignment:.leading).lineSpacing(4).textSelection(.enabled)
+            }
+        }.padding(24).frame(width:820,height:580)
+    }
 
     // MARK: 사이드바
     /// 스토리 줄과 그 아래의 태스크 줄. 태스크가 없으면 펼칠 것이 없으므로 기존 스토리와 같은 한 줄이다.
@@ -174,6 +220,7 @@ extension Workspace {
     @ViewBuilder private func splitStatus(_ story:Story,empty:Bool) -> some View {
         Group {
             if let job = jobs[story.id] {
+                let queued = queued(story.id)
                 HStack(alignment:.top,spacing:12) {
                     ProgressView().progressViewStyle(OrchSpinner())
                     VStack(alignment:.leading,spacing:6) {
@@ -182,6 +229,7 @@ extension Workspace {
                         Group { if queued { Text(job.agent.summary) } else { elapsedTime(job,prefix:job.agent.summary + " · ") } }.font(.callout).foregroundStyle(.secondary)
                     }
                     Spacer(minLength:0)
+                    Button("Agent 현황") { session = story.id; showAgents = true }.buttonStyle(OrchButton()).fixedSize()
                 }
             } else if let error = story.splitError {
                 HStack(alignment:.top,spacing:12) {
@@ -200,6 +248,7 @@ extension Workspace {
             let name = items.first { $0.workID == need.workID }?.title
             return "\(name ?? "삭제된 태스크") · \(need.api)"
         }
+        let status = workStatus(i,state), stage = state == .held || f.step == 7 && state != .attention ? status : "\(stages[f.step]) · \(status)"
         return VStack(alignment:.leading,spacing:12) {
             HStack(spacing:10) {
                 StoryDot(state:state)
@@ -208,6 +257,7 @@ extension Workspace {
                 Text(stage).foregroundStyle(.secondary).lineLimit(1).layoutPriority(1)
                 Button("열기") { focus(i) }.buttonStyle(OrchButton(small:true)).accessibilityLabel("\(f.title) 열기")
             }
+            Text(verbatim:f.partReason).lineSpacing(4).textSelection(.enabled)
             if let lines = part?.quotes, !lines.isEmpty { DisclosureGroup("맡은 원문 \(lines.count)곳") { quotes(lines,purple) }.disclosureGroupStyle(OrchDisclosure()) }
             if !made.isEmpty { apis("만드는 API",made) }
             if !used.isEmpty { apis("사용하는 API",used) }

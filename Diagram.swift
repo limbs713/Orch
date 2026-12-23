@@ -34,6 +34,7 @@ struct Diagram: View {
     var progress: Double? = nil // 보이는 진행도(0 = 컴팩트, 1 = 확장). 없으면 expanded를 따른다.
     var reviewComments: Int? = nil // 미해결 코멘트 수. 아직 확인하지 않았으면 nil
     var service = ""               // 리뷰 카드의 역할 자리에 표시하는 저장소 서비스의 이름
+    var queued = false             // agentStage의 작업이 순서를 기다리는 중인지
     private let slate = Color(red:0.34,green:0.39,blue:0.48)
     static let summaryHeight: CGFloat = 43
     static let growth: CGFloat = 172 + summaryHeight // 확장하면 늘어나는 높이
@@ -62,9 +63,11 @@ struct Diagram: View {
     private func state(_ i:Int) -> String {
         once(\.states) { (0..<8).map { i in
             let unwritten = i == 6 && scenarioCount == 0
+            return agentStage == i ? (queued ? "순서 대기" : "작업 중") : unwritten ? "미작성" : i == 5 && skipped ? "해당 없음" : done(i) ? (i < 3 ? "승인 완료" : "완료") : i == current ? f.status : "대기 중"
         } }[i]
     }
     private var summary: String { once(\.summary) {
+        if let agentStage { return "\(stages[agentStage]) 단계" + (queued ? "를 시작할 순서를 기다리고 있습니다." : "에서 에이전트가 작업 중입니다.") + " 파란 테두리를 누르면 진행 상황을 볼 수 있습니다." }
         if f.failed { return "\(stages[current]) · \(f.progress(current)). 실패 원인을 확인해 주세요." }
         if let issue = f.blocker { return issue }
         return ["\(requirements) · \(scenarios)  |  분석 결과를 검토해 주세요.",f.apiSummary,"함수별 처리 순서와 충돌 시 대응 방법을 확인해 주세요.","구현 내역을 검토하고 단위 테스트로 이동하세요.","단위 테스트 결과를 확인해 주세요.","통합 테스트 결과를 확인해 주세요.","사용자 시나리오 결과를 확인해 주세요.",reviewSummary][current]
@@ -256,6 +259,8 @@ struct DiagramFollower: GeometryEffect {
         withAnimation(animation) { progress = value ? 1 : 0 }
     }
 }
+// 제목 줄 · 태스크의 안내 · 다이어그램 · 그 아래 화면. 확대 상태를 읽는 곳을 이 뷰로 한정한다.
+struct DiagramSection<Title: View, Note: View, Lower: View>: View {
     let state: DiagramState
     let f: Feature
     let selected: Int
@@ -264,7 +269,9 @@ struct DiagramFollower: GeometryEffect {
     let select: (Int) -> Void
     let compare: (Int) -> Void
     var reviewComments: Int? = nil
+    var queued = false
     @ViewBuilder let title: Title
+    @ViewBuilder let note: Note
     @ViewBuilder let lower: Lower
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var service = ""
@@ -275,6 +282,8 @@ struct DiagramFollower: GeometryEffect {
                 title; Spacer()
                 Button { state.set(expanded:!expanded,animation:reduceMotion ? nil : .smooth(duration:0.4)) } label: { Label(expanded ? "축소" : "확대",systemImage:expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") }.buttonStyle(.plain).foregroundStyle(.secondary)
             }
+            note
+            Diagram(f:f,selected:selected,expanded:expanded,agentStage:agentStage,openAgent:openAgent,select:select,compare:compare,progress:state.progress,reviewComments:reviewComments,service:service,queued:queued)
             lower.modifier(DiagramFollower(expanded:expanded,progress:state.progress))
         }.task(id:source) {
             service = ""

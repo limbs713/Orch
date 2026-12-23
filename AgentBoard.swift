@@ -45,16 +45,22 @@ extension Workspace {
     }
     @ViewBuilder var agentBoard: some View {
     }
+        let item = items[id], (title,ids) = item.agentWork(stage)
+    }
     /// 지금 하는 일 한 줄. 에이전트가 끝났거나 아직 응답이 없으면(current가 nil) 앱이 알린 상태의 마지막 줄을 쓴다.
     func agentStatus(_ id:UUID,_ job:AnalysisJob,_ current:String?) -> String {
         let done = FileManager.default.fileExists(atPath:job.file("done").path)
         let lines = (outputs[id] ?? "").components(separatedBy:.newlines).map { $0.trimmingCharacters(in:.whitespaces) }
     }
+    /// 태스크의 이름은 뒤에 있는 저장소의 이름이 잘리지 않도록 가운데를 줄인다.
     func elapsedTime(_ job:AnalysisJob,prefix:String = "") -> some View {
         TimelineView(.periodic(from:.now,by:1)) { context in Text(prefix + AnalysisJob.elapsed(Int(context.date.timeIntervalSince(job.started))) + " 경과").monospacedDigit().lineLimit(1) }
     }
     func sessionView(_ id:UUID,_ job:AnalysisJob) -> some View {
         return VStack(spacing:0) {
+            }
+                Divider()
+                ExtraInstruction { text in instructions[id] = text; tasks[id]?.cancel() }.disabled(instructions[id] != nil).padding(16)
             }
         }.background(Color.white)
     }
@@ -126,6 +132,7 @@ extension Workspace {
             HStack(spacing:8) {
                 Image(systemName:item.analysisError == nil ? "checkmark.circle.fill" : "exclamationmark.circle.fill").foregroundStyle(item.analysisError == nil ? green : amber)
                 Text(item.project).foregroundStyle(.secondary).lineLimit(1); Text("›").foregroundStyle(.secondary)
+                Text(item.agentName).bold().lineLimit(1).truncationMode(cut(item.workID)).help(item.agentName); Text("›").foregroundStyle(.secondary)
                 badge(stages[item.lastStage ?? 0],purple); Spacer(minLength:8)
                 badge(item.analysisState ?? "",item.analysisError == nil ? green : amber)
             }

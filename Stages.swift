@@ -103,6 +103,7 @@ extension Workspace {
         } else if f.step == 5 && !f.awaitedAPIs.isEmpty {
             Text(f.blocker ?? "").lineLimit(2)
             Spacer()
+            redesignButton.buttonStyle(OrchButton(.primary))
         } else if f.step == 6 && f.headless {
             Text(f.awaitingRecord ? "직접 실행한 결과를 검증 항목에 기록해 주세요." : f.blocker ?? "모든 항목을 통과했습니다.").lineLimit(2)
             Spacer()
