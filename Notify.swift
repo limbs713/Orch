@@ -34,6 +34,8 @@ struct Notice: Equatable {
 
     static func command(_ f:Feature,stage:Int,request:String,command:String) -> Notice? {
         guard let story = f.workID else { return nil }
+        // ponytail: 이름 없이 적은 비밀 값(mysql -phunter2 등)은 찾지 못한다. 프로그램별 옵션은 끝이 없으므로, 문제가 되면 모든 명령을 숨긴다.
+        let secret = VaultReferences.safe(command)?.omitted != false || command.range(of:"cookie",options:.caseInsensitive) != nil
         // ponytail: 50자는 배너에 두 줄 안에 보이는 길이를 어림한 값이다. 배너에서 잘리면 줄인다.
         let whole = !secret && !command.isEmpty && command.count <= 50 && command.unicodeScalars.allSatisfy { (0x20...0x7E).contains($0.value) }
         let hidden = CharacterSet.controlCharacters.union(.newlines)   // 보이지 않는 서식 문자도 controlCharacters에 들어 있다.
@@ -41,6 +43,7 @@ struct Notice: Equatable {
     }
 }
 private func brief(_ text:String) -> String {
+    guard let safe = VaultReferences.safe(text)?.text else { return "Orch에서 내용을 확인해 주세요." }
     let line = safe.split(whereSeparator:\.isWhitespace).joined(separator:" ")
     return line.count > 140 ? line.prefix(140) + "…" : line
 }
@@ -49,10 +52,15 @@ private func brief(_ text:String) -> String {
 struct NoticeStory: Equatable {
     let todo: [Notice]
         guard let id = f.workID else { return nil }
+        // 요구사항 추가 분석은 현재 단계를 바꾸지 않으므로 실행 중으로 보지 않는다. 기준은 resumeAgent와 같다.
+        let working = busy && !(f.pendingJob != nil && f.lastStage == 0 && f.step > 0)
         // 다시 요청할 때까지 값이 남아 있으므로, 다른 작업이 끝날 때마다 다시 알리지 않도록 실행 중인지는 따지지 않는다.
         var list = commands.compactMap { Notice.command(f,stage:$0.stage,request:$0.request,command:$0.command) }
         func add(_ kind:NoticeKind,_ stage:Int,_ title:String,_ body:String,request:String? = nil) {
             list.append(Notice(kind:kind,story:id,stage:stage,request:request,title:title,place:place,body:body))
+        }
+            let holds = proposal.resolved?.count ?? 0
+            add(.approval,0,"추가한 요구사항의 변경 내용을 검토해 주세요","\(stages[0]) · 추가 \(proposal.added.count)건, 수정 \(proposal.modified.count)건" + (holds > 0 ? ", 보류 결정 \(holds)건" : ""),request:"amendment")
         }
             if state == .attention {
                 let message = f.analysisError ?? f.testError
@@ -88,6 +96,7 @@ func noticeChanges(from old:[NoticeStory]?,to new:[NoticeStory],viewing:UUID?,on
 }
 /// 켜진 종류의 할 일. Dock 개수와 실행 직후의 정리에 쓴다.
 func openNotices(_ stories:[NoticeStory],on:Set<NoticeKind>) -> [Notice] { stories.flatMap(\.todo).filter { on.contains($0.kind) } }
+func enabledNotices(_ saved:[String:Bool]) -> Set<NoticeKind> { Set(NoticeKind.allCases.filter { saved[$0.rawValue] ?? $0.todo }) }
 
 enum NoticeAccess { case unknown, undecided, off, silent, on }
 @MainActor final class Notifier: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
@@ -207,6 +216,7 @@ extension Workspace {
         // 알림이 가리키는 검토 창이 이미 열려 있다. 남겨 두면 검토를 마친 뒤에 화면이 다시 바뀐다.
         if modal == "요구사항 변경 검토" && i == index && target.stage == 0 { notifier.opened = nil; return }
         // 그 밖의 창은 입력 중일 수 있으므로 닫힐 때까지 기다린다.
+        // 문서 내보내기 창은 modal을 쓰지 않는다. 열려 있을 때 이동하면 다른 스토리의 문서를 저장하게 된다. 읽기 전용 창 위에 열린 경우도 기다린다.
         notifier.opened = nil; modal = ""
     }
 }
@@ -267,6 +277,7 @@ struct NoticeOptions: View {
 func noticeCheck() throws {
     let question = #","decisions":[{"question":"정렬 기준은?","choices":["이름","날짜"],"requirementIDs":["FR-01-01"]},{"question":"검색 범위는?","choices":["전체","제목"],"requirementIDs":["FR-01-01"]}]}"#
     let analysis = #"{"summary":"검색","requirements":[{"name":"검색","detail":"검색합니다.","references":["검색합니다."],"cases":[{"setup":"로그인","action":"검색","check":"결과 표시"}]}],"nonfunctional":[]"#
+    let base = enabledNotices([:]), all = Set(NoticeKind.allCases)
     var fresh = RequirementDraft(title:"검색",text:"검색합니다.").feature(project:"테스트",number:1,gates:[true,true,true])!
     assert(NoticeStory(fresh,busy:false) == nil && Notice.command(fresh,stage:3,request:"r",command:"ls") == nil)
     fresh.workID = UUID()
@@ -316,10 +327,17 @@ func noticeCheck() throws {
     assert(openNotices([NoticeStory(ready,busy:false)!],on:base).map(\.id) == [approval] && openNotices([NoticeStory(ready,busy:false)!],on:[.problem]).isEmpty)
 
     let built = edited(sample) { $0.workID = id; $0.designLevel = 2; $0.edits = Dictionary(uniqueKeysWithValues:zip(sample.requirementIndices,sample.plans)); $0.step = 3 }
+    made = change([testing],[files],on:all,was:true)
     // 앞 단계로 돌아가는 것은 소식이 아니다.
 
     // 요구사항 추가: 검토할 내용은 할 일이고, 실패는 한 번만 알린다. 다른 작업을 실행했다가 끝나도 다시 알리지 않는다.
     assert(made.post.map(\.id) == ["\(id).approval.amendment"] && made.post[0].body == "요구사항 · 추가 1건, 수정 0건" && made.post[0].stage == 0)
+    assert(change([proposed],[proposed],busy:true) == ([],[]) && change([proposed],[proposed],was:true) == ([],[]) && NoticeStory(edited(finished) { $0.proposal = proposed.proposal },busy:false)?.todo.map(\.id) == ["\(id).approval.amendment"])
+    // 추가한 요구사항을 분석하는 동안에도 현재 단계는 그대로이므로 시작할 때 지우거나 끝날 때 다시 알리지 않는다.
+        let adding = edited(f) { $0.pendingJob = UUID(); $0.lastStage = 0 }
+        assert(change([f],[adding],on:all,busy:true) == ([],[]) && change([adding],[f],on:all,was:true) == ([],[]) && NoticeStory(adding,busy:true)?.busy == true)
+    }
+    assert(change([designed],[edited(designed) { $0.pendingJob = UUID(); $0.lastStage = 1 }],busy:true).clear == ["\(id).approval.1"] && change([ready],[edited(ready) { $0.pendingJob = UUID(); $0.lastStage = 0 }],busy:true).clear == [approval])
     assert(made.post.map(\.id) == ["\(id).problem.amendment"] && made.post[0].body == "요구사항 · 요구사항 추가를 취소했습니다. 형식이 맞지 않습니다." && openNotices([NoticeStory(refused,busy:false)!],on:all).isEmpty)
     assert(change([refused],[refused],busy:true).post.isEmpty && change([refused],[refused],was:true).post.isEmpty && change([refused],[refused]).clear.isEmpty)
 
@@ -335,6 +353,7 @@ func noticeCheck() throws {
         let long = command(text)
     }
     assert(command(String(repeating:"a",count:300)).body == "명령 전체는 Orch에서 확인해 주세요. " + String(repeating:"a",count:80) + "…")
+    for text in ["PASSWORD=hunter2 run","run --token hunter2","run --client-secret hunter2","curl -H 'Authorization: x' a","curl -H 'Cookie: sid=x' a","curl --cookie sid=x a","git clone https://admin:hunter2@host/a",String(repeating:"a ",count:60) + "--token hunter2","mysql 비밀번호: hunter2"," "] {
     }
     let running = NoticeStory(testing,busy:true)!, asking = NoticeStory(testing,busy:true,commands:[("r1",3,"npm run build")])!, next = NoticeStory(testing,busy:true,commands:[("r2",3,"npm run build")])!
     assert(noticeChanges(from:[running],to:[asking],viewing:nil,on:base) == ([short],[]) && noticeChanges(from:[asking],to:[asking],viewing:nil,on:base) == ([],[]))
