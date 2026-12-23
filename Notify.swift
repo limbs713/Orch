@@ -220,6 +220,7 @@ struct NoticeWatch: ViewModifier {
 extension Workspace {
     /// 사용자가 지금 보고 있는 스토리
         guard NSApplication.shared.isActive, NSApplication.shared.keyWindow != nil, !["설정","프로젝트 설정","새 스토리"].contains(modal) else { return nil }
+        return session.flatMap { jobs[$0] != nil ? $0 : nil }
     }
     func checkNotices() {
         let notifier = Notifier.shared, stories = noticeStories, on = notifier.on, open = openNotices(stories,on:on)
