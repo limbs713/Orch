@@ -62,19 +62,23 @@ struct ProjectConfig: Codable {
     }
     /// 폴더가 상위 폴더의 바로 아래에 있는지
     func inParent(_ path:String) -> Bool { parent != nil && (path as NSString).deletingLastPathComponent == parent }
+    /// 저장소 하나 또는 저장소를 모아 둔 상위 폴더를 연결하고, 새로 연결한 저장소와 문서를 다시 만들어야 하는 저장소의 경로를 돌려준다.
     mutating func connect(_ path:String) -> [String] {
         // 제외한 저장소는 디스크에서 사라졌어도 상위 폴더로 보지 않고 다시 연결해서 문제를 표시한다.
         if Worktree.linked(path) == nil && excluded?.contains(path) != true {
+            let found = Worktree.repositories(in:URL(fileURLWithPath:path)); var stale = [String]()
             if let old = parent, old != path, Worktree.missing(old) {
                 // 상위 폴더를 옮긴 것으로 보고, 이름이 같은 저장소는 설정과 순서를 유지한 채 경로만 바꾼다.
                 let moved = Dictionary(uniqueKeysWithValues:found.filter { !$0.linked }.map { (old + "/" + ($0.path as NSString).lastPathComponent,$0.path) })
                 for (from,to) in moved where !folders.contains(where:{ $0.path == to }) {
                     rename(from,to:to); var item = folder(to)
                     guard item.path == to else { continue }
+                    }
                     item.askAgain(); set(item)   // 이름이 같아도 다른 저장소일 수 있다.
                 }
                 parent = path; excluded = excluded?.compactMap { moved[$0] }
             } else if parent != path { parent = path; excluded = nil; added = nil }
+            return stale.sorted() + include(found)
         }
         excluded?.removeAll { $0 == path }
         let before = folders.count; add([path]); return folders.count > before ? [path] : []
@@ -88,16 +92,19 @@ struct ProjectConfig: Codable {
         }
         add(new,automatic:true); return new
     }
+    /// 저장하기 전에 연결을 해제했다가 다시 연결한 저장소의 설정을 저장된 값으로 되살리고, 분석 문서가 없거나 명령을 찾지 않은 저장소의 경로를 돌려준다. 그 사이 화면에서 새로 입력한 값이 있으면 덮어쓰지 않고 비어 있는 저장소 설정만 채운다. last로 되살린 저장소는 화면의 값이 더 최근이므로 바꾸지 않는다. 문서는 화면에서 고칠 수 없으므로 더 최근에 분석한 것을 쓴다.
     mutating func restore(_ paths:[String],from saved:Self) -> [String] {
         for path in paths {
             let item = saved.folder(path); var now = folder(path)
             guard item.path == path else { continue }
             let typed = zip([now.build,now.unit,now.integration,now.system,now.baseURL],[item.build,item.unit,item.integration,item.system,item.baseURL]).contains { !$0.isEmpty && $0 != $1 }
             if now.repository == nil && now.detected == nil { if typed { now.repository = item.repository } else { now = item } }
+            if now.document == nil || item.document != nil && (item.analyzedAt ?? .distantPast) > (now.analyzedAt ?? .distantPast) { now.document = item.document; now.analyzedCommit = item.analyzedCommit; now.analyzedAt = item.analyzedAt }
             set(now)
         }
         // 모두 해제했다가 다시 연결했으면 저장된 기본 폴더를 첫 폴더로 되돌린다. 이미 연결되어 있던 폴더가 첫 폴더이면 사용자가 정한 것이므로 바꾸지 않는다.
         if path != saved.path && paths.contains(path) && paths.contains(saved.path) { folders = [folder(saved.path)] + folders.filter { $0.path != saved.path } }
+        return paths.filter { folder($0).document == nil || folder($0).detected == nil }
     }
     /// 상위 폴더의 저장소 하나를 연결하지 않게 한다. 다시 포함하려면 connect를 쓴다.
     mutating func exclude(_ path:String) { folders.removeAll { $0.path == path }; excluded = (excluded ?? []) + [path]; added?.removeAll { $0 == path } }
@@ -1148,6 +1155,12 @@ enum Worktree {
             var draft = undocumented; draft.folders = []; draft.build = "typed"; let waiting = draft.restore(draft.connect(front),from:stored)
             precondition(draft.build == "typed" && draft.unit == "npm test" && draft.detected?.summary == "npm" && waiting == expected && (expected.isEmpty ? documented(draft) : plain(draft)),"문서가 있는지를 잘못 판단했습니다: \(waiting) \(draft)")
         }
+        // 화면에서 해제한 사이에 "다시 분석"이 끝났으면 더 최근에 분석한 문서를 쓴다. 문서, 커밋, 날짜는 함께 옮긴다
+        var renewed = saved; renewed.document = "새 문서"; renewed.analyzedCommit = "c2"; renewed.analyzedAt = Date(timeIntervalSince1970:2)
+        for (screen,stored) in [(saved,renewed),(renewed,saved)] {
+            var draft = screen; draft.folders = []; let waiting = draft.restore(draft.connect(front),from:stored)
+            precondition(draft.document == "새 문서" && draft.analyzedCommit == "c2" && draft.analyzedAt == renewed.analyzedAt && draft.build == "npm run custom" && waiting.isEmpty,"더 최근에 분석한 문서를 잃었습니다: \(draft)")
+        }
 
         // 상위 폴더에 이전 저장소가 없으면 아무 저장소도 물려받지 않는다
         var none = gone; _ = none.connect(other.path); precondition(names(none) == ["api","batch"] && none.folders.allSatisfy(blank) && none.vaultFolder == "docs","다른 저장소가 명령을 물려받았습니다: \(none)")
@@ -1288,6 +1301,10 @@ enum Worktree {
         for (story,after) in [(g.items[1],g.config.folders.map(\.path)),(g.items[0],[present.path + "/app"])] {
             items = [story]; items.moveProject(project,to:project,folder:saved.path,next:after[0],before:saved.folders.map(\.path),after:after); precondition(items[0].sourceFolder == g.root.path + "/app" && items[0].history == story.history,"이름만 같은 저장소로 옮겼습니다: \(items[0].sourceFolder ?? "")")
         }
+        var k = try group("documents"); try repository(k.root.appendingPathComponent("api")); _ = k.config.connect(k.root.path)
+        let stored = k.config, commit = stored.analyzedCommit, there = place.appendingPathComponent("documents-moved"), replaced = there.appendingPathComponent("web"); try fm.moveItem(at:k.root,to:there); try fm.removeItem(at:replaced); try write(replaced,["b.txt":"b\n"]); try repository(replaced)
+        let stale = k.config.restore(k.config.connect(there.path),from:stored), documents = k.config.folders.map { [$0.document,$0.analyzedCommit,$0.analyzedAt?.description].compactMap { $0 }.count }
+        precondition(names(k.config) == ["app","web","api"] && documents == [3,0,0] && k.config.document == "문서" && commit != nil && k.config.analyzedCommit == commit && stale == ["api","web"].map { there.path + "/" + $0 },"다른 저장소의 문서를 물려받았습니다: \(documents) \(stale)")
         // 같은 폴더를 쓰던 스토리의 새 위치가 둘로 갈리면 worktree가 없는 스토리는 그대로 둔다
         let h = try group("split"), origin = h.root.appendingPathComponent("app"), halves = ["one","two"].map { h.root.appendingPathComponent($0) }; var second = h.items[1]; second.workPath = try Worktree.prepare(path:origin.path,id:second.workID!).path
         for (half,lost) in zip(halves,[second.workPath!,h.worktree.path]) { try fm.copyItem(at:origin,to:half); try fm.removeItem(at:half.appendingPathComponent(".git/worktrees/" + (lost as NSString).lastPathComponent)) }
@@ -1342,7 +1359,13 @@ enum Worktree {
         for parent in ["/w",nil] {
             single.parent = parent; single.save(project)
             for (build,address,expected) in [("typed","","typed"),("","http://localhost:2",parent == nil ? "tsc" : ""),("tsc","","tsc"),("","","tsc")] {
+                var draft = ProjectConfig.load(project); draft.exclude("/w/web"); draft.build = build; draft.unit = ""; draft.baseURL = address; let waiting = draft.restore(draft.connect("/w/web"),from:ProjectConfig.load(project))
                 let kept = parent != nil && (build == "typed" || !address.isEmpty); precondition(draft.build == expected && draft.baseURL == address && draft.repository?.target == "dev" && draft.unit == (kept ? "" : "vitest") && draft.document == "/w/web" && draft.analyzedCommit == "c1" && draft.analyzedAt != nil,"화면에서 입력한 값을 덮어썼습니다: \(draft)")
+                // 문서만 돌아왔으면 명령을 찾도록 분석하되, 직접 입력한 값은 그대로이고 분석한 뒤에는 다시 분석하지 않는다
+                precondition(waiting == (kept ? ["/w/web"] : []),"명령을 찾지 못한 저장소를 분석하지 않습니다: \(waiting)")
+                guard kept else { continue }
+                draft.apply(RepositoryAnalysis(defaults:ProjectDefaults(build:"found",unit:"found test",baseURL:"http://localhost:3"),document:"새 문서"),renew:false); let again = draft.restore(["/w/web"],from:ProjectConfig.load(project))
+                precondition(draft.build == (build.isEmpty ? "found" : build) && draft.unit == "found test" && draft.baseURL == (address.isEmpty ? "http://localhost:3" : address) && draft.document == "새 문서" && !draft.needsConfirmation("typed") && draft.needsConfirmation("found test") && again.isEmpty,"직접 입력한 값을 바꾸거나 다시 분석합니다: \(again) \(draft)")
             }
         }
         saved.folders = saved.folders.map { var item = $0; item.confirmCommands(item.unconfirmedCommands.map(\.command)); return item }; saved.save(project)
@@ -1388,6 +1411,7 @@ enum Worktree {
         refused = false; queue.store(all[0]); await wait { queue.vaultErrors.isEmpty }; precondition(published.last == ["다음 문서","a","docs"])
         // 한 프로젝트에 이름이 같은 저장소가 있으면 상위 폴더의 이름을 붙인다
         saved.add(["/other/A"]); saved.save(project); queue.store(all[0]); await wait { published.count == 3 }; precondition(published.last == ["다음 문서","a (queue)","docs"],"\(published)")
+        // Obsidian 폴더의 지정을 해제하면 저장하지 못한 이유도 지운다
         // 프로젝트를 저장하기 전에도 함께 연결한 저장소와 이번 실행에서 확인한 기술을 알려 준다
         precondition(asked[pair[0]] == ["y:"] && asked[pair[1]] == ["x:Go · Gin"],"\(asked)")
         // 저장소 줄의 상태
