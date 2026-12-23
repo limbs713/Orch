@@ -145,6 +145,7 @@ extension Feature {
         if written?.isEmpty == true && (existing.isEmpty || testFiles?[stage]?.isEmpty == false || repairReason != nil) { throw AutomationError(errorDescription:"에이전트가 파일을 변경하지 않았습니다.") }
         try confirm(files,stage:stage)
         if stage > 3 {
+            let ids = automated(stage).map(\.id), body = files.values.joined(separator:"\n").replacingOccurrences(of:"_",with:".")
             guard !ids.isEmpty else { throw invalid }
             for id in ids where !body.contains(id) { throw AutomationError(errorDescription:"\(id) 항목의 테스트가 누락됐습니다.") }
         }
