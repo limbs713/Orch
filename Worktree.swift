@@ -65,8 +65,16 @@ extension Feature {
     }
 }
 extension [Feature] {
+    /// 프로젝트의 이름과 폴더를 바꾼다. folder와 next는 바꾸기 전과 후의 첫 폴더이고, before와 after는 연결된 모든 폴더이다.
+    /// 스토리에는 worktree와 같은 저장소의 폴더를 기록해서 계속 그 저장소를 쓰게 한다. 새 폴더에서 먼저 찾고, 없으면 바꾸기 전의 폴더에서 찾는다.
+        let repositories = Dictionary((before + after).map { ($0,Worktree.repository($0)) }) { first,_ in first }
         for i in indices where self[i].project == old {
             self[i].project = name
+            func same(_ paths:[String]) -> String? {
+                let found = repository == nil ? [] : paths.filter { repositories[$0] == repository }
+                return found.first { $0 == current } ?? found.first
+            }
+            // 비교할 수 없으면 바꾸기 전의 첫 폴더를 쓰던 것으로 본다.
         }
         }
     }
@@ -155,8 +163,10 @@ enum Worktree {
         ignoreFiles[root.path] = path
         return path
     }
+    @discardableResult static func git(_ root:URL,_ args:[String],limit:Int = 2_000_000,index:URL? = nil,input:URL? = nil,config:[String] = []) throws -> String {
         let p = Process(), pipe = Pipe()
         p.executableURL = URL(fileURLWithPath:"/usr/bin/git")
+        p.arguments = ["-c","core.hooksPath=/dev/null","-c","core.fsmonitor=false","-c","core.excludesFile=" + excludes(root),"-C",root.path] + config.flatMap { ["-c",$0] } + args
         p.environment = ["PATH":"/usr/bin:/bin","GIT_TERMINAL_PROMPT":"0","LC_ALL":"C"].merging(index.map { ["GIT_INDEX_FILE":$0.path] } ?? [:]) { $1 }
         p.standardInput = try input.map { try FileHandle(forReadingFrom:$0) } ?? .nullDevice; p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
         try p.run()
@@ -180,6 +190,18 @@ enum Worktree {
             try git(source,["worktree","add","-b","orch/\(id)",root.path,"HEAD"])
         try validate(root)
         return root
+    }
+    /// 폴더가 속한 저장소의 공통 Git 폴더. `git rev-parse --git-common-dir`와 같은 값이지만, 설정을 저장할 때 스토리마다 메인 스레드에서 구하므로 파일만 읽는다. 읽을 수 없으면 nil이다.
+    /// 심볼릭 링크는 realpath로 푼다. resolvingSymlinksInPath는 /private를 떼고, URL은 링크를 풀기 전에 `..`을 줄인다.
+    static func repository(_ path:String) -> String? {
+        guard !path.isEmpty, let root = real(path) else { return nil }
+        var isFolder = ObjCBool(false), folder = root + "/.git"
+        guard fm.fileExists(atPath:folder,isDirectory:&isFolder) else { return nil }
+        if !isFolder.boolValue {
+            guard let link = line(folder), link.hasPrefix("gitdir: ") else { return nil }
+            folder = join(root,String(link.dropFirst(8)))
+        }
+        return real(line(folder + "/commondir").map { join(folder,$0) } ?? folder)
     }
     static func validate(_ root:URL) throws {
         guard let id = UUID(uuidString:root.lastPathComponent), root.standardizedFileURL.path == home.appendingPathComponent(id.uuidString).path,
@@ -322,6 +344,10 @@ enum Worktree {
         } catch { removeSources(id); throw error }
     }
     static func removeSources(_ id:UUID) { try? fm.removeItem(at:copies.appendingPathComponent(id.uuidString)) }
+    /// 앱이 종료되어 지우지 못한 사본을 지운다. 지울 목록은 바로 구하고 삭제만 나중에 하므로, 그 사이에 만든 사본은 지워지지 않는다.
+    @discardableResult static func clean(keeping ids:Set<UUID>) -> Task<Void,Never> {
+        let old = ((try? fm.contentsOfDirectory(at:copies,includingPropertiesForKeys:nil)) ?? []).compactMap { UUID(uuidString:$0.lastPathComponent) }.filter { !ids.contains($0) }
+        return Task.detached(priority:.utility) { old.forEach(removeSources) }
     }
     static func document(_ path:String) -> Bool { let path = path.lowercased(); return path.hasPrefix("docs/") && path.hasSuffix(".md") }
     /// tree에서 읽어도 되는 파일만 target에 꺼내고, Git에 없는 안내 문서를 documents에서 더한다. 원본의 작업 파일과 인덱스는 바꾸지 않는다.
@@ -338,9 +364,16 @@ enum Worktree {
         try Data(files.joined(separator:"\u{0}").utf8).write(to:list)
         try fm.createDirectory(at:target,withIntermediateDirectories:true)
         try git(root,["read-tree","--no-sparse-checkout",tree],index:index)
+        // 저장소에 설정된 필터는 실행하지 않고 커밋된 내용을 그대로 꺼낸다. git-crypt 같은 필터는 암호화한 값을 풀어서 쓰고, 필터가 멈추면 취소할 수도 없다.
+        let filters = Set(((try? names(root,["config","-z","--name-only","--get-regexp",#"^filter\."#])) ?? []).compactMap { key in key.lastIndex(of:".").map { String(key[..<$0]) } })
+        // ponytail: partial clone이면 없는 객체를 내려받아 원본의 .git/objects가 늘어난다. 문제가 되면 내려받지 않은 파일을 목록에서 뺀다.
+        try git(root,["checkout-index","-q","-f","-z","--stdin","--prefix=" + target.path + "/"],index:index,input:list,config:filters.flatMap { [$0 + ".smudge=",$0 + ".process=",$0 + ".required=false"] })
+        func readable(_ url:URL,_ clean:(String) -> String) -> (text:String,changed:Bool)? {
             guard let text = try? String(contentsOf:url,encoding:.utf8), !text.contains("PRIVATE KEY-----") else { return nil }
+            let result = clean(text); return (result,result != text)
         }
         try files.removeAll { path in
+            let name = (path as NSString).lastPathComponent.lowercased(), kind = (name as NSString).pathExtension
             let url = target.appendingPathComponent(path)
             if result.changed { try Data(result.text.utf8).write(to:url) }
             return false
@@ -350,15 +383,21 @@ enum Worktree {
         var seen = Set(files.map { $0.lowercased() }), room = 1_000_000
         for path in others where seen.insert(path.lowercased()).inserted {
             guard let url = try? Self.target(path,documents), let info = try? url.resourceValues(forKeys:[.isRegularFileKey,.fileSizeKey]), info.isRegularFile == true, (info.fileSize ?? Int.max) < 300_000,
+                  let text = readable(url,redacted)?.text, text.utf8.count <= room else { continue }
             let place = target.appendingPathComponent(path)
             try fm.createDirectory(at:place.deletingLastPathComponent(),withIntermediateDirectories:true)
             try Data(text.utf8).write(to:place); room -= text.utf8.count; files.append(path)
         }
         return files
     }
+    /// 설계의 calls에서 각 줄 맨 앞에 있는 "파일 경로:함수명"의 폴더 이름을 뺀다. 폴더 이름부터 적힌 경로를 그대로 쓰면 작업 공간 안에 같은 이름의 폴더가 생긴다.
+    /// 설명, 엔드포인트, import 경로에도 같은 글자가 나올 수 있으므로 다른 곳은 바꾸지 않는다.
+    static func local(_ calls:String,folder:String) -> String {
     }
     /// 3단계 이후의 설계 경로에서 뺄 폴더 이름과 프롬프트에 덧붙일 안내. names의 첫 항목이 스토리의 폴더이고, top은 작업 공간의 최상위 항목이다.
     /// 최상위에 같은 이름의 항목이 있으면 설계의 경로가 그 항목을 가리킬 수 있으므로 이름을 빼지 않고, 다른 폴더이면 수정하지 말라는 목록에서 뺀다.
+        guard let own = names.first else { return (nil,"") }
+        let clash = top.contains(own), others = names.dropFirst().filter { !top.contains($0) }
             + (others.isEmpty ? "" : "\n다른 폴더(\(others.joined(separator:", ")))로 시작하는 경로는 참고한 파일이므로 만들거나 수정하지 마세요."))
     }
         let full = path.hasPrefix("/") ? path : root.path + "/" + path
@@ -394,6 +433,20 @@ enum Worktree {
     private static let secret = try! NSRegularExpression(pattern:#"(?i)password|passwd|secret|api[_.-]?key|token|authorization|bearer |sk-[a-z0-9]|://[^/\s]+@|AKIA[A-Z0-9]{16}|credential|private[_.-]?key"#)
     static func redacted(_ text:String) -> String {
         text.split(separator:"\n",omittingEmptySubsequences:false).filter { secret.first(String($0)) == nil }.joined(separator:"\n")
+    }
+    private static let settingSecret = try! NSRegularExpression(pattern:#"(?i)(?<!\$)(?<!\$[{(])pwd|_pass(?![a-z0-9_])|passphrase|access[_.-]?key"#)
+    /// 사본의 설정 파일에서 비밀 값을 뺀다. 값이 이름과 다른 줄에 있을 수 있으므로, 일치한 줄보다 더 들여쓴 줄과 바로 뒤의 value 줄도 지운다.
+    /// 코드나 문서에는 쓰지 않는다. `pwd` 같은 이름이 흔하고, 들여쓴 줄을 지우면 함수의 본문이 사라진다.
+    private static func redactedSettings(_ text:String) -> String {
+        var depth:Int?, follows = false, result = [Substring]()
+        for line in text.split(omittingEmptySubsequences:false,whereSeparator:\.isNewline) {
+            let indent = line.prefix { $0 == " " || $0 == "\t" }.count, content = line.dropFirst(indent)
+            if content.isEmpty { result.append(line); continue }
+            if let depth, indent > depth { continue }
+            follows = secret.first(String(line)) != nil || settingSecret.first(String(line)) != nil; depth = follows ? indent : nil
+            if !follows { result.append(line) }
+        }
+        return result.joined(separator:"\n")
     }
     static func environmentContext(_ root:URL) throws -> (text:String, unit:String) {
         guard try git(root,["rev-parse","--show-prefix"]) == "\n" else { throw Problem("Git 저장소의 최상위 폴더를 선택해 주세요.") }
@@ -597,11 +650,51 @@ enum Worktree {
         precondition(items[0].sourceNotice == notice && items[1].detachedNotice == nil && items[1].sourceNotice?.hasPrefix("연결된 소스 폴더가 없어 기존 코드를 확인하지 않고 분석합니다.") == true)
         print("Source folders, older formats and story folders passed")
     }
+    @discardableResult static func git(_ root:URL,_ args:String...) throws -> String {
+        let p = Process(), pipe = Pipe(); p.executableURL = URL(fileURLWithPath:"/usr/bin/git"); p.standardOutput = pipe
+        p.arguments = ["--no-optional-locks","-C",root.path,"-c","core.hooksPath=/dev/null","-c","user.name=Test","-c","user.email=test@example.com"] + args
+        try p.run(); let data = pipe.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit(); precondition(p.terminationStatus == 0,"\(args)"); return String(decoding:data,as:UTF8.self)
+    }
+    static func write(_ root:URL,_ files:[String:String]) throws {
+        for (path,text) in files { let url = root.appendingPathComponent(path); try FileManager.default.createDirectory(at:url.deletingLastPathComponent(),withIntermediateDirectories:true); try Data(text.utf8).write(to:url) }
+    }
+    /// 저장소를 파일만 읽어서 구한 값이 Git과 같은지, 폴더를 바꿔도 스토리가 worktree의 저장소를 계속 쓰는지 확인한다.
+    static func repositories() throws {
+        let fm = FileManager.default, place = Worktree.home.appendingPathComponent("repositories"), app = place.appendingPathComponent("app"), web = place.appendingPathComponent("web"), api = place.appendingPathComponent("api")
+        for root in [app,web,api] { try write(root,["a.txt":"a\n"]); try git(root,"init","-q"); try git(root,"add","-A"); try git(root,"commit","-qm","initial") }
+        let other = place.appendingPathComponent("other"), relative = place.appendingPathComponent("relative"), link = place.appendingPathComponent("deep/er/link"), id = UUID()
+        try git(app,"worktree","add","-q",other.path); try git(app,"worktree","add","-q",relative.path)
+        try write(relative,[".git":"gitdir: ../app/.git/worktrees/relative\n"])   // Git 2.48부터 worktree.useRelativePaths로 만드는 형식
+        try fm.createDirectory(at:link.deletingLastPathComponent(),withIntermediateDirectories:true); try fm.createSymbolicLink(at:link,withDestinationURL:relative)
+        let worktree = try Worktree.prepare(path:app.path,id:id), place2 = URL(fileURLWithPath:"/private/tmp/orch-check-\(id)"); defer { try? fm.removeItem(at:place2) }
+        try write(place2,["a.txt":"a\n"]); try git(place2,"init","-q")
+        for path in [app,web,other,relative,link,worktree].map(\.path) + [place2.path,"/tmp/" + place2.lastPathComponent] {
+            let expected = try git(URL(fileURLWithPath:path),"rev-parse","--path-format=absolute","--git-common-dir").trimmingCharacters(in:.newlines), found = Worktree.repository(path)
+            precondition(found != nil && found == realpath(expected,nil).map { value in defer { free(value) }; return String(cString:value) },"\(path): \(found ?? "없음"), Git: \(expected)")
+        }
+        let broken = place.appendingPathComponent("broken"); try write(broken,[".git":"gitdir: /없음/.git/worktrees/x\n"]); try write(place.appendingPathComponent("plain"),["a.txt":"a\n"])
+        precondition(["",broken.path,place.appendingPathComponent("plain").path,place.appendingPathComponent("없음").path].allSatisfy { Worktree.repository($0) == nil })
+
+        func moved(_ current:String?,_ before:[URL],_ after:[URL],worktree path:String? = worktree.path) -> String? {
+            var story = Feature.samples[0]; story.project = "P"; story.workPath = path; story.sourceFolder = current; var items = [story]
+            items.moveProject("P",to:"P",folder:before.first?.path ?? "",next:after.first?.path ?? "",before:before.map(\.path),after:after.map(\.path)); return items[0].sourceFolder
+        }
+        let gone = place.appendingPathComponent("없음")
+        precondition(moved(nil,[web],[app]) == app.path,"예전 버전에서 폴더를 바꾼 스토리가 원래 저장소로 돌아오지 않습니다")
+        precondition(moved(nil,[app],[web]) == app.path && moved(app.path,[web],[app]) == app.path && moved(nil,[web,app],[web]) == app.path)
+        precondition(moved(app.path,[app],[web,other]) == other.path && moved(nil,[app],[other]) == other.path && moved(app.path,[app],[link]) == link.path,"같은 저장소의 다른 폴더를 연결한 스토리가 연결 해제로 바뀝니다")
+        precondition(moved(other.path,[app,other],[app,other]) == other.path && moved(app.path,[app],[other],worktree:nil) == other.path)
+        precondition(moved(nil,[web],[api]) == nil && moved(app.path,[web],[api]) == app.path,"다른 저장소의 폴더를 기록했습니다")
+        precondition(moved(nil,[app],[web],worktree:gone.path) == app.path && moved(nil,[gone],[web]) == gone.path && moved(nil,[],[web]) == nil && moved(nil,[app],[web],worktree:nil) == nil)
+        do { _ = try Worktree.prepare(path:web.path,id:id); fatalError("다른 저장소의 worktree를 받았습니다") } catch {}
+        print("Repository identity and folder changes passed")
+    }
     /// 분석용 사본에 읽어도 되는 파일만 있고 원본은 바뀌지 않는지 확인한다. 사본에 없어야 하는 값은 모두 hidden이다.
     static func copies() async throws {
         let fm = FileManager.default, place = Worktree.home.appendingPathComponent("sources"), app = place.appendingPathComponent("app"), web = place.appendingPathComponent("web")
         let large = String(repeating:"hidden\n",count:150_000), key = "-----BEGIN PRIVATE KEY-----\nhidden\n"
         try write(app,["main.go":"package main\n","go.mod":"module app\n","README.md":"# app\n","docs/설계.md":"설계\n","admin/package.json":"{}\n","config.yml":"server:\n  port: 8081\n  password: hidden\n",
+                       "deploy.yaml":"env:\n  - name: DB_PASSWORD\n    value: hidden\n  - name: MODE\n    value: dev\nname: DB_PASS\nvalue: >-\n  hidden\npassword: |\n  token\n  hidden\n\n  hidden\nbypass: on\ncompass: north\ndbPwd: hidden\nroot: ${PWD}/src\npassphrase: hidden\naccessKey: hidden\naccess-key: hidden\nport: 1\n",
         try (Data("a = hidden\n".utf8) + Data([0xff,0xfe])).write(to:app.appendingPathComponent("latin.ini"))
         try fm.createSymbolicLink(at:app.appendingPathComponent("link.go"),withDestinationURL:app.appendingPathComponent(".env"))
         try write(web,["index.ts":"export {}\n","CLAUDE.md":"규칙\n","docs/api.md":"API\n"])
@@ -632,16 +725,30 @@ enum Worktree {
         let single = UUID(), one = try Worktree.copySources([ProjectConfig(path:place.appendingPathComponent("없음").path),ProjectConfig(path:web.path)],id:single), alone = one.prompt(1,tools:true,hints:"")
         precondition(one.root.path == Worktree.copies.appendingPathComponent(single.uuidString + "/web").path && one.skipped == ["없음"] && !one.folders[0].primary && alone.contains("안내 문서: CLAUDE.md") && !alone.contains("폴더 이름부터"))
         let other = Worktree.copies.appendingPathComponent("memo"); try fm.createDirectory(at:other,withIntermediateDirectories:false)
+        let late = UUID(), cleaning = Worktree.clean(keeping:[job]); try fm.createDirectory(at:Worktree.copies.appendingPathComponent(late.uuidString),withIntermediateDirectories:false)
+        await cleaning.value; precondition(exists(job) && !exists(single) && exists(late) && fm.fileExists(atPath:other.path),"정리한 뒤에 남은 사본이 다릅니다"); Worktree.removeSources(late)
         let failed = UUID(), stopped = UUID()
         do { _ = try Worktree.copySources([ProjectConfig(path:app.path)],id:failed,worktree:place); fatalError("worktree") } catch {}
         let task = Task { withUnsafeCurrentTask { $0?.cancel() }; return try Worktree.copySources([ProjectConfig(path:web.path)],id:stopped) }
         do { _ = try await task.value; fatalError("cancelled") } catch is CancellationError {}
         precondition(!exists(failed) && !exists(stopped),"실패하거나 취소한 사본이 남았습니다")
 
+        // 저장소에 설정된 필터는 실행하지 않고 커밋된 내용을 그대로 꺼낸다
+        let crypt = place.appendingPathComponent("crypt"), ran = place.appendingPathComponent("ran").path, filtered = UUID()
+        try write(crypt,[".gitattributes":"*.txt filter=lock.v1\n*.md filter=slow\n","a.txt":"원본\n","b.md":"원본\n"]); try git(crypt,"init","-q"); try git(crypt,"add","-A"); try git(crypt,"commit","-qm","initial")
+        for (key,value) in ["lock.v1.smudge":"touch '\(ran)'; echo hidden","lock.v1.required":"true","slow.process":"touch '\(ran)'","slow.required":"true"] { try git(crypt,"config","filter." + key,value) }
+        let raw = try Worktree.copySources([ProjectConfig(path:crypt.path)],id:filtered), plainText = try raw.folders.first.map { folder in try ["a.txt","b.md"].map { try String(contentsOf:folder.root.appendingPathComponent($0),encoding:.utf8) } }
+        precondition(plainText == ["원본\n","원본\n"] && raw.skipped.isEmpty && !fm.fileExists(atPath:ran),"Git 필터를 실행했습니다: \(plainText ?? []) \(raw.skipped)"); Worktree.removeSources(filtered)
+
         precondition(Worktree.folderNames(["/a/app","/b/App","/c/app","/d/token-service","/e/.dot"]) == ["app","App-2","app-3","folder-4","folder-5"])
+        // 설계의 calls에서 줄 맨 앞의 파일 경로만 바꾸고 설명과 엔드포인트는 그대로 둔다
+        var f = Feature.samples[0], plan = f.plans[0]; f.drafted = [Requirement("수정","app/a.go를 고칩니다.",Scenario("시작","실행","확인"))]
+        plan.endpoint = "GET /app/v1/books"; plan.customDetail = FunctionDetail(calls,"app/server에 저장합니다.","app/a.go:Run을 실행합니다."); f.edits = [f.requirementIndices[0]:plan]; f.designLevel = 2
         let code = f.codePrompt(3,failure:"app/b.go:3 오류",old:["app/test.go"],folder:"app")
+        for text in [#""a.go:Run · app\/b.go를"#,#""app\/a.go를 고칩니다."#,#""GET \/app\/v1\/books""#,#""app\/server에"#,#""app\/a.go:Run을"#,"app/b.go:3 오류","app/test.go"] { precondition(code.contains(text),text + "\n" + code) }
         // 작업 공간의 최상위에 스토리 폴더와 이름이 같은 항목이 있으면 경로를 그대로 두고 확인하라고 안내한다
         precondition(clash.folder == nil && clash.notice == "\n설계의 파일 경로 맨 앞에 있는 ‘app/’는 작업 공간의 최상위 폴더를 뜻할 수 있습니다. 실제 파일의 위치를 확인한 뒤 작업하세요." + rest,clash.notice)
+        precondition(f.codePrompt(3,failure:nil,folder:clash.folder).contains(#""app\/a.go:Run · "#))
 
         // 본문은 폴더가 여러 개여도 전체 한도를 지키고 모든 폴더의 내용을 넣는다
         let rows = try ["a","b","c"].map { name in
