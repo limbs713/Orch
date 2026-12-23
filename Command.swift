@@ -21,6 +21,8 @@ enum Command {
     }
     /// 파일을 바꿀 수 있는 도구 호출 하나의 실행 전후 상태(Git tree). 되돌릴 때 사용자가 고친 파일과 구분하는 데 쓴다.
     /// path는 Edit와 Write가 고치는 파일이고 셸 명령이면 nil이다. after가 nil이면 실행한 뒤의 상태를 기록하지 못한 것이다.
+    /// registered는 프로젝트에 등록한 명령인지, missed는 before나 after에 기록하지 못한 경로이다. at은 before를 만든 직후의 시각이고 예전 기록에는 없다.
+    struct Change:Codable { var n:Int, id:String, path:String?, before:String; var after:String?, registered:Bool?, missed:[String]?, at:Date? }
     /// 실행하지 않은 명령과 그 이유. 단계의 결과와 함께 저장한다.
     struct Refused:Codable,Equatable { var command:String, reason:String }
     /// 관리자 정책이나 Claude Code의 검사가 막은 명령의 이유. Claude Code가 주는 안내는 영어이므로 화면에는 이 글을 보여 준다.
@@ -448,6 +450,7 @@ enum Command {
     static func changes(in dir:URL) -> [Change] { ((try? files("change",in:dir)) ?? []).compactMap { try? JSONDecoder().decode(Change.self,from:Data(contentsOf:$0)) }.sorted { ($0.n,$0.id) < ($1.n,$1.id) } }
     private static func begin(_ id:String,path:String? = nil,registered:Bool? = nil,root:String,in dir:URL) throws {
         var missed = [String](); let before = try Worktree.snapshot(URL(fileURLWithPath:root)) { missed.append($0) }
+        try save(Change(n:files("change",in:dir).count+1,id:id,path:path,before:before,registered:registered,missed:missed,at:Date()),in:dir)
     }
     /// 시작할 때 기록한 호출에만 실행한 뒤의 상태를 채운다.
     static func finish(_ id:String,in dir:URL) throws {

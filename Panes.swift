@@ -216,6 +216,7 @@ struct EventReader {
                     if out[n].kind == "명령" {
                         out[n].text = text
                         // 실행하지 않은 명령은 이유만 남긴다. 앞부분은 Claude Code가 붙이고 뒷부분은 에이전트에게 하는 말이다. 명령의 출력에도 같은 문장이 있을 수 있으므로 끝나는지로 구분한다.
+                        if c["is_error"] as? Bool == true, text.hasSuffix(Command.retry), !text.hasPrefix("Exit code ") {
                             let reason = text.dropLast(Command.retry.count), mark = "PreToolUse:Bash hook error: "
                             out[n].title += Self.refused; out[n].text = String(reason.hasPrefix(mark) ? reason.dropFirst(mark.count) : reason)
                         } else if c["is_error"] as? Bool == true { out[n].title += " · 실패" }

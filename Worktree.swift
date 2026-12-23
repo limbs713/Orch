@@ -771,21 +771,33 @@ enum Worktree {
     /// 작업 전 스냅샷, 도구 호출마다의 실행 전후, 지금의 tree를 순서대로 비교해 누가 바꾼 파일인지 구분한다. 양쪽에 모두 있으면 함께 고친 파일이다.
     /// 사용자가 고쳤다가 되돌려 놓은 파일도 사용자의 변경에 남지만, 되돌리지 않는 쪽이므로 안전하다.
     /// taken은 사용자가 고친 뒤에 에이전트가 다시 바꾼 파일이고, 사용자의 내용은 before에 있다.
+    private static func owners(_ root:URL,since snapshot:String,_ changes:[Command.Change],now:String) throws -> (edits:[String],commands:[String],user:[String],taken:[(before:String,path:String)],added:[String:Date]) {
+        var edits = [String](), commands = [String](), user = [String](), taken = [(before:String,path:String)](), added = [String:Date](), latest = Set<String>(), last = snapshot
         func add(_ paths:[String]) { user += paths; latest.formUnion(paths.map { key($0,root) }) }
         for (i,change) in changes.enumerated() {
             // 기록하지 못한 파일은 누가 고쳤는지 알 수 없다.
             add(try compare(root,last,change.before).map(\.path) + (change.missed ?? []))
             last = change.after ?? (i + 1 < changes.count ? changes[i+1].before : now)
+            let diff = try compare(root,change.before,last)
+            var changed = diff.map(\.path), others = [String]()
             if let path = change.path {
                 // Edit와 Write는 받은 경로만 고친다. 그동안 바뀐 다른 파일은 사용자가 고친 것이다.
                 let own = key(path,root)
                 others = changed.filter { key($0,root) != own }; changed = changed.filter { key($0,root) == own }
                 edits += changed
+            } else {
+                commands += changed
+                // 명령이 추가한 파일에는 그 명령을 시작한 시각을 둔다. 그보다 먼저 생긴 파일은 이름만 바꾼 것이다. 같은 내용의 파일이 함께 사라졌으면 tree에 있던 이름을 바꾼 것이므로 원래 이름의 시각을 물려받고,
+                // 원래 이름에 시각이 없으면(작업 전부터 있었거나 Edit나 Write로 만든 파일) 두지 않는다.
+                let gone = Dictionary(diff.filter { $0.status == "D" }.map { ($0.old,added[$0.path]) }) { [$0,$1].compactMap { $0 }.max() }
+                if let at = change.at { for entry in diff where entry.status == "A" { added[entry.path] = gone[entry.new] ?? at } }
+            }
             for path in changed where latest.remove(key(path,root)) != nil { taken.append((change.before,path)) }
             // after가 없으면 언제 끝났는지 알 수 없어, 그 뒤에 사용자가 고친 파일도 섞여 있을 수 있다. 등록한 빌드와 테스트는 오래 걸리고 소스를 고치지 않는 것이 보통이므로, 그동안 바뀐 파일은 사용자가 고쳤을 수 있다.
             add(others + (change.after == nil || change.registered == true ? changed : []))
         }
         add(try compare(root,last,now).map(\.path))
+        return (edits,commands,user,taken,added)
     }
     /// 사용자가 고친 뒤에 에이전트가 다시 바꾼 파일에서 사용자의 내용을 찾는 방법. 지금 내용이 사용자의 내용과 같으면 적지 않는다.
     private static func previous(_ root:URL,_ taken:[(before:String,path:String)],now:String) throws -> String {
@@ -880,6 +892,7 @@ enum Worktree {
                 // now를 기록한 뒤에 바뀐 파일은 사용자가 고친 것이다.
                 guard let changed = dates?.attributeModificationDate, let born = dates?.creationDate, changed < time else { late += [path,up]; return true }
                 // 작업 전부터 있던 파일이 추가된 파일로 보일 수 있다(민감하거나 무시하던 파일의 이름을 명령이 바꾼 경우 등). 이름만 바꾼 파일은 원래 경로에 같은 내용을 복원했을 때만 지운다.
+                if born < (found.added[up] ?? began), entries[up].map({ $0.status == "A" && !restored.contains($0.new) }) ?? true { late += [path,up]; return true }
             }
             if let entry = entries[path], entry.status != "A" { restored.insert(entry.old) }
             return false
@@ -906,7 +919,14 @@ enum Worktree {
                 let left = Set(late); try restore(root,to:snapshot,targets.filter { rule($0.path) == first && !left.contains($0.path) },done:&done,skip:edited)
             }
         } catch { failure = error.localizedDescription }
+        var names = Set(kept.map(\.path) + late + missed).union(lost)
+        // 명령이 `.gitignore`로 숨긴 파일은 두 tree에 모두 없다가 `.gitignore`를 되돌린 뒤에 나타난다. 지우지 않고 이름을 알린다.
+        if all.contains(where:{ rule($0.path) }), let after = try? self.snapshot(root,missed:{ _ in }), let shown = try? compare(root,now,after) {
+            names.formUnion(shown.filter { $0.status == "A" && !done.contains($0.path) }.map(\.path))
+        }
+        let files = list(done.sorted())
         var text = failure.map { "되돌리기 실패 · " + $0 + (done.isEmpty ? "" : " 그 전에 되돌린 파일: \(files).") } ?? (done.isEmpty ? "되돌린 파일이 없습니다." : "에이전트가 수정한 파일을 작업 전 상태로 되돌렸습니다: \(files).")
+        if !names.isEmpty { text += " 사용자도 고쳤거나, 누가 바꿨는지 알 수 없거나, 작업 전 상태를 확인할 수 없어 그대로 둔 파일: \(list(names.sorted()))." }
         text += " " + views(snapshot,now:now)
         if !earlier.isEmpty { text += " " + earlier }
         if changes.contains(where:{ $0.path == nil }) { text += " Git이 무시하는 파일과 민감한 파일은 확인할 수 없어, 명령이 바꿨다면 그대로 남아 있습니다." }
@@ -1181,7 +1201,9 @@ enum Worktree {
         }
         /// 도구 호출 하나. path가 있으면 Edit나 Write이고 없으면 명령이다.
         func agent(_ path:String? = nil,ended:Bool = true,registered:Bool? = nil,_ body:() throws -> Void) throws {
+            var missed = [String](); let before = try Worktree.snapshot(root) { missed.append($0) }, at = Date(); try body()
             let after = ended ? try Worktree.snapshot(root) { missed.append($0) } : nil
+            changes.append(.init(n:changes.count+1,id:"t\(changes.count+1)",path:path.map { root.path + "/" + $0 },before:before,after:after,registered:registered,missed:missed,at:at))
             if let path { touched.append(root.path + "/" + path) }
         }
         /// 되돌린 뒤 이력의 문장에서 그대로 둔 파일의 이름을 돌려준다. 사용자가 stage한 내용과 index는 바뀌지 않아야 한다.
@@ -1236,6 +1258,22 @@ enum Worktree {
         try expect(["notes.txt"],[".gitignore":"out/\n*.log\n","notes.txt":"user\n"],"명령이 숨긴 파일을 사용자가 고침")
         try start(); try agent("gen.txt") { try user(["gen.txt":"edit\n"]) }; try agent { try user([".gitignore":"out/\n*.log\ngen.txt\n"]) }; try user(["gen.txt":"user\n"])
         try expect(["gen.txt"],[".gitignore":"out/\n*.log\n","gen.txt":"user\n"],"Write로 만든 파일을 명령이 숨긴 뒤 사용자가 고침")
+        try start(); try agent { try user(["gen/a.txt":"command\n",".gitignore":"out/\n*.log\ngen/\n"]) }
+        try expect(["gen/a.txt"],[".gitignore":"out/\n*.log\n","gen/a.txt":"command\n"],"명령이 만든 파일을 무시 목록으로 숨김")
+
+        // 작업 중에 사용자가 만든 무시 파일의 이름을 명령이 바꾸면 남기고, 에이전트가 만든 파일의 이름을 바꾸면 지운다. at이 없는 예전 기록은 사용자의 파일을 구분하지 못한다.
+        for old in [false,true] {
+            try start(); try user(["made.log":"user\n"]); try agent { try fm.moveItem(at:url("made.log"),to:url("renamed.txt")) }
+            if old { changes[0].at = nil }
+            try expect(old ? [] : ["renamed.txt"],["renamed.txt":old ? nil : "user\n"],"사용자의 무시 파일 이름을 명령이 바꿈, 예전 기록 \(old)")
+        }
+        try start(); try agent("gen.txt") { try user(["gen.txt":"edit\n"]) }; try agent { try fm.moveItem(at:url("gen.txt"),to:url("moved.txt")) }
+        try expect([],["gen.txt":nil,"moved.txt":nil],"Write로 만든 파일의 이름을 명령이 바꿈")
+        try start(); try user(["made.log":"user\n"]); try agent { try fm.moveItem(at:url("made.log"),to:url("r1.txt")) }; try agent { try fm.moveItem(at:url("r1.txt"),to:url("r2.txt")) }
+        try expect(["r2.txt"],["r1.txt":nil,"r2.txt":"user\n"],"사용자의 무시 파일 이름을 명령이 두 번 바꿈")
+        try start(); try agent("gen.txt") { try user(["gen.txt":"edit\n"]) }; try agent { try fm.moveItem(at:url("gen.txt"),to:url("r1.txt")) }; try agent { try fm.moveItem(at:url("r1.txt"),to:url("r2.txt")) }
+        try expect([],["gen.txt":nil,"r1.txt":nil,"r2.txt":nil],"Write로 만든 파일의 이름을 명령이 두 번 바꿈")
+        let record = try JSONDecoder().decode(Command.Change.self,from:Data(#"{"n":1,"id":"t1","before":"b"}"#.utf8)); precondition(record.at == nil)
 
         try start(); try agent("a.txt") { try user(["a.txt":"edit\n"]) }; try agent { try user(["a.txt":"edit formatted\n"]) }
         try expect([],["a.txt":"a\n"],"Edit로 고친 파일을 명령이 다시 바꿈")

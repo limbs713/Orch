@@ -251,6 +251,7 @@ struct HeldAnswer: Codable {
 }
 extension Feature {
     var hasAnalysis: Bool { analysisSummary != nil }
+    private static let tone = #"summary, detail, setup, action, check를 문장으로 쓸 때는 "~합니다"로 끝내고 "~한다"로 끝내지 마세요. references는 인용이므로 원문의 말투를 그대로 두세요."#
     var analysisPrompt: String {
         let rows = allRequirements
         let kept = rows.indices.filter { spunOff?.contains(requirementID(at:$0)) == true }.map { "\(requirementID(at:$0)) · \(rows[$0].name)" }
@@ -260,6 +261,7 @@ extension Feature {
         답변은 다음 구조의 JSON 객체 하나만 출력하세요. 코드 블록과 설명은 생략하세요.
         기능 요구사항별로 시나리오를 하나 이상 작성하세요. 예외 조건도 원문에 있으면 별도 시나리오로 작성하세요.
         references는 각 항목의 근거를 제목이 아닌 원문에서 띄어쓰기와 문장부호까지 그대로 한 구절 이상 인용하세요.
+        \(Self.tone)
         비기능 요구사항이나 질문이 없으면 해당 배열에 []를 넣으세요.
         유형: \(changeTitle)
         제목: \(fullTitle)
@@ -431,6 +433,7 @@ extension Feature {
         {"added":[{"name":"기능 이름","detail":"검증할 수 있는 동작","references":["원문 또는 추가 요청의 연속된 구절"],"cases":[{"setup":"시작 조건","action":"사용자 행동","check":"확인할 결과"}],"decisions":[{"question":"확인이 필요한 사항","choices":["선택지 1","선택지 2"]}]}],"modified":[{"fr":"FR-01-01","name":"기능 이름","detail":"검증할 수 있는 동작","references":["원문 또는 추가 요청의 연속된 구절"],"cases":[{"setup":"시작 조건","action":"사용자 행동","check":"확인할 결과"}]}]\(resolvedField)}
         이번 요청 때문에 실제로 바뀌어야 하는 기존 항목만 modified에 fr과 함께 전체 내용으로 넣고, 바뀌지 않는 항목은 절대 포함하지 마세요. 새 기능은 added에 넣으세요. 변경이 없으면 두 배열 모두 []로 두세요.
         references는 원문이나 추가 요청에서 띄어쓰기와 문장부호까지 그대로 한 구절 이상 인용하세요. 기능마다 시나리오를 하나 이상 작성하세요.
+        \(Self.tone) 말투만 다른 기존 항목은 modified에 넣지 마세요.
         원문에 없는 정책이나 수치는 만들지 마세요. 새 기능에서 모호한 부분은 decisions에 질문과 짧은 선택지 2~4개로 정리하고, 없으면 []를 넣으세요.\(resolvedRule)
         제목: \(fullTitle)
         기존 요구사항: \(String(decoding:(try? JSONEncoder().encode(rows)) ?? Data(),as:UTF8.self))
@@ -568,10 +571,25 @@ extension Feature {
     }
 }
 
+/// 메모리에만 두는 설정 저장소. `UserDefaults(suiteName:)`는 도메인을 지워도 설정 파일이 남는다.
+class MemoryDefaults: UserDefaults {
+    private var values = [String:Any]()
+    override func object(forKey name:String) -> Any? { values[name] }
+    override func set(_ value:Any?,forKey name:String) {
+        // 실제 저장소는 저장할 수 없는 형식이면 종료한다.
+        precondition(value.map { PropertyListSerialization.propertyList($0,isValidFor:.binary) } ?? true)
+        values[name] = value
+    }
+    override func removeObject(forKey name:String) { values[name] = nil }
+    override func dictionaryRepresentation() -> [String:Any] { values }
+}
+#endif
+
 #if ANALYSIS_CHECK
 @main struct AnalysisCheck {
     static func main() async throws {
         do {
+            let d = MemoryDefaults()
             var r = restore([Feature].self,from:d,key:"k")
             assert(r.value == nil && !r.failed && !d.dictionaryRepresentation().keys.contains { $0.hasPrefix("k.backup.") })
             let bad = Data("{broken".utf8); d.set(bad,forKey:"k")
@@ -902,6 +920,7 @@ extension Feature {
         assert(StoryFolder(rawValue:projectOpenKey) == nil && isOpen([:],"A") && isOpen(folderState,"A") && !isOpen(closedProject,"A") && isOpen(closedProject,"B"))
         assert(StoryFolder.allCases.filter { isOpen(closedProject,"A",$0) } == [.done] && StoryFolder.allCases.filter { isOpen(closedProject,"B",$0) } == [.active])
         assert(!isOpen(moving(closedProject,"A",to:"C"),"C") && isOpen(moving(closedProject,"A",to:"C"),"A") && isOpen(moving(closedProject,"A",to:nil),"A"))
+        let folderDefaults = MemoryDefaults()
         assert(savedFolders(folderDefaults.object(forKey:foldersKey)) == [:] && savedFolders("손상된 값") == [:])
         folderDefaults.set(folderState,forKey:foldersKey); assert(savedFolders(folderDefaults.object(forKey:foldersKey)) == folderState)
         // 새로 생기거나 폴더가 바뀐 스토리만 펼칠 대상이고, 삭제로 번호가 밀린 스토리는 대상이 아니다
@@ -926,6 +945,9 @@ extension Feature {
         let keys = (0..<4).map { _ in UUID() }, keyed = [keys[0]:"실행 중"]
         assert(keyed[UUID?.none] == nil && keyed[UUID?.some(keys[0])] == "실행 중" && keyed[UUID?.some(keys[1])] == nil)
         await liveItems(keys)
+        let prompts = [Feature.samples[0].analysisPrompt,Feature.samples[0].amendmentPrompt]
+        assert(prompts.allSatisfy { $0.contains(#""~합니다"로 끝내고 "~한다"로 끝내지 마세요. references는 인용이므로 원문의 말투를 그대로 두세요."#) })
+        assert(prompts.map { $0.contains("말투만 다른 기존 항목은 modified에 넣지 마세요.") } == [false,true])
         print("Analysis checks passed")
     }
     /// 작업을 기다리는 동안 앞의 스토리를 삭제하고 새 스토리를 추가해도 결과는 자기 `workID`의 스토리에만 저장된다.

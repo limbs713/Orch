@@ -770,9 +770,12 @@ private struct AccountEditor: View {
         let script = "cat <<EOF\n본문\nEOF", output = String(repeating:"출력\n",count:900)
         let quoted = "Exit code 1\nPreToolUse:Bash hook error: 거부" + Command.retry + "\n끝"   // 명령이 출력한 글
         var ran = [shell("b1",script),shell("b2","mvn test"),printed("b1",output),shell("b3","exit 3"),printed("b3","Exit code 3",error:true),shell("b4","git push"),printed("b4","git push 명령은 에이전트가 실행할 수 없습니다." + Command.retry,error:true),shell("b5","cat /etc/hosts"),printed("b5","Permission denied",error:true),
+            shell("b6","npm test"),printed("b6","PreToolUse:Bash hook error: 사용자가 이 명령을 거부했습니다. 다른 방법으로 다시 시도하지 말고, 할 수 있는 작업을 계속하세요.",error:true),shell("b7","cat log; exit 1"),printed("b7",quoted,error:true),shell("b8","cat hook.log; exit 1"),printed("b8","Exit code 1\n거부" + Command.retry,error:true)]
         func item(_ id:String,_ title:String,_ command:String,_ text:String = "",live:Bool = false) -> AnalysisJob.Event { .init(kind:"명령",title:title,text:text,live:live,call:id,command:command) }
         var items = [item("b1","cat <<EOF 본문 EOF",script,output),item("b2","mvn test","mvn test",live:true),item("b3","exit 3 · 실패","exit 3","Exit code 3"),
             item("b4","git push · 실행하지 않음","git push","git push 명령은 에이전트가 실행할 수 없습니다."),item("b5","cat /etc/hosts · 실패","cat /etc/hosts","Permission denied"),
+            item("b6","npm test · 실행하지 않음","npm test","사용자가 이 명령을 거부했습니다."),item("b7","cat log; exit 1 · 실패","cat log; exit 1",quoted),
+            item("b8","cat hook.log; exit 1 · 실패","cat hook.log; exit 1","Exit code 1\n거부" + Command.retry)]
         precondition(read(ran) == items,"\(read(ran))")
         // 관리자 정책이 막은 호출은 결과가 나온 뒤에 알 수 있다.
         ran.append(line(["type":"result","result":"{}","permission_denials":[["tool_name":"Bash","tool_use_id":"b4"],["tool_name":"Bash","tool_use_id":"b5"],["tool_name":"Bash","tool_use_id":"b6"],["tool_name":"Read","tool_use_id":"없음"]]])); items[1].live = false; items[4].title = "cat /etc/hosts · 실행하지 않음"; items[4].text = Command.policy

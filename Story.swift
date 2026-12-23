@@ -644,6 +644,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         precondition(old.part == nil && old.sourceFolder == nil && old.workID == made.workID && old.step == 7 && old.completedAt == made.completedAt && old.history == made.history && old.designLevel == 2)
         precondition(old.documentTitle == "backend" && old.vaultName == "backend" && old.folder == .done && [Story]().restored(from:[old]).isEmpty)
 
+        let d = MemoryDefaults()
         func backups(_ key:String) -> [Data] { d.dictionaryRepresentation().filter { $0.key.hasPrefix(key + ".backup.") }.compactMap { $0.value as? Data } }
         precondition(unreadNotices(from:d).isEmpty)
         // 저장한 값이 그대로 돌아온다.
@@ -997,10 +998,12 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
     }
 
     /// 저장한 키를 순서대로 기록하는 저장소. limit번 저장한 뒤에는 앱이 종료된 것처럼 아무것도 저장하지 않는다.
+    final class Recorder: MemoryDefaults {
         var keys = [String](), limit = Int.max
         override func set(_ value:Any?,forKey name:String) { guard keys.count < limit else { return }; keys.append(name); super.set(value,forKey:name) }
     }
     static func checkSaving() throws {
+        let d = Recorder()
         var s = story(), items = [Feature]()
         s.pendingJob = UUID(); store(items,[s],to:d); precondition(d.keys == [key,storiesKey])
         // 태스크만 저장하고 종료되면 스토리에는 나누는 중인 작업이 남아 있다. 같은 결과를 다시 받아도 태스크가 늘지 않는다.
