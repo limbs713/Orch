@@ -432,12 +432,15 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
     /// 화면에 보여 준 폴더의 명령만 확인한다.
     private func confirmCommands(_ shown:ProjectConfig) { var item = config.folder(shown.path); item.confirmCommands(shown.unconfirmedCommands.map(\.command)); config.set(item) }
     /// 진행 중인 스토리가 사용하는 폴더이면 먼저 묻는다.
+    private func ask(_ paths:[String],_ title:String,exclude:Bool = false,owner:String? = "이 저장소",_ action:@escaping ()->Void) {
         let count = using(paths), action = { action(); queue.prune(paths) }
         guard count > 0 else { return action() }
         asking = (title,"진행 중인 스토리 \(count)개가 " + (exclude ? "이 저장소를 사용하고 있습니다. 제외하고" : "이 폴더의 저장소를 사용하고 있습니다. 연결을 해제하고") + " 저장하면 이 스토리는 구현과 테스트를 진행할 수 없습니다. "
+            + (exclude ? "이 저장소를 다시 포함하면" : "같은 저장소를 다시 연결하면") + " 이어서 진행할 수 있습니다." + (owner.map { " 저장하면 \($0)의 명령과 연동 설정도 지워집니다." } ?? ""),exclude ? "제외" : "연결 해제",action)
     }
     private func cards(_ problems:[String:String]) -> FolderCards {
         func name(_ path:String) -> String { (path as NSString).lastPathComponent }
+            remove:{ path in ask([path],"‘\(name(path))’ 폴더의 연결을 해제할까요?",owner:config.parent == nil && config.folders.count == 1 ? nil : "이 저장소") { config.folders.removeAll { $0.path == path } } },
             exclude:{ path in ask([path],"‘\(name(path))’ 저장소를 제외할까요?",exclude:true) { config.exclude(path) } },
             restore:connect,
             release:{ ask(paths.filter(config.inParent),"‘\(name(config.parent ?? ""))’ 폴더의 연결을 해제할까요?",owner:"이 폴더에 있는 저장소") { config.release() } })
