@@ -267,11 +267,19 @@ enum Automation {
         return values.keys.sorted().map { "\($0) \(values[$0]!)%" }.joined(separator:"\n")
     }
 
+    /// 빌드와 테스트 명령의 PATH. 에이전트가 실행하는 명령에도 같은 값을 쓴다.
+    static func path(_ root:URL) -> String {
+        let fm = FileManager.default, home = fm.homeDirectoryForCurrentUser.path
+        let nvm = home + "/.nvm/versions/node/"
+        let versions = ((try? fm.contentsOfDirectory(atPath:nvm)) ?? []).filter{$0.hasPrefix("v")}.sorted{$0.localizedStandardCompare($1) == .orderedDescending}
+        return ([root.appendingPathComponent("node_modules/.bin").path,home+"/.local/bin"] + versions.map{nvm+$0+"/bin"} + ["/opt/homebrew/bin","/usr/local/bin","/usr/bin","/bin","/usr/sbin","/sbin"]).joined(separator:":")
+    }
     /// 프로젝트 설정의 명령은 모두 여기에서 실행한다. 사용자가 확인하지 않은 명령은 실행하지 않는다.
     private static func execute(_ command:String,config:ProjectConfig,root:URL,base:String,report:@escaping @Sendable (String) async -> Void) async throws -> (Int32,String) {
         if config.needsConfirmation(command) { throw AutomationError(errorDescription:config.confirmationNotice) }
         try Task.checkCancellation(); try Worktree.validate(root)
         let fm = FileManager.default, process = Process(), home = fm.homeDirectoryForCurrentUser.path
+        process.environment = ["HOME":home,"LANG":"en_US.UTF-8","PATH":path(root),"NO_COLOR":"1","CI":"1","ORCH_BASE_URL":base]
         process.currentDirectoryURL = root; process.executableURL = URL(fileURLWithPath:"/bin/zsh"); process.arguments = ["-f","-o","pipefail","-c",command]
         let file = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         guard fm.createFile(atPath:file.path,contents:nil,attributes:[.posixPermissions:0o600]) else { throw AutomationError(errorDescription:"실행 기록을 저장할 수 없습니다.") }

@@ -35,6 +35,7 @@ extension AnalysisJob {
         return try? JSONDecoder().decode(AgentUsage.self,from:data)
     }
     static func restore(_ id:UUID) -> AnalysisJob? {
+        let url = folder(id).appendingPathComponent("job")
         guard let data = try? Data(contentsOf:url), let job = try? JSONDecoder().decode(AnalysisJob.self,from:data), job.id == id else { return nil }
         return job
     }

@@ -11,6 +11,7 @@ enum Command {
         var n:Int, id, command:String, reason:String?, cwd:String
         var decision:Decision?   // nil이면 답을 기다리는 중
         var note:String?, always = false, sandboxed:Bool?, asked = Date(), ended:Date?
+        var pid:Int32?, born:UInt64?   // 답을 기다리는 hook의 프로세스와 그 시작 시각
     }
 
     // MARK: 판정
@@ -136,6 +137,8 @@ enum Command {
             guard let command = args.first, ["status","diff","log","show","ls-files","blame","rev-parse"].contains(command), !globbed else { return false }
             return !args.contains { word in
                 let bytes = Data(word.lowercased().utf8)
+                // 작업 폴더의 attributes는 민감한 파일의 내용을 바이너리로 표시해 출력하지 않게 하는데, --text, --binary, -a는 이를 무시한다. `-Sdata`처럼 S, G, L 뒤에 붙은 글은 옵션이 아니라 값이다.
+                if ["diff","log","show"].contains(command), option(word), !word.utf8.starts(with:"--".utf8), word.utf8.prefix(while:{ !"SGL".utf8.contains($0) }).contains(UInt8(ascii:"a")) { return true }
             }
         default: return true
         }
@@ -384,16 +387,23 @@ enum Command {
     static func save(_ rules:Rules,in dir:URL) throws { try JSONEncoder().encode(rules).write(to:dir.appendingPathComponent("rules"),options:.atomic) }
 
     static func records(in dir:URL) -> [Record] { ((try? files(in:dir)) ?? []).compactMap { try? read($0) }.sorted { ($0.n,$0.asked) < ($1.n,$1.asked) } }
+    /// 프로세스가 시작한 시각(마이크로초). 끝난 프로세스의 번호를 다른 프로세스가 다시 쓸 수 있어 번호와 함께 비교한다.
+        var info = proc_bsdinfo(); let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        return proc_pidinfo(pid,PROC_PIDTBSDINFO,0,&info,size) == size ? info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec : nil
+    }
     /// 답을 기다리는 요청을 오래된 순서로 모두 돌려준다. Claude Code가 읽기 명령을 동시에 실행하므로 요청이 겹칠 수 있다.
     /// 답 없이 남았는데 프로세스가 없으면 hook이 비정상으로 끝난 것이다.
     static func pending(in dir:URL) -> [Record] {
         guard !["cancel","done"].contains(where:{ exists(dir.appendingPathComponent($0)) }) else { return [] }
         return records(in:dir).filter { record in
+            guard record.decision == nil, let pid = record.pid, let started = record.born, born(pid) == started, let answer = try? file("answer",record.id,dir) else { return false }
             return !exists(answer)
         }
     }
+    private static let lock = NSLock()
     /// 대기 중인 요청에만 답한다. 먼저 온 답이 유지되고, 늦은 답이면 false.
     static func answer(_ value:Answer,id:String,in dir:URL) -> Bool {
+        lock.lock(); defer { lock.unlock() }   // 동시에 답해도 "항상 허용"이 모두 저장되게 한다.
         guard let record = pending(in:dir).first(where:{ $0.id == id }), value != .always || record.always,
               (try? Data(value.rawValue.utf8).write(to:file("answer",id,dir),options:.withoutOverwriting)) != nil else { return false }
         // 답이 적용된 뒤에만 저장한다. 저장하지 못해도 이번 명령은 실행되고, 다음에 다시 묻는다.
@@ -424,6 +434,16 @@ enum Command {
               lstat(url.path,&info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid(), info.st_mode & 0o077 == 0 else { throw PaneError("작업 폴더를 확인할 수 없습니다.") }
         return url
     }
+    /// `git show <blob 번호>`나 `git diff <tree 번호> <tree 번호>`처럼 저장소의 경로 없이 내용을 출력할 수 있는 git 조회인지. 하위 폴더의 tree에서는 `secrets/x.txt`가 `x.txt`로 나온다.
+    /// 경로가 없거나 짧아지면 attributes가 적용되지 않아 민감한 파일의 내용이 나온다.
+    private static func pathless(_ command:String,cwd:String) -> Bool {
+        let parts = parse(trim(command))?.parts ?? [], words = parts.flatMap(\.words)
+        guard parts.contains(where:{ $0.words.first == "git" }) else { return false }
+        if words.contains("--stdin") { return true }   // 번호를 표준 입력으로 받으면 무엇을 출력할지 알 수 없다.
+        // `a1b2c3d..e4f5a6b`나 `a1b2c3d^{blob}`처럼 다른 글이 붙어도 찾는다. git은 4자부터 번호로 인정한다.
+        let numbers = Set(words.flatMap { $0.unicodeScalars.split { !($0.isASCII && $0.properties.isHexDigit) }.map { String($0) } }.filter { (4...64).contains($0.utf8.count) })
+        return numbers.count > 20 || numbers.contains { ["blob\n","tree\n"].contains(try? Worktree.git(URL(fileURLWithPath:cwd),["cat-file","-t",$0])) }
+    }
     /// 이벤트 하나에 대한 답. nil이면 아무것도 출력하지 않는다. 물어야 하면 답이 올 때까지 돌아오지 않는다.
     static func respond(_ event:[String:Any],in dir:URL,trustedOutside:Bool = Command.trustedOutside) throws -> [String:Any]? {
         let parent = getppid()
@@ -453,6 +473,7 @@ enum Command {
         }
 
         guard try !exists(file("command",id,dir)), !exists(answer) else { throw PaneError("이미 처리한 명령 요청입니다.") }
+        var record = Record(n:count+1,id:id,command:command,reason:reason,cwd:cwd,pid:getpid(),born:born(getpid()))
         func run(_ sandboxed:Bool,_ by:Decision) throws -> [String:Any] {
             record.decision = by; record.sandboxed = sandboxed; try save(record,in:dir)
             // 에이전트가 스스로 요청한 값은 무시하고 판정으로 정한다.
@@ -462,12 +483,15 @@ enum Command {
             record.decision = by; record.ended = Date(); try save(record,in:dir)
             return output(["permissionDecision":"deny","permissionDecisionReason":text + retry])
         }
+        if case .run(_,.query) = verdict, pathless(command,cwd:cwd) { verdict = .ask(always:false) }
+        switch verdict {
         case .run(let sandboxed,let by): return try run(sandboxed,by)
         case .block(let note): record.note = note; return try refuse(.blocked,note)
         case .ask(let always): record.always = always; try save(record,in:dir)
         }
         var blank = false
         while true {
+            try live()
             if exists(answer) {
                 let data = try Data(contentsOf:answer)
                 // 앱이 파일을 만들고 내용을 쓰기 전일 수 있으므로 빈 파일은 한 번 더 읽는다.
@@ -503,6 +527,7 @@ extension Command {
         table(.run(sandboxed:true,by:.query),["ls -la","cat README.md | head -20","grep -rn security src","git log --grep push","git status --short && git diff --stat","find . -name '*.swift' -maxdepth 3",#"echo "exit=$?""#,
             "cat \(root)/README.md","ls \(root)","git log main..feature/x","git show HEAD~1:src/a.swift","git diff HEAD^ HEAD","ls 2>/dev/null","ls -la 2>&1 | tail -5","ls;","ls\n\npwd\n","git log -- a.swift","cat src/*.swift","tail -n 5 log","echo $?; pwd",
             #"grep -rn "security\|auth" src/"#,#"grep "\.swift" a"#,"grep -rn --include=*.swift --color=never x src","grep x src/*.md","grep --line-number -A3 x a","git branch --show-current","git stash list","git worktree list","git tag -l 2>&1","git branch","git branch -a","git tag",
+            "git branch -r","git branch -v","git branch -vv","git branch --list","git tag --list","git log --all","git status -uall","git status -unormal","git show --textconv HEAD","git log -p -Sdata","git log -Gpattern","git log -L1,20:a.swift","git blame -L 1,20 src/a.swift","git worktree list --porcelain","git --no-pager log --oneline -5","git --no-pager diff HEAD~1","git --no-pager branch -vv","git --no-pager stash list","cut -d/ -f1 a.txt","ls | cut -d/ -f2",
             "grep -rn x src | sort",#"grep -rn "security\|auth" src/ | sort -u"#,#"grep -rn "kill process" src | sort"#,"sort -nr a b","ls | sort | uniq -c | sort -rn | head -5","uniq","uniq -d -i","cat a.txt | cut -c1-20","cut -d, -f1,2 a.csv","cut -d ' ' -f 1 a","cut -sf1 a",
             "sed -n 5p a.txt","sed -n 1,20p a.txt b.txt","sed -n '10,$p' a.txt","cat a | sed -n 1,5p","cd \(root) && ls","cd \"\(root)\"; git status"])
         table(.ask(always:true),["find . -fls out.txt","find . -exec rm {} ;","find . -delete",
@@ -514,6 +539,7 @@ extension Command {
             "grep '' --from=paths.txt","grep '' --from paths.txt","grep --inc=x y","grep --filter=x y","grep ---x y","grep x *.md","grep x -*","grep x [-]-from*","cd","cd sub && ls",
             "sort -o a b","sort --compress-program=x a","sort -uo a b","sort a -o b","sort -T /tmp a","sort -T x a","sort -k2 a","sort -","sort *","sort /etc/hosts","sort ../x","uniq a b","uniq a","uniq -c a","uniq -f1","uniq -","uniq *","cut -b1 a","cut --output-delimiter=x -f1 a","cut -f1 /etc/hosts","cut -d/ -f1 /etc/hosts","cut -d/x -f1 a","cut -d/ -f1 ../a","cut -f1 *",
             "sed -n '1w x' a","sed -ni 1p a","sed -n 1p a -i","sed -n -e 1p a","sed -n","sed -n 1p *","sed -n 1p /etc/hosts","sed 1p a","sed -i 1p a","sed -n '1p;1w x' a","sed -n '1,$p\nw x' a","sed -n '$p' a","sed -n '1e ls' a","sed -n '/x/p' a","sed -n 1p ../a","cd \(root) sub","cd \(root)/sub && ls"])
+        table(.ask(always:false),["git blame --contents=/etc/hosts a.txt","git diff --outp=x","git diff --output=x","git diff --ext-diff","git diff --ext","git diff --no-index a b","git show HEAD:../x","git show HEAD:.env","cut -d/ -f1 /etc/passwd","git -C . status","git -c a=b log","git --no-pager diff --output=x","git --no-pager --no-pager log","git -c x=y log","git diff --text","git log -p --tex","git show --binary","git diff --bin HEAD","git log -p -a","git show -a","git log -pa","git log -ap","git --no-pager log -pa","git diff -wa","git log --no-pager > x","git --no-pager show HEAD:.env",
             "git show HEAD:.e*",#"git show HEAD:key.p"$?"2"#,"git diff --output=\u{1F3FB}x","git restore .","git add .","git bisect start","xcrun git add .","git log --grep push > x","git stash list > x","sh -c 'git add .'"])
         table(.ask(always:false),["git log -p -- config/token.txt","curl -H 'Authorization: x' https://example.com"])
 
@@ -552,7 +578,9 @@ extension Command {
             if case .block(let note) = judge(command,cwd:root,rules:rules) { fatalError("정상 명령을 차단함: \(command) → \(note)") }
         }
         for command in [String(repeating:"1",count:20_000),"sh $x " + String(repeating:"1",count:20_000),"foo " + String(repeating:"a -x ",count:2_000)] {
+            let start = clock()   // 부하가 높으면 실제 시간이 길어지므로 CPU 시간으로 잰다.
             _ = judge(command,cwd:root,rules:rules)
+            expect(Double(clock() - start) / Double(CLOCKS_PER_SEC) < 1,"긴 명령의 판정이 느림: \(command.prefix(20))")
         }
         table(.ask(always:false),["npm ci","npm ci && npm run build","npm install --save-dev vitest","sh -c 'npm ci'","npm --prefix web ci","pip install x","pip3.12 install x","python3 -m pip install x","uv add x","yarn","npm ci | tail -5",
             "yarn --cwd web","yarn --frozen-lockfile","python3 -mpip install x","npm upd","if true; then npm ci; fi","timeout 60 npm ci","npm i>/dev/null","npx npm ci","find . -name package.json -execdir npm ci ';'"])
@@ -595,8 +623,10 @@ extension Command {
                 do { reply.output = try respond(JSONSerialization.jsonObject(with:data) as! [String:Any],in:dir,trustedOutside:outside) } catch { reply.error = error }
                 reply.done.signal()
             }
+            for _ in 0..<3000 { if let record = pending(in:dir).first(where:{ $0.id == event["tool_use_id"] as? String }) { return (record,reply) }; Thread.sleep(forTimeInterval:0.01) }
             fatalError("요청이 보이지 않음: " + command)
         }
+        func finish(_ reply:Reply) -> [String:Any]? { expect(reply.done.wait(timeout:.now() + 30) == .success,"답을 받은 hook이 끝나지 않음"); return reply.output }
 
         let dir = try job()
         expect(try respond(["hook_event_name":"SessionStart"],in:dir) == nil && exists(dir.appendingPathComponent("ready")),"ready")
@@ -623,6 +653,28 @@ extension Command {
         for command in ["./gradlew test","mvn test"] {
             _ = try respond(event(command),in:dir,trustedOutside:true)
             expect(try behavior(respond(event(command,nil,"PermissionRequest"),in:dir)) == "allow","샌드박스 밖에서 실행하는 명령의 PermissionRequest: " + command)
+        }
+
+        // 경로 없이 blob이나 tree의 내용을 출력하는 git 조회는 묻고, 커밋 번호와 일반 단어는 묻지 않는다.
+        let store = URL(fileURLWithPath:root), objects = try job()
+        func git(_ arguments:String...) throws -> String { try Worktree.git(store,arguments,config:["user.name=T","user.email=t@example.com","commit.gpgSign=false"]).trimmingCharacters(in:.newlines) }
+        var commits = [String](), blobs = [String](), trees = [String]()
+        for text in ["하나","둘"] {
+            try Data(text.utf8).write(to:store.appendingPathComponent("secret.txt"))
+            _ = try git("add","-A"); _ = try git("commit","-qm",text)
+            commits.append(try git("rev-parse","HEAD")); blobs.append(try git("rev-parse","HEAD:secret.txt")); trees.append(try git("rev-parse","HEAD^{tree}"))
+        }
+        func short(_ number:String) -> String { String(number.prefix(10)) }
+        let a = short(blobs[0]), b = short(blobs[1]), c = short(commits[0]), d = short(commits[1])
+        for command in ["git show \(blobs[0])","git show \(a)","git show \(a.uppercased())","git show \(a.prefix(4))''\(a.dropFirst(4))","git show \"\(a)\"","git show x-g\(a)","git show '\(a)^{blob}'","git show \(a)^","git diff \(a) \(b)","git diff \(a)..\(b)",
+                        "git diff \(c)..\(b)","git diff \(trees[0]) \(trees[1])","git diff 4b825dc642cb6eb9a060e54bf8d69288fbee4904 \(short(trees[0]))","git --no-pager show \(c) \(a)","ls && git show \(a) | head -5","echo \(a) | git show --stdin","git ls-files -s | cut -c8-47 | git show --stdin","git log " + (0..<21).map { "feed\($0 + 1000)" }.joined(separator:" ")] {
+            expect(judge(command,cwd:root,rules:rules) == .run(sandboxed:true,by:.query),"조회가 아님: " + command)
+            let (request,reply) = try waiting(objects,command)
+            expect(!request.always && answer(.deny,id:request.id,in:objects) && specific(finish(reply))["permissionDecision"] as? String == "deny","blob: " + command)
+        }
+        for command in ["git show \(c)","git show \(commits[0])","git diff \(c) \(d)","git diff \(c)..\(d)","git log -p \(c)..\(d)","git show \(d)^","git show \(d)~1:a.txt","git show feed","git log --grep added","git log --grep deadbeef00",
+                        "git log --oneline | grep decade","git show " + (0..<20).map { "feed\($0 + 1000)" }.joined(separator:" "),"git status --short","echo \(a)"] {
+            expect(try sandboxed(respond(event(command),in:objects)) == true && records(in:objects).last?.decision == .query,"묻지 않아야 함: " + command)
         }
 
         // PermissionRequest와 PostToolUse
@@ -661,9 +713,22 @@ extension Command {
         try save(Record(n:1,id:"old",command:"x",reason:nil,cwd:root,pid:ended.processIdentifier),in:stopped)
         try save(Record(n:2,id:"none",command:"x",reason:nil,cwd:root),in:stopped)
         expect(pending(in:stopped).isEmpty && !answer(.once,id:"old",in:stopped) && !answer(.once,id:"none",in:stopped),"끝난 프로세스의 기록")
+        // 끝난 hook의 번호를 다른 프로세스가 다시 쓴 경우. 번호는 살아 있지만 시작 시각이 다르다.
+        guard let now = born(getpid()) else { fatalError("시작 시각") }
+        expect(abs(Double(now) / 1_000_000 - Date().timeIntervalSince1970) < 3600 && born(ended.processIdentifier) == nil,"시작 시각")
+        try save(Record(n:3,id:"reused",command:"x",reason:nil,cwd:root,pid:getpid(),born:now - 1),in:stopped)
+        try save(Record(n:4,id:"unknown",command:"x",reason:nil,cwd:root,pid:getpid()),in:stopped)
+        expect(pending(in:stopped).isEmpty && !answer(.once,id:"reused",in:stopped),"다시 쓰인 프로세스 번호")
+        try save(Record(n:5,id:"live",command:"x",reason:nil,cwd:root,pid:getpid(),born:now),in:stopped)
+        expect(pending(in:stopped).map(\.id) == ["live"] && answer(.once,id:"live",in:stopped),"살아 있는 프로세스")
+        for (n,name) in names.enumerated() { try save(Record(n:n,id:"p\(n)",command:name,reason:nil,cwd:root,always:true,pid:getpid(),born:now),in:busy) }
         (request,reply) = try waiting(stopped,"mvn test")
         try Data().write(to:stopped.appendingPathComponent("cancel"))
         expect(finish(reply) == nil && reply.error != nil && pending(in:stopped).isEmpty,"취소")
+        // 취소한 뒤에는 묻지 않는 명령도 실행하지 않는다.
+        for command in ["ls","./gradlew test","node","mvn test"] {
+            do { _ = try respond(event(command),in:stopped); fatalError("취소한 뒤에 실행함: " + command) } catch { expect(error.localizedDescription == "작업이 끝나 명령을 실행하지 않았습니다.",error.localizedDescription) }
+        }
         let wrong = try job()
         (request,reply) = try waiting(wrong,"mvn test")
         try Data("once\n".utf8).write(to:file("answer",request.id,wrong))
@@ -679,6 +744,7 @@ extension Command {
             try p.run()
             return (p,out,err)
         }
+        func arrived(_ dir:URL) -> Record { for _ in 0..<3000 { if let r = pending(in:dir).first { return r }; Thread.sleep(forTimeInterval:0.01) }; fatalError("프로세스의 요청이 보이지 않음") }
         let (hook,out,_) = try launch(exe,["--orch-hook",live.path],JSONSerialization.data(withJSONObject:event("mvn test")))
         let asked = arrived(live)
         Thread.sleep(forTimeInterval:0.6)
@@ -689,8 +755,11 @@ extension Command {
         expect(bad.terminationStatus == 1 && none.fileHandleForReading.readDataToEndOfFile().isEmpty && message.split(separator:"\n").count == 1,"잘못된 JSON: " + message)
         // 부모가 끝나면 답을 기다리지 않고 끝난다. 표준 오류는 hook까지 끝나야 닫힌다.
         let orphan = try job()
+        let (shell,_,left) = try launch("/bin/sh",["-c",#""$0" --orch-hook "$1" < "$2" & until [ -e "$1/go" ]; do sleep 0.1; done"#,exe,orphan.path,source.path],JSONSerialization.data(withJSONObject:event("mvn test")))
         _ = arrived(orphan)
+        try Data().write(to:orphan.appendingPathComponent("go"))
         let start = Date(), text = left.fileHandleForReading.readDataToEndOfFile(); shell.waitUntilExit()
+        expect(!text.isEmpty && Date().timeIntervalSince(start) < 30,"부모가 끝난 hook")
     }
 }
 #endif

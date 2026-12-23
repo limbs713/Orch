@@ -727,6 +727,8 @@ private struct AccountEditor: View {
         precondition(cj.tools.isEmpty); cj.todo = true; precondition(cj.tools == "TaskCreate,TaskUpdate"); cj.root = "/w"; precondition(cj.tools == "Read,Grep,Glob,TaskCreate,TaskUpdate"); cj.writes = true; precondition(cj.tools == "Read,Grep,Glob,Edit,Write,TaskCreate,TaskUpdate")
         for cli in ["Codex","Gemini"] { var other = AnalysisJob(agent:Analyst(account:UUID(),cli:cli,model:"m",effort:"High",server:"",api:false),stage:3); other.todo = true; precondition(other.tools.isEmpty); other.root = "/w"; other.writes = true; precondition(other.tools.isEmpty) }
         let legacy = try JSONDecoder().decode(AnalysisJob.self,from:Data(#"{"id":"\#(UUID().uuidString)","agent":{"account":"\#(UUID().uuidString)","cli":"Claude Code","model":"m","effort":"High","server":"","api":false},"stage":3,"started":0,"owner":1}"#.utf8))
+        precondition(legacy.root == nil && legacy.todo == nil && legacy.tools.isEmpty && legacy.rules == nil && legacy.directory == FileManager.default.temporaryDirectory.appendingPathComponent("orch-\(legacy.id)"))
+        try AnalysisJob.check()
         try streams(tooling:tooling,todo:todo)
     }
     /// 진행 상황 표시: 요약과 진행 설명의 구분, 끝나지 않은 항목, 이어 읽기, 지금 하는 일, 결과 JSON 추출, 공통 안내.

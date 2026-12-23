@@ -19,6 +19,7 @@ struct AgentCommand {
 
     /// --restricted는 2.1.248에 추가되었고 그보다 낮은 버전은 알 수 없는 옵션 오류로 끝나므로 --bare를 유지한다(공식 문서 errors, env-vars).
     /// 앱이 켜져 있는 동안 Claude Code가 업데이트될 수 있으므로 결과를 저장하지 않는다. 최대 5초 동안 호출한 스레드를 막는다.
+    static func supportsRestricted(_ executable:String? = nil,since version:String = "2.1.248") -> Bool {
         let fm = FileManager.default, paths = searchPaths()
         guard let path = executable ?? paths.map({ $0 + "/claude" }).first(where:{ fm.isExecutableFile(atPath:$0) }) else { return false }
         // 파이프는 자식 프로세스가 남아 있으면 읽기가 끝나지 않을 수 있어 파일로 받는다.
@@ -36,6 +37,45 @@ struct AgentCommand {
         guard done.wait(timeout:.now() + 5) == .success else { kill(process.processIdentifier,SIGKILL); return false }
         guard process.terminationStatus == 0, let text = try? String(contentsOf:output,encoding:.utf8),
               text.range(of:#"^\d+\.\d+\.\d+ \(Claude Code\)\s*$"#,options:.regularExpression) != nil else { return false }
+        return String(text.prefix { $0 != " " }).compare(version,options:.numeric) != .orderedAscending
+    }
+
+    /// 명령 실행을 허용한 작업의 환경 변수를 넣고, 명령마다 Claude Code가 먼저 실행하는 파일을 작업 폴더에 만든 뒤 --settings의 값을 돌려준다.
+        guard let root, let git = Worktree.repository(root), let exe = Bundle.main.executableURL else { throw PaneError("명령을 실행할 작업 공간을 확인할 수 없습니다.") }
+        let fm = FileManager.default, attributes = directory.appendingPathComponent("attributes"), shell = directory.appendingPathComponent("shell")
+        env["HOME"] = fm.homeDirectoryForCurrentUser.path
+        if !subscription {
+            let config = directory.appendingPathComponent("config")
+            try fm.createDirectory(at:config,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+            env["CLAUDE_CONFIG_DIR"] = config.path; env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1"   // API 키가 명령에 전달되지 않게 한다.
+        }
+        env.merge(["TMPDIR":fm.temporaryDirectory.path,   // 작업 폴더로 두면 임시 폴더를 비우는 빌드가 요청과 답 파일을 지울 수 있다.
+                   "SHELL":"/bin/zsh","CLAUDE_ENV_FILE":shell.path,"CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR":"1","CLAUDE_CODE_DISABLE_CLAUDE_MDS":"1","CLAUDE_CODE_DISABLE_AUTO_MEMORY":"1",
+                   "CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY":"1","CLAUDE_CODE_DISABLE_BACKGROUND_TASKS":"1","BASH_DEFAULT_TIMEOUT_MS":"900000","BASH_MAX_TIMEOUT_MS":"900000"]) { $1 }
+
+        // CLAUDE_CODE_SUBPROCESS_ENV_SCRUB이 GIT_CONFIG_*를 지우므로 명령에 필요한 값은 프로세스의 환경이 아니라 이 파일에 넣는다.
+        // `gp`가 `git push`의 별칭이면 판정할 수 없으므로 사용자의 별칭과 함수를 지운다. push는 주소를 잘못된 값으로 바꿔 막는다.
+        let values = [("PATH",Automation.path(URL(fileURLWithPath:root))),("CI","1"),("NO_COLOR","1"),("GIT_CONFIG_GLOBAL","/dev/null"),("GIT_OPTIONAL_LOCKS","0"),("GIT_CONFIG_COUNT","3"),
+                      ("GIT_CONFIG_KEY_0","core.excludesFile"),("GIT_CONFIG_VALUE_0","/dev/null"),("GIT_CONFIG_KEY_1","core.attributesFile"),("GIT_CONFIG_VALUE_1",attributes.path),
+        func quoted(_ text:String) -> String { "'" + text.replacingOccurrences(of:"'",with:#"'\''"#,options:.literal) + "'" }
+        try Data((#"""
+            unalias -a 2>/dev/null
+            if [ -n "$ZSH_VERSION" ]; then unfunction -m '*' 2>/dev/null; else for f in $(compgen -A function); do unset -f "$f"; done; fi
+
+            """# + values.map { "export \($0)=\(quoted($1))\n" }.joined()
+            // git은 attributes를 읽지 못해도 경고만 하고 내용을 출력하므로, 읽을 수 없으면 명령을 실행하지 않는다.
+            + "[ -r \(quoted(attributes.path)) ] || { echo '민감한 파일의 내용을 숨기는 설정을 읽을 수 없어 명령을 실행하지 않았습니다.' >&2; exit 1; }\n").utf8).write(to:shell)
+        // 커밋된 민감한 파일의 내용이 `git log -p`와 `git show`로 출력되지 않게 한다.
+
+        func hook(_ matcher:String? = nil) -> [[String:Any]] {
+            let run:[String:Any] = ["type":"command","command":exe.path,"args":["--orch-hook",directory.path],"timeout":604_800,"onFailure":"block"]
+            return [["hooks":[run]].merging(matcher.map { ["matcher":$0] } ?? [:]) { $1 }]
+        }
+        var settings:[String:Any] = [
+            // 등록한 명령까지 샌드박스 안에서 실행하는 동안에는 빌드가 작업 공간에 써야 하므로, 밖에서 실행할 때만 작업 공간의 쓰기를 막는다.
+            "sandbox":["enabled":true,"failIfUnavailable":true,"autoAllowBashIfSandboxed":false,"allowUnsandboxedCommands":Command.trustedOutside,
+                       // blockReadsOutsideWorkingDirectories는 샌드박스 안에서 홈 폴더 전체의 읽기를 막는다. git이 attributes를 읽어야 하므로 그 파일만 연다. 작업 폴더를 열면 rules와 답 파일까지 읽을 수 있다.
+        if subscription { settings["showThinkingSummaries"] = true }
     }
 
         func failure(_ text: String) -> NSError {
@@ -71,14 +111,19 @@ struct AgentCommand {
                 env["ANTHROPIC_BASE_URL"] = endpoint
             } else { env["HOME"] = home }
             env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+            let bash = tools.split(separator:",").contains("Bash")   // 사용자가 명령 실행을 허용한 작업. hook이 명령마다 판정한다.
             // 추론 요약은 구독 계정에만 요청한다. API 키 계정의 서버가 이 요청을 거부하면 모든 단계가 실패할 수 있다.
             // --bare는 --tools 중 Bash·Edit·Read만 남기므로, 지원하는 버전에서는 --restricted를 쓴다.
             // --restricted는 --bare에 없던 beta 헤더와 defer_loading 필드를 요청에 추가하는데, API 키 계정의 호환 서버가 모르는 값을 거부하면 모든 단계가 실패할 수 있다.
             // 끄는 변수는 추론 과정 요청도 빼므로 공식 서버에는 넣지 않고, 호환 서버는 안정성을 우선해 넣는다.
             // Claude Code가 모르는 모델 이름에서는 role:"system" 메시지도 추가되는데 이 변수로 끌 수 없고, 서버가 400으로 거부하면 Claude Code가 빼고 다시 보낸다.
+            let restricted = key != nil && (bash || supportsRestricted(bin + "/" + name))
             let official = server.isEmpty || base?.host?.lowercased() == "api.anthropic.com"
             if restricted && !official { env["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] = "1" }
             let start:[String] = account + ["--setting-sources", "", "--tools", tools]
+            let mode:[String] = bash ? ["--permission-mode", "manual", "--allowedTools", "Edit(./**)"] : tools.contains("Edit") ? ["--permission-mode", "acceptEdits"] : []
+            // 저장소의 .gitattributes가 core.attributesFile보다 우선하므로, 에이전트가 고치면 민감한 파일의 내용을 숨기는 설정이 풀린다.
+            args = start + mode + denied + (bash ? ["Edit(**/.gitattributes)", "Bash(git push *)", "Bash(sudo *)"] : [])
                 + ["--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence",
                    "--model", model, "--effort", level, "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
         case "Codex":
@@ -189,8 +234,111 @@ struct AgentCommand {
             let asked = try AgentCommand.make(cli:cli,model:model,effort:"High",server:"",key:key,directory:dir,tools:"Read,Grep,Glob,Edit,Write,TaskCreate,TaskUpdate")
             precondition(plain.arguments == asked.arguments && !asked.arguments.contains(where:{ $0.contains("Edit") || $0 == "--permission-mode" }))
         }
+        try same(dir,key:key,restricted:restricted)
+        try commands(dir,key:key)
         try Command.check()
         print("Agent command checks passed")
+    }
+    static let common = ["--strict-mcp-config","--disable-slash-commands","--no-session-persistence","--model","opus","--effort","high","--output-format","stream-json","--verbose","--include-partial-messages"]
+    /// Bash가 없는 작업의 옵션과 환경은 명령 실행을 추가하기 전과 완전히 같다.
+    static func same(_ dir:URL,key:String,restricted:Bool) throws {
+        let fm = FileManager.default, before = try fm.contentsOfDirectory(atPath:dir.path).sorted()
+        for secret in [nil,key] {
+            for (tools,mode) in [("",[]),("TaskCreate,TaskUpdate",[]),("Read,Grep,Glob,TaskCreate,TaskUpdate",[]),(editing,["--permission-mode","acceptEdits"])] {
+                func make() throws -> AgentCommand { try AgentCommand.make(cli:"Claude Code",model:"opus",effort:"High",server:"",key:secret,directory:dir,tools:tools) }
+                var command = try make()
+                for _ in 0..<3 where secret != nil && restricted && !command.arguments.contains("--restricted") { command = try make() }   // 부하가 높으면 버전 확인이 5초를 넘길 수 있다.
+                let account = secret == nil ? ["-p","--safe-mode","--settings",#"{"showThinkingSummaries":true}"#] : ["-p",restricted ? "--restricted" : "--bare"]
+                let expected:[String] = account + ["--setting-sources","","--tools",tools] + mode + (tools.isEmpty ? [] : ["--disallowedTools"] + reads)
+                precondition(command.arguments == expected + common,"\(command.arguments)")
+                var environment = ["HOME":secret == nil ? fm.homeDirectoryForCurrentUser.path : dir.path,"USER":NSUserName(),"TMPDIR":dir.path,"LANG":"en_US.UTF-8","NO_COLOR":"1","CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC":"1",
+                                   "PATH":([URL(fileURLWithPath:command.executable).deletingLastPathComponent().path] + AgentCommand.searchPaths() + ["/usr/bin","/bin"]).joined(separator:":")]
+                environment["ANTHROPIC_API_KEY"] = secret
+                precondition(command.environment == environment,"\(command.environment.keys.sorted())")
+            }
+        }
+        let after = try fm.contentsOfDirectory(atPath:dir.path).sorted(); precondition(after == before)
+    }
+    /// 명령 실행을 허용한 작업의 옵션, 환경, 명령마다 먼저 실행하는 파일.
+    static func commands(_ base:URL,key:String) throws {
+        for url in [dir,URL(fileURLWithPath:root)] { try fm.createDirectory(at:url,withIntermediateDirectories:true) }
+        func run(_ path:String,_ arguments:[String]) throws -> (code:Int32,text:String) {
+            let p = Process(), out = Pipe()
+            p.executableURL = URL(fileURLWithPath:path); p.arguments = arguments; p.currentDirectoryURL = URL(fileURLWithPath:root)
+            p.environment = ["HOME":base.path,"PATH":"/usr/bin:/bin","GIT_CONFIG_NOSYSTEM":"1"]; p.standardInput = FileHandle.nullDevice; p.standardOutput = out; p.standardError = out
+            try p.run()
+            let text = String(decoding:out.fileHandleForReading.readDataToEndOfFile(),as:UTF8.self); p.waitUntilExit()
+            return (p.terminationStatus,text)
+        }
+        func git(_ arguments:String...) throws { let r = try run("/usr/bin/git",["-c","user.name=T","-c","user.email=t@example.com"] + arguments); precondition(r.code == 0,r.text) }
+        precondition((try? make(nil,root)) == nil)   // 아직 Git 저장소가 아니다.
+        try git("init","-q","-b","main")
+        precondition((try? make(nil,nil)) == nil)
+        for cli in ["Codex","Gemini"] {
+            let command = try make(key,root,cli:cli), plain = try AgentCommand.make(cli:cli,model:"opus",effort:"High",server:"",key:key,directory:dir)
+            precondition(command.arguments == plain.arguments && command.environment == plain.environment && !fm.fileExists(atPath:dir.appendingPathComponent("shell").path))
+        }
+
+        // 두 계정의 옵션과 환경
+        let hook = ["type":"command","command":Bundle.main.executableURL!.path,"args":["--orch-hook",dir.path],"timeout":604800,"onFailure":"block"] as [String:Any]
+        let repository = realpath(root + "/.git",nil).map { value in defer { free(value) }; return String(cString:value) }!
+        for (secret,server) in [(nil,""),(key,""),(key,"http://127.0.0.1:8888/v1/models")] {
+            let command = try make(secret,root,server:server)
+            precondition(command.arguments == options + ["Edit(**/.gitattributes)","Bash(git push *)","Bash(sudo *)"] + common,"\(command.arguments)")
+            func entry(_ matcher:String?) -> [[String:Any]] { [matcher.map { ["matcher":$0,"hooks":[hook]] } ?? ["hooks":[hook]]] }
+                "filesystem":files] as [String:Any]
+            if secret == nil { expected["showThinkingSummaries"] = true }
+            precondition(settings as NSDictionary == expected as NSDictionary,command.arguments[3])
+            var environment = ["PATH":try AgentCommand.make(cli:"Claude Code",model:"opus",effort:"High",server:"",key:nil,directory:dir).environment["PATH"]!,"HOME":fm.homeDirectoryForCurrentUser.path,"USER":NSUserName(),
+                "TMPDIR":fm.temporaryDirectory.path,"LANG":"en_US.UTF-8","NO_COLOR":"1","CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC":"1","SHELL":"/bin/zsh","CLAUDE_ENV_FILE":dir.path + "/shell",
+                "CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR":"1","CLAUDE_CODE_DISABLE_CLAUDE_MDS":"1","CLAUDE_CODE_DISABLE_AUTO_MEMORY":"1","CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY":"1","CLAUDE_CODE_DISABLE_BACKGROUND_TASKS":"1",
+                "BASH_DEFAULT_TIMEOUT_MS":"900000","BASH_MAX_TIMEOUT_MS":"900000"]
+            let config = dir.appendingPathComponent("config")
+            if let secret {
+                environment.merge(["ANTHROPIC_API_KEY":secret,"CLAUDE_CONFIG_DIR":config.path,"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB":"1"]) { $1 }
+                if !server.isEmpty { environment.merge(["ANTHROPIC_BASE_URL":"http://127.0.0.1:8888","CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS":"1"]) { $1 } }
+                let mode = try fm.attributesOfItem(atPath:config.path)[.posixPermissions] as? Int; precondition(mode == 0o700)
+            } else { precondition(!fm.fileExists(atPath:config.path)) }
+            precondition(command.environment == environment,"\(command.environment)")
+        }
+
+        // shell: 별칭과 함수를 지우고 값을 넣는다. 다시 만들어도 결과가 같다.
+        let shell = dir.appendingPathComponent("shell").path, attributes = dir.appendingPathComponent("attributes").path
+        let path = Automation.path(URL(fileURLWithPath:root))
+        precondition(path.hasPrefix(root + "/node_modules/.bin:") && path.hasSuffix(":/usr/bin:/bin:/usr/sbin:/sbin"))
+        for (name,options) in [("/bin/zsh",["-f"]),("/bin/bash",["--norc","--noprofile","-O","expand_aliases"])] {
+            let define = "alias gp='echo ALIAS'\ngs() { echo FUNCTION; }\n"
+            let control = try run(name,options + ["-c",define + "gs\ntype gp"]); precondition(control.code == 0 && control.text.contains("FUNCTION"),control.text)
+            let r = try run(name,options + ["-c",define + ". \"$0\"; echo \"code=$?\"; alias; type gp gs >/dev/null 2>&1 && echo LEFT; type gp >/dev/null 2>&1 && echo LEFT; type gs >/dev/null 2>&1 && echo LEFT; /usr/bin/env",shell])
+            let lines = r.text.split(separator:"\n").map(String.init)
+            precondition(lines.first == "code=0" && !r.text.contains("ALIAS") && !lines.contains("LEFT"),name + "\n" + r.text)
+            for value in ["PATH=" + path,"CI=1","NO_COLOR=1","GIT_CONFIG_GLOBAL=/dev/null","GIT_OPTIONAL_LOCKS=0","GIT_CONFIG_COUNT=3","GIT_CONFIG_KEY_0=core.excludesFile","GIT_CONFIG_VALUE_0=/dev/null",
+        }
+
+        // attributes를 읽을 수 없으면 뒤의 명령을 실행하지 않는다.
+        for (mode,code) in [(0o000,1),(0o644,0)] as [(Int,Int32)] {
+            try fm.setAttributes([.posixPermissions:mode],ofItemAtPath:attributes)
+            for (name,options) in [("/bin/zsh",["-f"]),("/bin/bash",["--norc","--noprofile"])] {
+                let r = try run(name,options + ["-c",". \"$0\"\necho RAN",shell])
+                precondition(r.code == code && r.text.contains("RAN") == (code == 0) && r.text.contains("명령을 실행하지 않았습니다.") == (code == 1),"\(name) \(mode) \(r)")
+            }
+        }
+
+        // attributes: 커밋된 민감한 파일의 내용은 나오지 않고 다른 파일의 내용은 나온다. 대조군에서는 모두 나온다.
+        let remote = base.appendingPathComponent("remote.git").path
+            let url = URL(fileURLWithPath:root).appendingPathComponent(file)
+            try fm.createDirectory(at:url.deletingLastPathComponent(),withIntermediateDirectories:true); try Data((text + "\n").utf8).write(to:url)
+        }
+        try git("add","-A"); try git("commit","-qm","x"); try git("init","-q","--bare",remote); try git("remote","add","origin",remote)
+        for command in ["git log -p","git show"] {
+            let open = try run("/bin/zsh",["-f","-c",command]).text, closed = try run("/bin/zsh",["-f","-c",". \"$0\"; " + command,shell]).text
+        }
+        for option in ["--text","--binary","-a","-pa"] {   // 그래서 조회로 인정하지 않는다.
+            let text = try run("/bin/zsh",["-f","-c",". \"$0\"; git log -p " + option,shell]).text; precondition(text.contains(option.hasPrefix("--b") ? "GIT binary patch" : "MARK-A"),option)
+        }
+        let push = "git push -q origin main; git ls-remote '\(remote.replacingOccurrences(of:"'",with:#"'\''"#))'"
+        let blocked = try run("/bin/zsh",["-f","-c",". \"$0\"; " + push,shell]).text; precondition(blocked.contains("orch-blocked") && !blocked.contains("refs/heads/main"),blocked)
+        let pushed = try run("/bin/zsh",["-f","-c",push]).text; precondition(pushed.contains("refs/heads/main"),pushed)
     }
 }
 #endif

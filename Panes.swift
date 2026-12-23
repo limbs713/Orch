@@ -18,6 +18,8 @@ struct AnalysisJob: Codable, Identifiable {
     var apis:[UUID:Spec]?
     /// 소스 폴더 없이 실행하는 Claude Code 작업에 할 일 목록 도구만 허용하는지.
     var todo:Bool?
+    /// 셸 명령의 판정에 쓰는 규칙. nil이 아니면 명령 실행을 허용한 작업이다.
+    var rules:Command.Rules?
     /// 소스 폴더의 사본이 여러 개일 때 에이전트에게 알려 준 폴더 이름. 첫 항목이 스토리의 폴더이다.
     var folders:[String]?
     /// 태스크를 나눈 결과의 형식이 틀려서 자동으로 다시 실행한 작업인지. 앱을 다시 실행해 이어받아도 한 번만 다시 실행하도록 작업과 함께 저장한다.
@@ -25,11 +27,28 @@ struct AnalysisJob: Codable, Identifiable {
     var tools:String {
         guard agent.cli == "Claude Code" else { return "" }
         guard root != nil else { return todo == true ? "TaskCreate,TaskUpdate" : "" }
+        return (writes == true ? "Read,Grep,Glob,Edit,Write" : "Read,Grep,Glob") + ",TaskCreate,TaskUpdate" + (writes == true && rules != nil ? ",Bash" : "")
+    }
+    /// 명령 실행을 허용한 작업을 두는 곳. 임시 폴더는 3일이 지나면 macOS가 정리하므로 사용자의 답을 오래 기다릴 수 없다.
+    static let jobs = Worktree.home.deletingLastPathComponent().appendingPathComponent(Worktree.home.lastPathComponent + "-Jobs")
+    /// 번호만으로 작업 폴더를 찾는다. `jobs`에 있으면 그곳이고, 없으면 임시 폴더이다.
+    static func folder(_ id:UUID) -> URL {
+        let kept = jobs.appendingPathComponent("orch-\(id)")
+        return FileManager.default.fileExists(atPath:kept.path) ? kept : FileManager.default.temporaryDirectory.appendingPathComponent("orch-\(id)")
+    }
+    var directory:URL { rules == nil ? Self.folder(id) : Self.jobs.appendingPathComponent("orch-\(id)") }
+    /// 이어받지 않을 작업을 정리한다. 끝났거나 이전에 취소를 남긴 작업의 폴더는 지우고, 나머지에는 취소를 남긴다. 워커와 hook은 폴더가 없어져도 스스로 멈춘다.
+        let fm = FileManager.default
+        for url in (try? fm.contentsOfDirectory(at:jobs,includingPropertiesForKeys:nil)) ?? [] {
+            guard let folder = try? Command.folder(url.path), let id = UUID(uuidString:String(folder.lastPathComponent.dropFirst(5))), !ids.contains(id) else { continue }
+        }
     }
     /// 차례가 왔을 때 지금 선택한 에이전트로 다시 만든 작업. 기다리는 동안 설정이 바뀌었으면 예전 에이전트로는 실행할 수 없다. 시작 시각도 지금으로 바뀐다.
     func file(_ name:String) -> URL { directory.appendingPathComponent(name) }
     func cancel() { try? Data().write(to:file("cancel")) }
     static let minutesKey = "orch.env.agentMinutes"
+    /// 설정한 값이 5~120분이면 그 값, 아니면 명령 실행을 허용한 작업 60분, 도구를 쓰는 작업 30분, 그 밖의 작업 10분.
+    static func minutes(_ saved:Int,tools:Bool,commands:Bool = false) -> Int { (5...120).contains(saved) ? saved : commands ? 60 : tools ? 30 : 10 }
     static func object(_ text:String) -> [String:Any]? { (try? JSONSerialization.jsonObject(with:Data(text.utf8))) as? [String:Any] }
     static func final(_ raw:String) -> [String:Any]? {
         if let whole = object(raw), whole["type"] as? String ?? "result" == "result" { return whole }
@@ -105,6 +124,7 @@ struct AnalysisJob: Codable, Identifiable {
         defer { try? output.close() }
         if let size = try? output.seekToEnd(), size < offset { reader = EventReader(cli:agent.cli); offset = 0 }
         if (try? output.seek(toOffset:offset)) != nil, let data = try? output.readToEnd() { reader.read(data); offset += UInt64(data.count) }
+        if Self.readers[id] == nil { Self.readers = Self.readers.filter { FileManager.default.fileExists(atPath:Self.folder($0.key).path) } }
     }
 }
 
@@ -227,6 +247,7 @@ actor AgentPanes {
         } else {
         try JSONEncoder().encode(originals).write(to:job.file("originals"))
         try Data(prompt.utf8).write(to:job.file("prompt"))
+        if let rules = job.rules { try Command.save(rules,in:job.directory) }
         try Task.checkCancellation()
         guard let exe = Bundle.main.executableURL else { throw PaneError("Orch 실행 파일을 찾지 못했습니다.") }
         pane = try tmux(["split-window","-d","-P","-F","#{pane_id}","-t",target,"-c",job.directory.path,exe.path,"--orch-worker",job.id.uuidString])
@@ -235,9 +256,11 @@ actor AgentPanes {
         #if PANE_CHECK
         defer { try? fm.removeItem(at:job.directory) }
         #endif
+        var previous = "", ticks = 0, spent = 0, waiting = false
         while !fm.fileExists(atPath:job.file("done").path) {
             if Task.isCancelled { job.cancel() }
             if ticks % 4 == 0 {
+                waiting = job.rules != nil && !Command.pending(in:job.directory).isEmpty
                 let display = try? tmux(["capture-pane","-p","-t",pane])
                 if display == nil {
                     if fm.fileExists(atPath:job.file("done").path) { break }
@@ -245,7 +268,9 @@ actor AgentPanes {
                 }
                 if let display, !display.isEmpty, display != previous { previous = display; await report(display) }
             }
+            if spent > 4 * (job.minutes * 60 + 20) { await stop(); throw PaneError("작업 시간이 초과됐습니다. 다시 시도해 주세요.") }
             ticks += 1
+            if !waiting { spent += 1 }   // 사용자의 답을 기다리는 시간은 제한 시간에 넣지 않는다.
             if Task.isCancelled { try? await Task.detached { try await Task.sleep(for:.milliseconds(250)) }.value }
             else { try? await Task.sleep(for:.milliseconds(250)) }
         }
@@ -259,6 +284,7 @@ actor AgentPanes {
 extension AnalysisJob {
     static func worker(_ token:String) {
         guard let id = UUID(uuidString:token) else { return }
+        let directory = folder(id)
         guard let data = try? Data(contentsOf:directory.appendingPathComponent("job")),
               let job = try? JSONDecoder().decode(AnalysisJob.self,from:data), job.id == id, job.owner > 1 else { return }
         var message = ""
@@ -266,9 +292,24 @@ extension AnalysisJob {
         try? Data(message.utf8).write(to:job.file("done"),options:.atomic)
     }
     func execute() throws {
+        print("Orch  /  \(stages[stage])\n\(agent.label)"); fflush(stdout)
         #if PANE_CHECK
+        try execute(tools,limit:minutes * 240) { _ in AgentCommand(executable:"/bin/sh",arguments:["-c",agent.model == "slow" ? "exec /bin/sleep 30" : "exec /bin/cat"],environment:[:]) }
         #else
         #endif
+    }
+    /// 도구를 받아 만든 명령을 실행한다. limit과 tick은 0.25초 단위이다. Bash가 있는데 hook이 동작하지 않으면 명령이 묻지 않고 실행될 수 있으므로 Bash를 빼고 다시 시작한다.
+    func execute(_ tools:String,limit:Int,tick:Int = 0,make:(String) throws -> AgentCommand) throws {
+        func log(_ text:String) { print(text); fflush(stdout) }
+        func exists(_ name:String) -> Bool { FileManager.default.fileExists(atPath:file(name).path) }
+        let command = try make(tools), bash = tools.hasSuffix(",Bash")
+        var tick = tick, count = 0, started = !bash, waiting = false
+        func restart(_ reason:String) throws {
+            guard !stopped() else { throw PaneError("작업을 취소했습니다.") }
+            try execute(String(tools.dropLast(5)),limit:limit,tick:tick,make:make)
+        }
+        // hook의 onFailure는 2.1.295에 추가되었다. 그보다 낮으면 hook이 실패했을 때 명령이 그대로 실행된다. 부하가 높으면 확인이 5초를 넘길 수 있어 세 번까지 해 본다.
+        if bash, !(0..<3).contains(where:{ _ in !stopped() && AgentCommand.supportsRestricted(command.executable,since:"2.1.295") }) { return try restart("Claude Code가 2.1.295보다 낮거나 버전을 확인할 수 없어 명령을 실행하지 않고 진행합니다.") }
         let task = Process()
         task.executableURL = URL(fileURLWithPath:command.executable); task.arguments = command.arguments
         task.environment = command.environment; task.currentDirectoryURL = tools.isEmpty ? directory : root.map { URL(fileURLWithPath:$0) } ?? directory
@@ -278,16 +319,46 @@ extension AnalysisJob {
         #else
         let output = file("stdout")
         #endif
+        // 다시 시작했으면 앞의 출력 뒤에 이어 쓴다. 화면은 읽던 위치부터 이어 읽고, 되돌릴 때는 앞에서 고친 파일도 찾아야 한다.
+        if !FileManager.default.fileExists(atPath:output.path) { try Data().write(to:output) }
+        try Data().write(to:file("stderr"))
+        let writer = try FileHandle(forWritingTo:output)
+        task.standardOutput = writer
         task.standardError = try FileHandle(forWritingTo:file("stderr"))
         guard !stopped() else { throw CancellationError() }
         try task.run()
         log("작업 내용을 전달했습니다. 응답을 기다리고 있습니다.")
+        // 명령 실행을 허용한 작업은 Claude Code가 실행 중인 명령의 프로세스까지 정리하도록 더 기다린다.
+        func end() {
+            task.terminate()
+            for _ in 0..<(rules == nil ? 10 : 50) where task.isRunning { Thread.sleep(forTimeInterval:0.1) }
+            if task.isRunning { kill(task.processIdentifier,SIGKILL) }
+            task.waitUntilExit()
+        }
+        /// 다시 시작해야 하면 그 이유. SessionStart hook은 init보다 먼저 실행되므로 init이나 대화가 나왔는데 ready가 없으면 hook이 동작하지 않는 것이다.
+        func problem() -> String? {
+            guard !started else { return nil }
+            // 큰 JSON 한 줄이라 중간까지만 쓰였을 수 있으므로 완성된 줄만 본다.
+            let data = (try? Data(contentsOf:output)) ?? Data()
+            started = data[..<(data.lastIndex(of:10) ?? 0)].split(separator:10).contains { line in
+                let o = Self.object(String(decoding:line,as:UTF8.self)), type = o?["type"] as? String ?? ""
+                return ["assistant","user","stream_event"].contains(type) || (type == "system" && o?["subtype"] as? String == "init")
+            }
+            if started { return exists("ready") ? nil : "명령을 확인하는 hook이 동작하지 않아 명령을 실행하지 않고 진행합니다." }
+            return task.isRunning ? nil : "명령 실행을 허용한 상태로 에이전트가 시작되지 않아 명령을 실행하지 않고 진행합니다."
+        }
         while task.isRunning {
             if stopped() || tick >= limit {
+                end()
                 throw PaneError(tick >= limit ? "\(limit / 240)분 안에 응답을 받지 못했습니다." : "작업을 취소했습니다.")
             }
+            if let reason = problem() { end(); return try restart(reason) }
+            if rules != nil && count % 4 == 0 { waiting = !Command.pending(in:directory).isEmpty }
+            Thread.sleep(forTimeInterval:0.25); count += 1
+            if !waiting { tick += 1 }   // 사용자의 답을 기다리는 시간은 제한 시간에 넣지 않는다.
         }
         task.waitUntilExit()
+        if let reason = problem() { return try restart(reason) }
         guard task.terminationStatus == 0 else {
             // Claude Code는 실패 사유를 stderr가 아니라 stdout JSON의 result에 남긴다.
             let error = ((try? String(contentsOf:file("stderr"),encoding:.utf8)) ?? "").lowercased() + detail.lowercased()
@@ -299,6 +370,128 @@ extension AnalysisJob {
         #endif
     }
 }
+
+#if AGENT_CHECK
+extension AnalysisJob {
+    /// 명령 실행을 허용한 작업의 도구, 폴더, 제한 시간, 정리와 hook이 동작하지 않을 때의 처리. 폴더는 임시 위치에 만든다.
+    static func check() throws {
+        let fm = FileManager.default, agent = Analyst(account:UUID(),cli:"Claude Code",model:"m",effort:"High",server:"",api:false)
+        precondition(jobs.path.hasPrefix(fm.temporaryDirectory.path) && jobs.lastPathComponent.hasSuffix("-Jobs"))
+        defer { try? fm.removeItem(at:jobs) }
+        func exists(_ url:URL) -> Bool { fm.fileExists(atPath:url.path) }
+        func make(rules:Command.Rules? = .init(root:"/w"),create:Bool = true) throws -> AnalysisJob {
+            var job = AnalysisJob(agent:agent,stage:3)
+            job.root = fm.temporaryDirectory.path; job.writes = true; job.rules = rules
+            guard create else { return job }
+            if rules != nil { try fm.createDirectory(at:jobs,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700]) }
+            try fm.createDirectory(at:job.directory,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+            try JSONEncoder().encode(job).write(to:job.file("job")); try Data().write(to:job.file("prompt"))
+            if let rules { try Command.save(rules,in:job.directory) }
+            return job
+        }
+
+        // 도구와 제한 시간
+        var job = try make(create:false)
+        precondition(job.tools == "Read,Grep,Glob,Edit,Write,TaskCreate,TaskUpdate,Bash" && job.minutes == 60)
+        job.writes = false; precondition(job.tools == "Read,Grep,Glob,TaskCreate,TaskUpdate"); job.root = nil; precondition(job.tools.isEmpty)
+        for cli in ["Codex","Gemini"] { var other = AnalysisJob(agent:Analyst(account:UUID(),cli:cli,model:"m",effort:"High",server:"",api:false)); other.root = "/w"; other.writes = true; other.rules = .init(root:"/w"); precondition(other.tools.isEmpty) }
+        precondition([0,3,45,120].map { minutes($0,tools:true,commands:true) } == [60,60,45,120])
+
+        // 작업 폴더의 위치. Pipeline은 rules가 없는 사본으로 폴더를 찾고 지운다.
+        job = try make(create:false)
+        var copy = job; copy.rules = nil
+        let kept = jobs.appendingPathComponent("orch-\(job.id)"), temporary = fm.temporaryDirectory.appendingPathComponent("orch-\(job.id)")
+        precondition(job.directory == kept && copy.directory == temporary && restore(job.id) == nil)
+        job = try make(); copy = job; copy.rules = nil
+        precondition(copy.directory == job.directory && copy.directory.deletingLastPathComponent().path == jobs.path && restore(job.id)?.rules?.root == "/w" && restore(job.id)?.tools == job.tools)
+        precondition((try? Command.folder(job.directory.path)) != nil)
+        copy.cancel(); precondition(exists(job.file("cancel")))
+        worker(job.id.uuidString); precondition(exists(job.file("done")))   // 설정에 없는 에이전트라 실행하지 않고 끝난다.
+        try MainActor.assumeIsolated {
+            let line = #"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"Read","input":{"file_path":"/a"}}]}}"# + "\n"
+            try Data(line.utf8).write(to:job.file("stdout")); precondition(copy.events().map(\.title) == ["/a"])
+            // 다른 작업을 읽을 때 폴더가 없는 작업만 잊는다.
+            let other = try make(rules:nil); defer { try? fm.removeItem(at:other.directory) }
+            try Data().write(to:other.file("stdout")); _ = other.events()
+            precondition(other.directory.deletingLastPathComponent().path == fm.temporaryDirectory.path && readers[job.id] != nil)
+        }
+        try fm.removeItem(at:copy.directory); precondition(!exists(kept) && copy.directory == fm.temporaryDirectory.appendingPathComponent("orch-\(job.id)"))
+
+        // 남은 작업 정리
+        let running = try make(), ended = try make(), left = try make(), done = try make(), others = ["memo","orch-memo","orch-\(UUID().uuidString.lowercased())"].map(jobs.appendingPathComponent)
+        for url in others { try fm.createDirectory(at:url,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700]); try Data().write(to:url.appendingPathComponent("done")) }
+        for job in [ended,done] { try Data().write(to:job.file("done")) }
+        clean(keeping:[running.id,ended.id])
+        precondition(!exists(running.file("cancel")) && !exists(ended.file("cancel")) && exists(ended.file("done")) && exists(left.file("cancel")) && !exists(done.directory) && others.allSatisfy { exists($0.appendingPathComponent("done")) && !exists($0.appendingPathComponent("cancel")) })
+        // 워커가 비정상으로 끝나 done이 없어도 다음에 지운다. 이어받을 작업은 취소를 남겼어도 지우지 않는다.
+        running.cancel(); clean(keeping:[running.id,ended.id])
+        precondition(!exists(left.directory) && exists(running.directory) && exists(ended.directory) && others.allSatisfy(exists))
+
+        // hook이 동작하지 않으면 Bash 없이 한 번만 다시 시작한다. 가짜 Claude Code는 받은 도구를 calls에, 끝난 순서를 order에 남긴다.
+        let start = #"echo '{"type":"system","subtype":"init","cwd":"/w"}'"#, finish = #"echo '{"type":"result","result":"ok"}'"#
+        /// wrong은 버전을 다른 형식으로 답할 횟수, second는 Bash 없이 다시 시작했을 때 실행할 내용이다.
+        func run(_ body:String,version:String = "2.1.295",wrong:Int = 0,second:String? = nil,limit:Int = 1200,tick:Int = 0,_ prepare:(AnalysisJob) throws -> Void = { _ in }) throws -> (job:AnalysisJob,calls:[String],order:String,reason:String?,error:String?) {
+            let job = try make(), script = job.file("claude")
+            try Data("#!/bin/sh\ncd '\(job.directory.path)'\nif [ \"$1\" = --version ]; then echo >> versions; [ $(wc -l < versions) -gt \(wrong) ] && echo '\(version) (Claude Code)' || echo x; exit; fi\necho \"$1\" >> calls; echo start >> order\ncase $1 in *Bash) ;; *) \(second ?? start + "; " + finish); exit;; esac\n\(body)\n".utf8).write(to:script)
+            try fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:script.path)
+            try prepare(job)
+            var error:String?
+            do { try job.execute(job.tools,limit:limit,tick:tick) { AgentCommand(executable:script.path,arguments:[$0],environment:["PATH":"/usr/bin:/bin"]) } } catch let e { error = e.localizedDescription }
+            func text(_ name:String) -> String? { try? String(contentsOf:job.file(name),encoding:.utf8) }
+            return (job,(text("calls") ?? "").split(separator:"\n").map(String.init),(text("order") ?? "").replacingOccurrences(of:"\n",with:" "),text("unavailable"),error)
+        }
+        let all = "Read,Grep,Glob,Edit,Write,TaskCreate,TaskUpdate,Bash", fallback = String(all.dropLast(5))
+        // 정상. init 줄이 중간까지만 쓰였을 때는 기다린다.
+        for body in ["touch ready; \(start); sleep 0.6; \(finish)",#"printf '{"type":"system","subtype":"init",'; sleep 0.7; touch ready; echo '"cwd":"/w"}'; "# + finish] {
+            let r = try run(body); precondition(r.calls == [all] && r.reason == nil && r.error == nil && exists(r.job.file("result.txt")),"\(r)")
+        }
+        // 버전이 낮으면 Bash가 있는 명령은 한 번도 실행하지 않는다.
+        for version in ["2.1.294","2.1.99","x"] { let r = try run(finish,version:version); precondition(r.calls == [fallback] && r.reason?.contains("2.1.295") == true && r.error == nil,"\(r)") }
+        // 버전 확인이 실패하면 세 번까지 해 보고, 취소했으면 확인하지 않는다.
+        for (wrong,calls) in [(1,[all]),(2,[all]),(3,[fallback])] {
+            let r = try run("touch ready; \(start); \(finish)",wrong:wrong), versions = try Data(contentsOf:r.job.file("versions")).count
+            precondition(r.calls == calls && (r.reason == nil) == (calls == [all]) && r.error == nil && versions == min(wrong + 1,3),"\(wrong) \(versions) \(r)")
+        }
+        let halted = try run(finish) { $0.cancel() }; precondition(halted.calls.isEmpty && !exists(halted.job.file("versions")) && halted.reason == nil && halted.error == "작업을 취소했습니다.","\(halted)")
+        // 다시 시작해도 앞에서 쓴 시간을 이어서 센다. 0부터 다시 세면 끝까지 실행된다.
+        let late = try run(finish,version:"2.1.294",second:"sleep 10; \(start); \(finish)",limit:1200,tick:1200); precondition(late.reason != nil && late.error?.contains("응답을 받지 못했습니다") == true,"\(late)")
+        // init 없이 대화가 먼저 나와도 ready를 확인한다.
+        for type in ["assistant","user","stream_event"] {
+            let line = "echo '{\"type\":\"\(type)\"}'"
+            var r = try run(line + "; exec sleep 30"); precondition(r.calls == [all,fallback] && r.reason?.contains("hook") == true && r.error == nil,"\(r)")
+            r = try run("touch ready; \(line); \(finish)"); precondition(r.calls == [all] && r.reason == nil && r.error == nil,"\(r)")
+        }
+        // ready 없이 init이 나옴. 앞의 프로세스가 정리를 마치고(1초 넘게 걸림) 끝난 뒤에 다시 시작하고, 앞에서 고친 파일도 찾는다.
+        // init과 수정 기록은 한 번에 쓴다. 정리하는 시간이 부하 때문에 5초를 넘기면 강제 종료되므로 다시 해 본다.
+        let edited = #"printf '%s\n%s\n{' '{"type":"system","subtype":"init","cwd":"/w"}' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Edit","input":{"file_path":"/w/a"}}]}}'"#
+        func slow() throws -> (job:AnalysisJob,calls:[String],order:String,reason:String?,error:String?) { try run("trap 'sleep 1.5; echo end >> order; exit' TERM; \(edited); sleep 30 & wait") }
+        var r = try slow()
+        for _ in 0..<2 where !r.order.contains("end") { r = try slow() }
+        precondition(r.calls == [all,fallback] && r.order == "start end start " && r.reason?.contains("hook") == true && r.error == nil && r.job.touched() == ["/w/a"],"\(r)")
+        // 앞의 출력이 줄 중간에서 끝났어도 다음 실행의 첫 줄은 온전한 한 줄이다.
+        let inits = try String(contentsOf:r.job.file("stdout"),encoding:.utf8).split(separator:"\n").count { object(String($0))?["subtype"] as? String == "init" }; precondition(inits == 2,"\(inits)")
+        MainActor.assumeIsolated { precondition(r.job.events().map(\.title) == ["a"]) }
+        r = try run("\(start); \(finish)"); precondition(r.calls == [all,fallback] && r.reason?.contains("hook") == true && r.error == nil,"\(r)")   // 확인하기 전에 끝남
+        // init 전에 종료됨
+        for body in ["exit 1","touch ready; exit 1",#"echo '{"type":"result","is_error":true,"result":"x"}'"#] { r = try run(body); precondition(r.calls == [all,fallback] && r.reason?.contains("시작되지 않아") == true && r.error == nil,"\(r)") }
+        // init 뒤에 실패하면 지금처럼 실패로 끝난다. 취소와 시간 초과도 다시 시작하지 않는다.
+        r = try run("touch ready; \(start); exit 3"); precondition(r.calls == [all] && r.reason == nil && r.error?.contains("종료 코드 3") == true,"\(r)")
+        r = try run("(sleep 0.4; touch cancel) & exec sleep 30"); precondition(r.calls == [all] && r.reason == nil && r.error == "작업을 취소했습니다.","\(r)")
+        r = try run("touch cancel; exit 1"); precondition(r.calls == [all] && r.reason == nil && r.error == "작업을 취소했습니다.","\(r)")
+        r = try run("exec sleep 30",limit:2); precondition(!r.calls.contains(fallback) && r.reason == nil && r.error?.contains("응답을 받지 못했습니다") == true,"\(r)")
+
+        // 답을 기다리는 동안에는 제한 시간(1초)을 세지 않고, 답한 뒤에 다시 센다.
+        let clock = Date()
+        r = try run("touch ready; \(start); exec sleep 30",limit:4) { job in
+            Thread.detachNewThread { _ = try? Command.respond(["hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"t1","cwd":"/w","tool_input":["command":"mvn test"]],in:job.directory) }
+            for _ in 0..<3000 where Command.pending(in:job.directory).isEmpty { Thread.sleep(forTimeInterval:0.01) }
+            Thread.detachNewThread { Thread.sleep(forTimeInterval:2); precondition(Command.answer(.once,id:"t1",in:job.directory)) }
+        }
+        let seconds = Date().timeIntervalSince(clock)
+        precondition(r.error?.contains("응답을 받지 못했습니다") == true && seconds > 2.7,"\(seconds) \(r)")
+    }
+}
+#endif
 
 #if PANE_CHECK
 @main enum PaneCheck {
