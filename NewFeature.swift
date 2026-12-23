@@ -4,7 +4,10 @@ struct NewFeature: View {
     @Environment(\.dismiss) private var dismiss
     @State var project: String
     let number: Int
+    let openSettings: (String) -> Void
     let create: (Feature) -> Void
+    /// 연결된 소스 폴더가 없을 때의 안내. 설정을 읽어야 하므로 프로젝트 이름이 바뀔 때만 구한다.
+    @State private var sourceNotice: String?
     @State private var gates = savedGates(UserDefaults.standard.array(forKey:gatesKey))
     @State private var fromTicket = false
     @State private var manual = RequirementDraft()
@@ -16,12 +19,22 @@ struct NewFeature: View {
     @State private var username = ""
     @State private var password = ""
 
+    private var projectName: String { project.trimmingCharacters(in:.whitespacesAndNewlines) }
     var body: some View {
         let draft = fromTicket ? $imported : $manual
         let result = draft.wrappedValue.feature(project:project, number:number, gates:gates)
         VStack(alignment:.leading,spacing:14) {
             Text("새 스토리").font(.title2.bold())
             OrchInput(hint:"프로젝트 이름",text:$project)
+            if let sourceNotice {
+                HStack(spacing:12) {
+                    // 설정 화면을 열면 이 화면이 닫혀서 입력한 내용이 사라진다.
+                    let typed = [manual.title,manual.text,imported.title,imported.text,address].contains { !$0.isEmpty }
+                    Text(sourceNotice + (typed ? " 설정으로 이동하면 지금 입력한 내용은 저장되지 않습니다." : "")).font(.callout).lineSpacing(3).fixedSize(horizontal:false,vertical:true)
+                    Spacer(minLength:0)
+                    Button("프로젝트 설정") { openSettings(projectName) }.fixedSize()
+                }.padding(12).background(mist,in:RoundedRectangle(cornerRadius:9))
+            }
             OrchSegment(selection:$fromTicket,options:[(false,"직접 입력"),(true,"티켓 URL")]).accessibilityLabel("요구사항 입력 방식")
             if fromTicket {
                 HStack {

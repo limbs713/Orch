@@ -33,9 +33,11 @@ extension Workspace {
             Button("중단") { tasks[f.workID]?.cancel() }.buttonStyle(OrchButton(.danger))
         } else {
             if (1...3).contains(f.step) { backButton }
+            let notice = f.step < 3 && f.analysisError == nil ? f.sourceNotice : nil
             Spacer()
             if f.step == 0 { Button("직접 작성") { show("요구사항 작성") }.buttonStyle(OrchButton()) }
             if f.failed && f.step >= 4 { Button("원인 분류") { cause = 0; show("실패 원인") }.buttonStyle(OrchButton()) }
+            if f.step >= 3 || notice != nil { Button("프로젝트 설정") { settingsProject = f.project; show("프로젝트 설정") }.buttonStyle(OrchButton()) }
             if Analyst.current(f.step) == nil { Button("에이전트 설정") { show("설정") }.buttonStyle(OrchButton(.primary)) }
         }
     }
