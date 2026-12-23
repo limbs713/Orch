@@ -360,8 +360,11 @@ private struct SourceScan: Sendable {
 
 #if !SOURCE_CHECK
 extension Workspace {
+    /// 프로젝트의 스토리 수. 사이드바처럼 나눈 스토리는 태스크의 수와 관계없이 하나로 센다.
+    func storyCount(_ project:String) -> Int { storyLines(items,stories).count { $0.project == project } }
     var projectManager: some View {
         let old = settingsProject
+        return ProjectEditor(original:old, names:projects, count:storyCount(old), canDelete:tasks.isEmpty && !locked,
             close:{ modal = ""; AnalysisQueue.shared.prune() }, remove:{
                 guard tasks.isEmpty, !locked else { return }
                 let remaining = items.filter { $0.project != old }

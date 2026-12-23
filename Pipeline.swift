@@ -8,6 +8,7 @@ extension Workspace {
         let old = items[i].step
         guard !locked, tasks[items[i].workID] == nil, items[i].ready, items[i].blocker == nil else { return }
         if old < 3 && items[i].managed { items[i].snapshot("\(stages[old]) 승인") }
+        items[i].advance(manual:manual)
         splitHeld(i)
         if index == i && showsWork && selected == old { focus(i) }
         save()

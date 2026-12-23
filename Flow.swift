@@ -127,10 +127,13 @@ struct Feature: Codable {
         if step == 0 && requirements.isEmpty { return "분석 전" }
         return waiting ? "승인 대기" : step >= 4 ? "검증 중" : "진행 중"
     }
+    /// manual은 자동으로 승인하는 단계가 멈춘 동안 사용자가 직접 승인했는지를 나타낸다.
+    mutating func advance(manual:Bool = false) {
         guard step < 7, blocker == nil else { return }
         let current = step
         restoreProgress()
         guard current == step else { return }
+        history.append("\(roles[step]) · \(stages[step]) \(step >= 3 ? "완료" : waiting || manual ? "직접 승인" : "자동 승인")")
         if nextStep > step + 1 { history.append("\(stages[5]) · 모든 요구사항에 API가 없어 건너뛰었습니다.") }
         step = nextStep
     }

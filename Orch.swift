@@ -585,6 +585,7 @@ struct Workspace: View {
             } else if f.running, let notice = items.pauseNotice(f) {
                 Text(notice).lineSpacing(3).fixedSize(horizontal:false,vertical:true); Spacer()
                 if items.missingAPIs(for:f) != nil { Button("수정 요청") { show("수정 요청") }.fixedSize() }
+                Button("승인하고 계속 →") { advance(index,manual:true) }.buttonStyle(OrchButton(.primary)).disabled(f.blocker != nil).fixedSize()
             } else if f.running { ProgressView().progressViewStyle(OrchSpinner()); Text("자동 승인 대기 중"); Spacer() }
             else { stageFooter }
         }.controlSize(.large)

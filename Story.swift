@@ -184,6 +184,8 @@ extension Story {
         pendingJob = nil
     }
     /// 나누지 못하고 끝났을 때의 처리. 자동으로 다시 실행해야 하면 에이전트에게 알려 줄 형식 오류를 돌려주고, 아니면 이유를 남긴다. retried는 이미 자동으로 다시 실행한 작업인지를 나타낸다.
+    /// 다시 나누다가 사용자가 중단하면 나눈 결과가 그대로 있으므로 이력에만 남긴다. 처음 나눌 때는 이유를 남겨야 저절로 다시 시작하지 않는다.
+    mutating func failSplit(_ error:Error,in items:[Feature] = [],cancelled:Bool,retried:Bool) -> String? {
         // 형식 오류의 문구는 에이전트가 읽는 내용이라 화면에는 결과만 알린다.
         return again ? message : nil
     }
@@ -472,11 +474,15 @@ extension [Feature] {
     /// 기다리던 API가 모두 승인되어 설계를 시작할 태스크의 위치. 검토할 요구사항 변경이 있으면 검토를 마친 뒤에 시작한다.
     /// 자동으로 승인해도 되는지
     func autoApproves(_ f:Feature) -> Bool { !f.held && pauseNotice(f) == nil }
+    /// 구현 전 단계의 자동 승인을 멈춘 이유. 설계에 쓴 API가 바뀌었거나, 상대가 다시 검토하는 중이거나, 기다리는 API가 정해지지 않았으면 멈춘다. 요구사항은 다른 태스크의 API를 쓰지 않으므로 멈추지 않는다.
     func pauseNotice(_ f:Feature) -> String? {
         guard f.step > 0 else { return nil }
         let changed = changedAPIs(for:f), given = f.part?.apis ?? [:]
         if !changed.isEmpty { return changed.names + "의 API가 바뀌어 자동 승인을 멈췄습니다. 위의 안내에서 설계를 유지하거나 다시 설계해 주세요." }
         if !reviewing.isEmpty { return reviewing.names + "의 API를 다시 검토하고 있어 자동 승인을 멈췄습니다." }
+        // 상대에 요구사항을 추가해서 분리된 태스크는 설계할 때 받은 명세(given)에 없다. 기다리지 않기로 한 상대는 awaited에서 빠진다.
+        let designing = f.step == 1 && !f.awaitedAPIs.isEmpty ? awaited(by:f) : []
+        if !designing.isEmpty { return designing.names + "의 API 설계를 기다리고 있어 자동 승인을 멈췄습니다." }
         return missingAPIs(for:f) == nil ? nil : "기다리는 API를 만드는 태스크가 없어 자동 승인을 멈췄습니다. 위의 안내를 확인해 주세요. 이대로 진행하려면 직접 승인해 주세요."
     }
     /// 1단계의 설계가 기다리지만 만드는 태스크가 없는 API와, 그 API를 요구사항으로 추가할 수 있는 상대 태스크. 상대가 삭제되었으면 peers가 비어 있다. 안내할 것이 없으면 nil이다.
@@ -864,6 +870,11 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         // 다른 실패와 중단은 다시 실행하지 않는다. 형식 오류가 난 순간에 중단해도 같다.
         for (error,cancelled,text) in [(PaneError("작업 시간이 초과됐습니다."),false,"작업 시간이 초과됐습니다."),(CancellationError(),true,"나누기를 중단했습니다."),(broken,true,"나누기를 중단했습니다.")] as [(Error,Bool,String)] {
             var s = running; precondition(s.failSplit(error,cancelled:cancelled,retried:false) == nil && s.splitError == text && s.history.last?.hasSuffix(text) == true); s.pendingJob = nil; precondition(starts([s]).isEmpty)
+        }
+        // 다시 나누다가 중단하면 이력에만 남기고 저절로 시작하지 않는다. 나눈 뒤에 태스크를 모두 지운 스토리도 같다. 실패하면 지금처럼 이유를 남긴다.
+        for (story,items) in [(running,[task(running.id,"희망 도서")]),(done,[])] as [(Story,[Feature])] {
+            var halted = story; precondition(halted.failSplit(CancellationError(),in:items,cancelled:true,retried:false) == nil && halted.splitError == nil && halted.history.last == "태스크 나누기 · 중단됨 · 나누기를 중단했습니다."); halted.pendingJob = nil; precondition(starts([halted],items).isEmpty && halted.state([.done],busy:false).dot == .done)
+            var broke = story; precondition(broke.failSplit(PaneError("오류"),in:items,cancelled:false,retried:false) == nil && broke.splitError == "오류" && broke.state([.done],busy:false).dot == .attention)
         }
 
         // 기다리는 동안 앞의 스토리가 지워져도 자기 스토리를 찾고, 없는 스토리에 쓴 값은 버린다.
@@ -1387,9 +1398,22 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         var gone = items; gone.remove(at:0); precondition(gone.missingAPIs(for:gone[u])?.peers.map(\.workID) == [b]); gone.remove(at:0); var free = items; free[u].part?.needs = nil
         for list in [gone,free] { precondition(list.missingAPIs(for:list[u])?.peers.isEmpty == true && list.missingNotice(list[u]) == start + "필요한 API의 위치나 대신할 방법을 수정 요청에 적어 이 태스크의 설계를 다시 해 주세요." && !approves(list,ui)) }
 
+        // 상대에 요구사항을 추가해서 분리된 태스크가 생기면, 그 API가 승인될 때까지 자동 승인을 계속 멈춘다. 승인되면 API 변경으로 안내한다.
+        var asking = items; asking[s].amendments = [role]; asking[s].proposal = Amendment(added:[Requirement("역할 조회","역할을 조회합니다.",references:[role],Scenario("a","b","c"))],decisions:[[]],modified:[:]); precondition(asking.missingAPIs(for:asking[u]) != nil && !approves(asking,ui))
+        let added = asking[s].applyAmendment(number:4).added!, p = added.workID!; asking.adopt(added); let text = "‘\(added.title)’의 API 설계를 기다리고 있어 자동 승인을 멈췄습니다."
+        precondition(added.step == 1 && asking.missingAPIs(for:asking[u]) == nil && asking.changedAPIs(for:asking[u]).isEmpty && asking.pauseNotice(asking[u]) == text && !approves(asking,ui))
+        // 직접 승인은 막지 않고, 이력에 직접 승인으로 남긴다. 자동으로 승인한 단계와 3단계부터의 기록은 그대로이다.
+        for (manual,gate,word) in [(true,false,"직접 승인"),(false,false,"자동 승인"),(false,true,"직접 승인")] { var pressed = asking[u]; pressed.gates[1] = gate; pressed.advance(manual:manual); precondition(pressed.step == 2 && pressed.history.last?.hasSuffix("API·아키텍처 " + word) == true,"\(pressed.history.last ?? "")") }
+        var built = Feature.samples[2]; built.step = 3; built.completedTasks = [0]; built.implementationNote = "변경"; built.advance(manual:true); precondition(built.step == 4 && built.history.last?.hasSuffix("구현 완료") == true)
+        // 기다리지 않고 진행하기로 했으면 멈추지 않는다.
+        let going = live(asking,index:2); going.proceed(2); precondition(going.items[u].part?.loose == [p] && going.items.pauseNotice(going.items[u]) == nil && approves(going.items,ui))
+        try asking[p].acceptDesign(design(added,["GET /roles"]),stage:1); precondition(asking.pauseNotice(asking[u]) == text); asking[p].advance()
+        precondition(asking[p].step == 2 && asking.pauseNotice(asking[u])?.hasPrefix("‘\(added.title)’의 API가 바뀌어") == true && !approves(asking,ui) && status(asking) == "확인 필요 / API 변경")
+
         // 서로를 기다리는 두 태스크: 먼저 시작한 태스크에는 상대가 승인되기 전에도 후에도 이 안내가 나오지 않는다. 상대가 만든 API가 있으면 API 변경으로 안내한다.
         var first = piece(story,"frontend"), second = piece(story,"backend",uses:[first]); first.part?.needs = [Need(workID:second.workID!,api:"역할 조회 API")]; first.part?.loose = [second.workID!]
         var pair = [first,second]; let f = first.workID!, o = second.workID!; precondition(!pair.hold(f,stage:1) && pair.hold(o,stage:1))
+        try pair[f].acceptDesign(waiting(first,[role]),job:deliver(pair,f).job); precondition(pair.missingAPIs(for:pair[f]) == nil && pair.pauseNotice(pair[f]) == nil && approves(pair,first) && status(pair) == "승인 대기 / 진행 중")
         for early in [false,true] {   // early는 먼저 시작한 태스크를 승인하기 전에 상대를 기다리지 않고 진행한 경우이다.
             var list = pair; if early { list[o].part?.loose = [f]; list[o].part?.held = nil } else { list[f].advance(); precondition(list.released == [1] && !list.hold(o,stage:1)) }
             try list[o].acceptDesign(design(second,["GET /me"]),job:deliver(list,o).job); precondition(list.missingAPIs(for:list[f]) == nil && list.missingAPIs(for:list[o]) == nil); list[o].advance()
@@ -1470,6 +1494,9 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
             let w = live(items,stories,jobs:jobs); precondition(w.resplit(id) == done && w.asking == (asks ? .resplit(id) : nil)); w.asking = nil
             precondition(w.resplit(id,confirmed:true) == done && w.asking == nil)
         }
+        // 프로젝트를 삭제할 때 알리는 스토리의 수는 사이드바의 줄 수와 같다. 태스크가 여럿이어도, 아직 나누기 전이어도 스토리 하나이다.
+        var elsewhere = story(); elsewhere.project = "Q"; let counted = live(items,stories + [elsewhere]), usual = live(Feature.samples)
+        precondition(["P","Q",plain.project,"없음"].map(counted.storyCount) == [2,1,1,0] && Set(Feature.samples.map(\.project)).allSatisfy { name in usual.storyCount(name) == Feature.samples.count { $0.project == name } })
         // 태스크를 추가할 수 있는 저장소와 API를 줄 수 있는 태스크
         let mine = items.compactMap(\.sourceFolder)
         precondition([[],mine,mine + [batch]].map { live(items,stories,folders:$0).addBlock(a) } == ["연결된 저장소가 없습니다.","모든 저장소에 태스크가 있습니다.",nil])

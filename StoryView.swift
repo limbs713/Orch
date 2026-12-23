@@ -43,6 +43,7 @@ extension Workspace {
                 }
                 guard var story = stories[id] else { throw CancellationError() }
             } catch is AnalysisPending {   // 아직 나누지 않은 스토리로 돌아가고, 분석이 끝나면 2초 반복이 다시 시작한다.
+            } catch { retry = stories[id]?.failSplit(error,in:items,cancelled:Task.isCancelled,retried:job.retried == true) }
             for own in start { if let i = items.firstIndex(where:{ $0.workID == own }) { startAnalysis(i) } }
             if let retry { startSplit(id,now:true,failure:retry) }
         }
@@ -419,6 +420,8 @@ extension Workspace {
     func waitNotice(_ f:Feature) -> String {
         let others = items.awaited(by:f)
         if others.isEmpty { return f.proposal == nil ? "곧 API 설계를 시작합니다." : "요구사항 변경을 검토하면 API 설계를 시작합니다." }
+        let states = others.map { $0.state(busy:tasks[$0.workID] != nil).rawValue }.joined(separator:", ")
+        return "\(others.names)의 API 설계가 승인되면 시작합니다. (지금: \(states))"
     }
     /// 기다리던 API 설계를 기다리지 않고 시작한다. 검토할 요구사항 변경이 있으면 검토를 마친 뒤에 2초 반복이 시작한다.
     func proceed(_ i:Int) {
