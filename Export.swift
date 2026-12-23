@@ -360,6 +360,29 @@ extension String { var nonEmpty: String? { isEmpty ? nil : self } }
 
 #if DESIGN_CHECK
 @main private struct DesignCheck {
+    // 색으로 찾은 글자 중 가장 위에 있는 줄의 가로 가운데(pt). 태그 아래의 보라색 소제목은 세지 않는다.
+    private static func center(_ image:NSBitmapImageRep,_ match:(NSColor) -> Bool) -> Double? {
+        var xs = [Int]()
+        for y in 0..<min(image.pixelsHigh,180) {
+            let row = (0..<min(image.pixelsWide,260)).filter { x in image.colorAt(x:x,y:y)?.usingColorSpace(.sRGB).map(match) == true }
+            if row.isEmpty && !xs.isEmpty { break }
+            xs += row
+        }
+        return xs.isEmpty ? nil : Double(xs.min()! + xs.max()! + 1) / 4
+    }
+    @MainActor private static func checkAlignment() {
+        for (number,method,match) in [(3,"GET",{ (c:NSColor) in c.greenComponent - c.redComponent > 0.3 }),(10,"DELETE",{ c in c.redComponent - c.greenComponent > 0.3 })] {
+            var x = Feature.samples[0]; x.workID = UUID(); x.designLevel = 1; x.step = 1
+            x.drafted = (1...10).map { Requirement("기능 \($0)","내용",Scenario("준비","동작","결과")) }
+            x.spunOff = Set((0..<10).filter { $0 != number - 1 }.map { x.requirementID(at:$0) })
+            x.edits = [number - 1:Plan("지점 선택","\(method) /libraries/{libraryId}","{}","200 · {}","관리자","설정","f",invalid:"",missing:"",risk:"",mitigation:"")]
+            // UserDefaults를 읽는 기본값은 모두 인자로 넘긴다.
+                  let tag = center(image,{ $0.blueComponent - $0.greenComponent > 0.3 }), let word = center(image,match) else { preconditionFailure("태그나 \(method)를 찾지 못했습니다.") }
+            precondition(abs(tag - word) <= 1.5,"FR-\(number) 태그 가운데 \(tag), \(method) 가운데 \(word)")
+        }
+    }
+    @MainActor static func main() throws {
+        checkAlignment()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
         defer { try? FileManager.default.removeItem(at:root) }

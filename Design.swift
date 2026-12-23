@@ -441,8 +441,16 @@ struct ArchitectureMap: View {
     }
 }
 
+private func endpointParts(_ endpoint:String) -> (method:String?,path:String,color:Color) {
     let parts = endpoint.split(separator:" ",maxSplits:1).map(String.init)
+    let color = ["GET":green,"POST":purple,"PUT":amber,"PATCH":amber,"DELETE":Color.red][parts.first?.uppercased() ?? ""] ?? ink
+    return parts.count == 2 ? (parts[0],parts[1],color) : (nil,endpoint,color)
+}
+private func endpointLabel(_ endpoint:String,_ color:Color = purple) -> some View {
+    let parts = endpointParts(endpoint)
     return HStack(alignment:.firstTextBaseline,spacing:8) {
+        if let method = parts.method { pill(method,parts.color) }
+        Text(parts.path).foregroundStyle(color).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
     }
 }
 
@@ -479,8 +487,26 @@ extension Workspace {
                 VStack(alignment:.leading,spacing:16) {
                     if i > 0 || page == 0 { Divider() }
                     VStack(alignment:.leading,spacing:12) {
+                        let tag = badge(f.activeRequirementID(at:i),purple)
+                        let title = HStack(spacing:10) {
+                            Text(p.name).font(.system(size:stage == 1 && page == 1 ? 20 : 16,weight:.bold)).fixedSize(horizontal:false,vertical:true)
                             Spacer()
+                                Button(stage == 1 ? "명세 편집" : "설계 편집") { editIndex = i; show("설계 편집") }.buttonStyle(OrchButton()).fixedSize()
                             }
+                        }
+                        if stage == 2 { HStack(spacing:10) { tag; title }; functionDesign(p,page) }
+                        else {
+                            let endpoint = endpointParts(p.endpoint), spec = page == 1
+                            // 태그와 메서드를 같은 열에 두어야 가운데가 맞고, 제목과 경로의 시작 위치도 같아진다.
+                            Grid(alignment:.leading,horizontalSpacing:10,verticalSpacing:12) {
+                                GridRow { tag.fixedSize().gridColumnAlignment(.center); title }
+                                GridRow(alignment:.firstTextBaseline) {
+                                    if let method = endpoint.method {
+                                        if spec { Text(method).font(.system(size:15,weight:.bold)).foregroundStyle(endpoint.color).fixedSize() } else { pill(method,endpoint.color).fixedSize() }
+                                    } else { Color.clear.frame(width:0,height:0) }
+                                    Text(endpoint.path).font(spec ? .system(size:15,weight:.semibold) : .body).foregroundStyle(spec ? ink : purple).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+                                }
+                            }.fixedSize(horizontal:false,vertical:true)
                         }
                     }.frame(maxWidth:.infinity,alignment:.leading)
                 }
@@ -597,6 +623,7 @@ extension Workspace {
     }
     @ViewBuilder private func objectList(_ objects:[APIObject]) -> some View {
         if !objects.isEmpty {
+            VStack(alignment:.leading,spacing:24) { Divider(); Text("공통 객체").font(.system(size:20,weight:.bold)) }
             ForEach(objects,id:\.name) { o in
                 VStack(alignment:.leading,spacing:14) {
                     specTitle(o.name + " 객체")
