@@ -237,6 +237,7 @@ extension Feature {
         references는 각 항목의 근거를 제목이 아닌 원문에서 띄어쓰기와 문장부호까지 그대로 한 구절 이상 인용하세요.
         비기능 요구사항이나 질문이 없으면 해당 배열에 []를 넣으세요.
         유형: \(changeTitle)
+        제목: \(fullTitle)
         수정 요청: \(revisions[0] ?? "없음")\(keep)
         원문:
         \(fullSpec)
@@ -301,7 +302,10 @@ extension Feature {
     var shortTitle: String { title }
     /// 문서의 제목과 파일 이름. 태스크의 이름은 폴더 이름이라 다른 스토리와 겹치므로 스토리 이름을 붙인다. 폴더 이름이 VaultPath.name의 80자 제한에서 잘리지 않도록 스토리 이름은 45자까지만 쓴다.
     var documentTitle: String { part.map { "\($0.storyTitle.prefix(45)) · \(title)" } ?? shortTitle }
+    /// 프롬프트와 이력에 쓰는 이름. 태스크이면 스토리 이름도 붙인다.
+    var fullTitle: String { part == nil ? title : documentTitle }
     /// Obsidian에서 문서를 저장하는 폴더의 이름
+    var vaultName: String { vaultTitle ?? fullTitle }
     private var reviewDecisions: [AnalysisDecision] { decisions ?? [] }
     var questions: [(String,[String])] { reviewDecisions.map { ($0.question,$0.choices) } }
     var hasUnmappedHold: Bool {
@@ -373,7 +377,9 @@ extension Feature {
         // Its own scope only; every reference is kept verbatim so excerpts and reanalysis still validate.
         let lines: [String] = rows.flatMap { [$0.name,$0.detail] + $0.references }
         let quality: [String] = (nonfunctional ?? []).flatMap { [$0.name,$0.detail] + $0.references }
+        let scope = ["[\(fullTitle)에서 분리]"] + lines + quality
         var item = Feature(project:project, title:"\(title) · \(rows[0].name)" + (rows.count > 1 ? " 외 \(rows.count-1)건" : ""), spec:scope.joined(separator:"\n"), endpoint:"POST /demo/features/\(number)",
+                           expected:"", source:source, gates:gates, history:["\(fullTitle)에서 분리 · \(note)"], isModification:isModification)
         item.drafted = rows; item.decisions = decisions; item.answers = picked; item.deferred = []
         item.nonfunctional = nonfunctional; item.analysisSummary = rows[0].detail
         // 태스크에서 분리하면 같은 스토리의 태스크이다. 상대 태스크의 명세는 설계할 때 새로 받는다.
@@ -399,6 +405,7 @@ extension Feature {
         이번 요청 때문에 실제로 바뀌어야 하는 기존 항목만 modified에 fr과 함께 전체 내용으로 넣고, 바뀌지 않는 항목은 절대 포함하지 마세요. 새 기능은 added에 넣으세요. 변경이 없으면 두 배열 모두 []로 두세요.
         references는 원문이나 추가 요청에서 띄어쓰기와 문장부호까지 그대로 한 구절 이상 인용하세요. 기능마다 시나리오를 하나 이상 작성하세요.
         원문에 없는 정책이나 수치는 만들지 마세요. 새 기능에서 모호한 부분은 decisions에 질문과 짧은 선택지 2~4개로 정리하고, 없으면 []를 넣으세요.\(resolvedRule)
+        제목: \(fullTitle)
         기존 요구사항: \(String(decoding:(try? JSONEncoder().encode(rows)) ?? Data(),as:UTF8.self))
         별도 기능에서 진행 중이므로 수정 대상이 아님: \(split.isEmpty ? "없음" : split.joined(separator:", "))
         \(held.isEmpty ? "" : "보류 중인 결정 사항:\n" + held.joined(separator:"\n") + "\n")지금까지 반영된 추가 요구사항: \(earlier.isEmpty ? "없음" : earlier.joined(separator:"\n---\n"))
