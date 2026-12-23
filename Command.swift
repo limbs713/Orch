@@ -8,6 +8,9 @@ enum Command {
     enum Decision:String,Codable { case query, registered, saved, once, always, denied, blocked }
     enum Answer:String { case once, always, deny }
     enum Verdict:Equatable { case run(sandboxed:Bool,by:Decision), ask(always:Bool), block(String) }
+    /// baseURL은 명령의 환경 변수에 넣을 테스트 서버 주소이다. 판정에는 쓰지 않는다.
+    struct Rules:Codable { var root:String, registered:[String] = [], allowed:[String] = []; var baseURL:String? }
+    struct Record:Codable,Equatable {
         var n:Int, id, command:String, reason:String?, cwd:String
         var decision:Decision?   // nil이면 답을 기다리는 중
         var note:String?, always = false, sandboxed:Bool?, asked = Date(), ended:Date?
@@ -15,6 +18,8 @@ enum Command {
     }
     /// 파일을 바꿀 수 있는 도구 호출 하나의 실행 전후 상태(Git tree). 되돌릴 때 사용자가 고친 파일과 구분하는 데 쓴다.
     /// path는 Edit와 Write가 고치는 파일이고 셸 명령이면 nil이다. after가 nil이면 실행한 뒤의 상태를 기록하지 못한 것이다.
+    /// 실행하지 않은 명령과 그 이유. 단계의 결과와 함께 저장한다.
+    struct Refused:Codable,Equatable { var command:String, reason:String }
 
     // MARK: 판정
 
@@ -31,6 +36,7 @@ enum Command {
         // 한 번 저장하면 계속 묻지 않고 실행되므로, 차단에서는 봐주는 따옴표 안의 글까지 가장 느슨하게 보고 걸리는 것이 없을 때만 "항상 허용"을 제시한다.
     }
     /// Swift의 String ==는 정규화가 다른 문자를 같다고 보므로 바이트로 비교한다.
+    static func same(_ a:String,_ b:String) -> Bool { a.utf8.elementsEqual(b.utf8) }
     private static func trim(_ text:String) -> String { text.trimmingCharacters(in:CharacterSet(charactersIn:" \t\n")) }
     private static func option(_ word:String) -> Bool { word.utf8.first == UInt8(ascii:"-") }
     private static func real(_ path:String) -> String? {
@@ -427,6 +433,35 @@ enum Command {
         }
         return true
     }
+    /// "항상 허용"에서 지운 명령을 실행 중인 작업에서도 다시 묻게 한다.
+    static func forget(_ command:String,in dir:URL) {
+        lock.lock(); defer { lock.unlock() }
+        guard var rules = try? rules(in:dir), rules.allowed.contains(where:{ same($0,command) }) else { return }
+        rules.allowed.removeAll { same($0,command) }; try? save(rules,in:dir)
+    }
+    /// 작업에서 실행하지 않은 명령. 작업 폴더를 지우기 전에 읽는다. 답하지 않은 채 끝난 요청은 넣지 않고, 비밀 값이 있는 줄은 뺀다.
+    /// 관리자 정책이나 Claude Code의 검사가 막은 호출은 hook의 기록에 실행한 것으로 남거나 기록이 없으므로 결과의 permission_denials에서 찾는다.
+    static func refused(in dir:URL) -> [Refused] {
+        guard exists(dir.appendingPathComponent("rules")) else { return [] }   // 명령 실행을 허용한 작업이 아니다.
+        let records = records(in:dir), stdout = String(decoding:(try? Data(contentsOf:dir.appendingPathComponent("stdout"))) ?? Data(),as:UTF8.self)
+        var list = records.compactMap { record -> Refused? in
+            switch record.decision {
+            case .denied: Refused(command:record.command,reason:"거부함")
+            case .blocked: Refused(command:record.command,reason:record.note ?? "Orch가 항상 차단하는 명령")
+            default: nil
+            }
+        }
+        for call in AnalysisJob.final(stdout)?["permission_denials"] as? [[String:Any]] ?? [] where call["tool_name"] as? String == "Bash" {
+            guard let id = call["tool_use_id"] as? String, let command = (call["tool_input"] as? [String:Any])?["command"] as? String else { continue }
+            // PermissionRequest에는 호출의 번호가 없어서 다른 번호로 기록했을 수 있으므로, 차단한 명령은 글자로도 비교한다.
+            if records.contains(where:{ $0.id == id ? [nil,.denied,.blocked].contains($0.decision) : $0.decision == .blocked && same($0.command,command) }) { continue }
+        }
+        return list.reduce(into:[]) { found,item in
+            var item = item; item.command = Worktree.redacted(item.command)
+            if item.command.allSatisfy(\.isWhitespace) { item.command = "비밀 값이 있어 저장하지 않은 명령" }
+            if !found.contains(item) { found.append(item) }
+        }
+    }
 
     // MARK: hook
 
@@ -459,6 +494,8 @@ enum Command {
         let numbers = Set(words.flatMap { $0.unicodeScalars.split { !($0.isASCII && $0.properties.isHexDigit) }.map { String($0) } }.filter { (4...64).contains($0.utf8.count) })
         return numbers.count > 20 || numbers.contains { ["blob\n","tree\n"].contains(try? Worktree.git(URL(fileURLWithPath:cwd),["cat-file","-t",$0])) }
     }
+    /// 실행하지 않은 명령의 결과에 붙이는 안내. 화면에서 실패한 명령과 구분하는 데도 쓴다.
+    static let retry = " 다른 방법으로 다시 시도하지 말고, 할 수 있는 작업을 계속하세요."
     /// 이벤트 하나에 대한 답. nil이면 아무것도 출력하지 않는다. 물어야 하면 답이 올 때까지 돌아오지 않는다.
     static func respond(_ event:[String:Any],in dir:URL,trustedOutside:Bool = Command.trustedOutside) throws -> [String:Any]? {
         let parent = getppid()
@@ -803,7 +840,32 @@ extension Command {
         expect(pending(in:stopped).isEmpty && !answer(.once,id:"reused",in:stopped),"다시 쓰인 프로세스 번호")
         try save(Record(n:5,id:"live",command:"x",reason:nil,cwd:root,pid:getpid(),born:now),in:stopped)
         expect(pending(in:stopped).map(\.id) == ["live"] && answer(.once,id:"live",in:stopped),"살아 있는 프로세스")
+        // 여러 스레드에서 동시에 "항상 허용"으로 답하거나 지워도 모두 저장된다.
+        let busy = try job(Rules(root:root,allowed:(0..<40).map { "예전 \($0)" })), names = (0..<40).map { "mvn t\($0)" }
         for (n,name) in names.enumerated() { try save(Record(n:n,id:"p\(n)",command:name,reason:nil,cwd:root,always:true,pid:getpid(),born:now),in:busy) }
+        DispatchQueue.concurrentPerform(iterations:names.count) { n in expect(answer(.always,id:"p\(n)",in:busy),"동시에 답함"); forget("예전 \(n)",in:busy) }
+        expect(try self.rules(in:busy).allowed.sorted() == names.sorted(),"동시에 저장한 항상 허용")
+
+        // "항상 허용"에서 지우면 실행 중인 작업도 다시 묻는다. 글자가 완전히 같은 명령만 지우고 다른 값은 그대로이다.
+        let trusted = try job(Rules(root:root,registered:["make"],allowed:["mvn test","mvn test ","mvn caf\u{E9}","mvn cafe\u{301}"],baseURL:"http://localhost:1"))
+        for command in ["mvn test","mvn cafe\u{301}","make","없는 명령"] { forget(command,in:trusted) }
+        let remains = try self.rules(in:trusted); expect(remains.allowed.map { Array($0.utf8) } == ["mvn test ","mvn caf\u{E9}"].map { Array($0.utf8) } && remains.registered == ["make"] && remains.baseURL == "http://localhost:1","지운 뒤의 규칙: \(remains)")
+        expect(try sandboxed(respond(event("mvn caf\u{E9}"),in:trusted)) != nil,"남은 항상 허용")
+        (request,reply) = try waiting(trusted,"mvn cafe\u{301}"); expect(answer(.deny,id:request.id,in:trusted) && finish(reply) != nil,"지운 명령을 다시 물음")
+        let saved = try JSONDecoder().decode(Rules.self,from:Data(#"{"root":"/w","registered":["make"],"allowed":[]}"#.utf8)); expect(saved.registered == ["make"] && saved.baseURL == nil,"예전 규칙")
+
+        // 실행하지 않은 명령과 이유. 답하지 않은 요청, 실행한 명령, 다른 도구, 앞에서 실행한 에이전트의 결과는 넣지 않는다.
+        let over = try job(), outside2 = "작업 공간 밖의 파일이라 실행하지 않았습니다."
+        for (n,(id,command,decision,note)) in [("a","mvn test",.denied,nil),("b","mvn test",.denied,nil),("c","git push",.blocked,"git push 명령은 에이전트가 실행할 수 없습니다."),("d","kill 1",.blocked,nil),("e","mvn deploy",nil,nil),("f","make all",.once,nil),
+            ("g","./gradlew test",.registered,nil),(UUID().uuidString,"cat link",.blocked,outside2),("i","echo 1\nexport TOKEN=x\necho 2",.denied,nil),("j","deploy --token x",.denied,nil)].enumerated() as EnumeratedSequence<[(String,String,Decision?,String?)]> {
+            try save(Record(n:n,id:id,command:command,reason:nil,cwd:root,decision:decision,note:note),in:over)
+        }
+        func denials(_ calls:[(String,String,String)]) throws -> Data { try JSONSerialization.data(withJSONObject:["type":"result","result":"{}","permission_denials":calls.map { ["tool_name":$0,"tool_use_id":$1,"tool_input":["command":$2]] as [String:Any] }]) + Data("\n".utf8) }
+        try (denials([("Bash","first","앞의 실행")]) + denials([("Bash","a","mvn test"),("Bash","c","git push"),("Bash","e","mvn deploy"),("Bash","f","make all"),("Bash","h","cat link"),("Bash","k","cat ../x"),("Bash","k","cat ../x"),("Read","l","x")])).write(to:over.appendingPathComponent("stdout"))
+        let policy = "관리자 정책이나 작업 공간 밖의 파일 때문에 차단됨", refusals = Command.refused(in:over)
+        let expected = [("mvn test","거부함"),("git push","git push 명령은 에이전트가 실행할 수 없습니다."),("kill 1","Orch가 항상 차단하는 명령"),("cat link",outside2),("echo 1\necho 2","거부함"),("비밀 값이 있어 저장하지 않은 명령","거부함"),("make all",policy),("cat ../x",policy)].map { Refused(command:$0,reason:$1) }
+        expect(refusals == expected,"실행하지 않은 명령: \(refusals)")
+        try fm.removeItem(at:over.appendingPathComponent("rules")); expect(Command.refused(in:over).isEmpty,"명령 실행을 허용하지 않은 작업")
         (request,reply) = try waiting(stopped,"mvn test")
         try Data().write(to:stopped.appendingPathComponent("cancel"))
         expect(finish(reply) == nil && reply.error != nil && pending(in:stopped).isEmpty,"취소")

@@ -18,6 +18,7 @@ func restore<T:Decodable>(_ type:T.Type,from defaults:UserDefaults = .standard,k
     if !defaults.dictionaryRepresentation().contains(where:{ $0.key.hasPrefix(prefix) && $0.value as? Data == data }) { defaults.set(data,forKey:prefix + String(Int(Date().timeIntervalSince1970))) }
     return (nil,true)
 }
+enum StoryState: String { case asking = "명령 승인 필요", working = "작업 중", done = "완료", attention = "확인 필요", review = "리뷰 중", waiting = "승인 대기", held = "API 대기" }
 struct Feature: Codable {
     var project: String
     var title: String
@@ -63,6 +64,8 @@ struct Feature: Codable {
     var testFiles: [Int:[String]]?
     /// 단계별로 명령이 바꾼 기존 파일. 3단계는 테스트, 4~6단계는 구현이다. 3단계의 목록은 사용자가 확인하고 넘어간 뒤 3단계를 다시 열 때 지운다.
     var commandChanges: [Int:[String]]?
+    /// 단계별로 에이전트가 요청했지만 실행하지 않은 명령. 단계를 다시 실행하면 지운다.
+    var refused: [Int:[Command.Refused]]?
     var testError: String?
     var repairCount: Int?
     var repairReason: String?
@@ -108,6 +111,9 @@ struct Feature: Codable {
     // 이력과 내보내는 문서에 쓰는 이름. 이미 저장된 이력과 문구를 같게 유지하고, 커밋한 문서에 "리뷰 중"이 남지 않게 합니다.
     var historyTitle: String { step == 7 && completedAt == nil ? "테스트 완료" : stageTitle }
     // 사이드바의 동그라미가 나타내는 상태. 위에서부터 먼저 맞는 것을 씁니다.
+    // asking은 에이전트가 명령을 실행하기 전에 사용자의 답을 기다리는지를 나타냅니다.
+    func state(busy:Bool,asking:Bool = false) -> StoryState {
+        if busy { return asking ? .asking : .working }
         if completedAt != nil { return .done }
         if failed || analysisError != nil || (managed && (4...6).contains(step) && testError != nil) { return .attention }
         if held { return .held }
@@ -883,6 +889,8 @@ extension Feature {
         dot.failed = false; dot.analysisError = "중단"; assert(dot.state(busy:false) == .attention)
         dot = Feature.samples[2]; dot.workID = UUID(); dot.testError = "실패"; assert(dot.state(busy:false) == .waiting)
         dot.step = 5; assert(dot.state(busy:false) == .attention)
+        // 승인을 기다리는 명령이 있으면 실행 중보다 먼저이고, 실행 중이 아니면 쓰지 않는다.
+        assert(dot.state(busy:true,asking:true) == .asking && dot.state(busy:false,asking:true) == .attention && StoryState.asking.rawValue == "명령 승인 필요")
         // 폴더의 펼침 상태: 기본값, 저장, 이름 변경, 삭제
         assert(StoryFolder.allCases.map(\.rawValue) == ["documents","active","done"] && StoryFolder.allCases.map(\.title) == ["관련 문서","진행 중","완료"])
         assert(StoryFolder.allCases.filter { isOpen([:],"A",$0) } == [.active])

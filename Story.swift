@@ -97,9 +97,11 @@ extension [StoryState] {
 }
 extension Story {
     /// 스토리의 동그라미를 정하는 순서. 사용자가 할 일이 있는 상태가 먼저이다.
+    static let order: [StoryState] = [.asking,.attention,.waiting,.working,.review,.held,.done]
     /// 스토리의 상태와 도움말. tasks는 태스크의 상태이고 busy는 태스크를 나누는 중인지를 나타낸다.
     func state(_ tasks:[StoryState],busy:Bool) -> (dot:StoryState,note:String) {
         func note(_ text:String) -> String { tasks.isEmpty ? text : text + " · " + tasks.counts }
+        let asking = tasks.contains(.asking)
         if let first = Self.order.first(where:tasks.contains) { return (first,tasks.counts) }
         // 나누기 전이면 저절로 시작하므로 사용자가 할 일이 없다. 나눈 뒤에 태스크를 모두 삭제했으면 확인해야 한다.
         return split == nil ? (.working,"태스크를 나누기 전") : (.attention,"남은 태스크가 없음")
@@ -1123,11 +1125,15 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         let more = story(), after = storyLines(Array(items.dropFirst()),stories + [more]); precondition(after.count == lines.count && relocated(lines,after).map { after[$0].id } == [more.id])
 
         // 동그라미는 할 일이 있는 상태가 먼저이다. 어떤 순서로 섞여 있어도 앞의 상태를 쓴다.
+        let order: [StoryState] = [.asking,.attention,.waiting,.working,.review,.held,.done]; var s = story(); s.split = StorySplit(summary:"",skipped:[],excluded:[])
         for i in order.indices { precondition(s.state(order[i...].reversed(),busy:false).dot == order[i] && s.state(Array(order[i...]) + [order[i]],busy:false).dot == order[i]) }
         precondition(s.state([.done,.working,.waiting,.working],busy:false) == (.waiting,"승인 대기 1 · 작업 중 2 · 완료 1"))
         precondition(s.state([.attention],busy:true) == (.working,"태스크를 나누는 중 · 확인 필요 1") && s.state([],busy:false) == (.attention,"남은 태스크가 없음"))
         s.splitError = "실패"; precondition(s.state([.working],busy:false) == (.attention,"태스크를 나누지 못함 · 작업 중 1") && s.state([],busy:true) == (.working,"태스크를 나누는 중"))
         precondition(story().state([],busy:false) == (.working,"태스크를 나누기 전"))
+        // 승인을 기다리는 명령이 있으면 다시 나누는 중이거나 나누지 못했어도 맨 앞이다.
+        precondition(s.state([.asking],busy:true) == (.asking,"태스크를 나누는 중 · 명령 승인 필요 1") && s.state([.done,.asking],busy:false) == (.asking,"태스크를 나누지 못함 · 명령 승인 필요 1 · 완료 1"))
+        s.splitError = nil; precondition(s.state([.working,.asking,.working],busy:false) == (.asking,"명령 승인 필요 1 · 작업 중 2"))
 
         // 완료한 스토리는 접고 진행 중인 스토리는 펼친다. 직접 접거나 펼친 상태는 스토리마다 남는다.
         precondition(isOpen([:],"P",a.id,.active) && !isOpen([:],"P",a.id,.done) && !isOpen(["P":[a.id.uuidString:false]],"P",a.id,.active) && isOpen(["P":[a.id.uuidString:false]],"P",b.id,.active))
@@ -1469,6 +1475,58 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         renderers.append(ImageRenderer(content:Host(screen:Workspace(showAgents:agents,openStory:open,storyFolders:folders,session:session,jobs:Dictionary(uniqueKeysWithValues:jobs.map { ($0,AnalysisJob(agent:agent)) }),tasks:Dictionary(uniqueKeysWithValues:tasks.map { ($0,Task {}) }),
             items:items,stories:stories,unread:locked ? ["저장 복원 실패"] : [],index:index,selected:6,tab:3,vaultLink:nil,hovered:AnyHashable(0),renaming:AnyHashable(0),folders:[:])) { screen = $0 }))
         _ = renderers.last?.cgImage; return screen!
+    }
+    /// 명령 승인 요청의 상태와 답하기, "항상 허용"의 저장과 삭제, 알림에 대한 응답. 작업 폴더는 임시 위치에 만든다.
+        let fm = FileManager.default, a = story(), project = UUID().uuidString, renamed = UUID().uuidString, elsewhere = UUID().uuidString
+        defer { for name in [project,renamed,elsewhere] { ProjectConfig.remove(name) }; try? fm.removeItem(at:AnalysisJob.jobs) }
+        var items = [piece(a.id,"backend"),piece(a.id,"frontend"),Feature.samples[2],Feature.samples[2]]; for i in items.indices { items[i].project = i == 3 ? elsewhere : project }
+        items[2].workID = UUID(); items[2].sourceFolder = nil; items[3].workID = UUID(); items[3].sourceFolder = back   // 첫 폴더를 쓰는 기존 스토리와 다른 프로젝트의 스토리
+        var config = ProjectConfig(path:back,build:"make"); config.add([front]); config.save(project); ProjectConfig(path:back).save(elsewhere)
+        let ids = items.map { $0.workID! }, w = live(items,jobs:ids,tasks:ids), dirs = ids.map { AnalysisJob.jobs.appendingPathComponent("orch-\(w.jobs[$0]!.id)") }
+        for dir in dirs { try fm.createDirectory(at:dir,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700]); try Command.save(.init(root:"/w",allowed:["mvn b","mvn b "]),in:dir) }
+        func ask(_ i:Int,_ id:String,_ command:String,always:Bool = true) throws -> String {
+            try JSONEncoder().encode(Command.Record(n:Command.records(in:dirs[i]).count+1,id:id,command:command,reason:nil,cwd:"/w",always:always,pid:getpid(),born:Command.born(getpid()))).write(to:dirs[i].appendingPathComponent("command-" + id)); return "\(w.jobs[ids[i]]!.id)/\(id)"
+        }
+        func reply(_ i:Int,_ id:String) -> String? { try? String(contentsOf:dirs[i].appendingPathComponent("answer-" + id),encoding:.utf8) }
+        func allowed(_ name:String) -> [[String]?] { ProjectConfig.load(name).folders.map(\.allowed) }
+
+        w.readRequests(); precondition(w.requests.isEmpty && w.workState(0) == .working)
+        let first = try ask(0,"t1","mvn a"), second = try ask(0,"t2","mvn b"), other = try ask(1,"t1","npm ci",always:false); w.readRequests()
+        precondition(w.commandRequests(ids[0]).map(\.id) == [first,second] && w.commandRequests(ids[0]).map(\.record.command) == ["mvn a","mvn b"] && w.commandRequests(ids[1]).map(\.id) == [other] && w.commandRequests(ids[2]).isEmpty && w.commandRequests(nil).isEmpty && w.commandRequests(UUID()).isEmpty)
+        // 승인을 기다리는 태스크의 상태와 알림
+        precondition([0,1,2].map(w.workState) == [.asking,.asking,.working] && w.workStatus(0,.asking) == "명령 승인 필요" && [0,1,2].map(w.workState).counts == "명령 승인 필요 2 · 작업 중 1")
+        let asked = w.noticeStories.first { $0.id == ids[0] }!.todo; precondition(asked.map(\.id) == [first,second].map { "\(ids[0]).command.\($0)" } && asked.map(\.body) == ["mvn a","mvn b"])
+
+        // 답하기. 답은 요청 하나에만 적용되고, 답한 요청은 바로 사라진다. "항상 허용"만 그 태스크가 쓰는 폴더에 저장한다.
+        precondition(w.answer(.once,to:first) && reply(0,"t1") == "once" && reply(0,"t2") == nil && w.commandRequests(ids[0]).map(\.id) == [second] && allowed(project) == [nil,nil])
+        for wrong in ["","t2","/","\(UUID())/t2",second + "/x",first] { precondition(!w.answer(.always,to:wrong),wrong) }
+        precondition(!w.answer(.always,to:other) && reply(1,"t1") == nil && w.commandRequests(ids[1]).count == 1 && allowed(project) == [nil,nil],"항상 허용할 수 없는 명령")
+        precondition(w.answer(.always,to:second) && reply(0,"t2") == "always" && w.requests.count == 1 && allowed(project) == [["mvn b"],nil] && allowed(elsewhere) == [nil] && w.workState(0) == .working)
+        let again = try ask(0,"t3","mvn b"), usual = try ask(2,"t1","mvn c"); precondition(w.answer(.always,to:again) && w.answer(.always,to:usual) && allowed(project) == [["mvn b","mvn c"],nil])
+        // 이미 끝난 작업의 요청에 답하면 저장하지 않는다.
+        let late = try ask(0,"t4","mvn late"); w.readRequests(); precondition(w.commandRequests(ids[0]).map(\.id) == [late]); try Data().write(to:dirs[0].appendingPathComponent("done"))
+        precondition(!w.answer(.always,to:late) && reply(0,"t4") == nil && w.commandRequests(ids[0]).isEmpty && allowed(project) == [["mvn b","mvn c"],nil]); try fm.removeItem(at:dirs[0].appendingPathComponent("done"))
+
+        // 설정 화면을 저장해도 열려 있는 동안 허용한 명령이 남는다. 프로젝트의 이름을 바꿔도 같다.
+        func commit(_ old:String,as name:String,_ edit:() -> Void) { let draft = ProjectConfig.load(old); edit(); w.saveProject(old,as:name,draft) }
+        commit(project,as:project) { precondition(w.answer(.always,to:late)) }; precondition(allowed(project) == [["mvn b","mvn c","mvn late"],nil],"\(allowed(project))")
+        commit(project,as:renamed) { ProjectConfig.allow("mvn c",false,project:project,folder:back) }; precondition(allowed(renamed) == [["mvn b","mvn late"],nil] && allowed(project).isEmpty && w.items[0].project == renamed,"\(allowed(renamed))")
+
+        // 지우면 저장된 값과 같은 폴더를 쓰는 실행 중인 작업에서 지운다. 다른 폴더와 다른 프로젝트의 작업은 그대로이다.
+        w.forget("mvn b",project:renamed,folder:back); let rules = try dirs.map { try Command.rules(in:$0).allowed }
+        precondition(allowed(renamed) == [["mvn late"],nil] && rules == [["mvn b ","mvn late"],["mvn b","mvn b "],["mvn b ","mvn c"],["mvn b","mvn b "]],"\(allowed(renamed)) \(rules)")
+
+        // 알림을 누르면 기다리는 요청은 Agent 화면으로, 끝난 요청은 그 스토리의 화면으로 이동한다.
+        let notifier = Notifier.shared; notifier.stories = []; defer { notifier.stories = nil; notifier.selectedRequest = nil }
+        w.readRequests(); notifier.opened = (ids[1],4,.command,other); w.openNotice(); precondition(w.showAgents && w.session == ids[1] && notifier.selectedRequest == other && notifier.opened == nil)
+        for request in [first,nil] { w.showAgents = true; w.index = 2; notifier.selectedRequest = nil; notifier.opened = (ids[0],4,.command,request); w.openNotice(); precondition(!w.showAgents && w.index == 0 && w.selected == 4 && notifier.selectedRequest == nil && notifier.opened == nil) }
+        // 알림에서 거부하면 다음 확인에서 답한다.
+        notifier.denied = [other,first]; w.checkNotices(); precondition(reply(1,"t1") == "deny" && reply(0,"t1") == "once" && notifier.denied.isEmpty && w.requests.isEmpty)
+        // 첫 폴더가 아닌 저장소의 태스크에서 "항상 허용"하면 그 저장소에만 저장한다.
+        let side = try ask(1,"t3","npm test"); precondition(w.answer(.always,to:side) && allowed(renamed) == [["mvn late"],["npm test"]] && allowed(elsewhere) == [nil],"\(allowed(renamed))")
+        // 작업이 끝나 jobs에서 빠지면 요청도 사라진다.
+        _ = try ask(1,"t2","mvn d"); w.readRequests(); precondition(w.requests.count == 1); w.jobs = [:]; w.readRequests(); precondition(w.requests.isEmpty)
+    }
     }
     @MainActor static func checkEditing() throws {
         let a = story(), empty = story(), one = piece(a.id,"backend"), two = piece(a.id,"frontend",uses:[one]), s = one.workID!, u = two.workID!

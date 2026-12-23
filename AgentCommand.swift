@@ -57,6 +57,7 @@ struct AgentCommand {
         // `gp`가 `git push`의 별칭이면 판정할 수 없으므로 사용자의 별칭과 함수를 지운다. push는 주소를 잘못된 값으로 바꿔 막는다.
         let values = [("PATH",Automation.path(URL(fileURLWithPath:root))),("CI","1"),("NO_COLOR","1"),("GIT_CONFIG_GLOBAL","/dev/null"),("GIT_OPTIONAL_LOCKS","0"),("GIT_CONFIG_COUNT","3"),
                       ("GIT_CONFIG_KEY_0","core.excludesFile"),("GIT_CONFIG_VALUE_0","/dev/null"),("GIT_CONFIG_KEY_1","core.attributesFile"),("GIT_CONFIG_VALUE_1",attributes.path),
+                      ("GIT_CONFIG_KEY_2","url.orch-blocked://.pushInsteadOf"),("GIT_CONFIG_VALUE_2",""),("ORCH_BASE_URL",baseURL)]
         func quoted(_ text:String) -> String { "'" + text.replacingOccurrences(of:"'",with:#"'\''"#,options:.literal) + "'" }
         try Data((#"""
             unalias -a 2>/dev/null
@@ -78,6 +79,7 @@ struct AgentCommand {
         if subscription { settings["showThinkingSummaries"] = true }
     }
 
+    static func make(cli: String, model: String, effort: String, server: String, key: String?, directory: URL, tools: String = "", root: String? = nil, baseURL: String? = nil) throws -> Self {
         func failure(_ text: String) -> NSError {
             NSError(domain: "Orch.AgentCommand", code: 1, userInfo: [NSLocalizedDescriptionKey:text])
         }
@@ -261,6 +263,7 @@ struct AgentCommand {
     }
     /// 명령 실행을 허용한 작업의 옵션, 환경, 명령마다 먼저 실행하는 파일.
     static func commands(_ base:URL,key:String) throws {
+        let fm = FileManager.default, dir = base.appendingPathComponent("job's 작업/orch-\(UUID())"), root = base.appendingPathComponent("it's a 작업 공간").path, tools = editing + ",Bash", address = "http://localhost:8080/it's $HOME `ls`"
         for url in [dir,URL(fileURLWithPath:root)] { try fm.createDirectory(at:url,withIntermediateDirectories:true) }
         func run(_ path:String,_ arguments:[String]) throws -> (code:Int32,text:String) {
             let p = Process(), out = Pipe()
@@ -271,6 +274,7 @@ struct AgentCommand {
             return (p.terminationStatus,text)
         }
         func git(_ arguments:String...) throws { let r = try run("/usr/bin/git",["-c","user.name=T","-c","user.email=t@example.com"] + arguments); precondition(r.code == 0,r.text) }
+        func make(_ key:String?,_ root:String?,server:String = "",cli:String = "Claude Code") throws -> AgentCommand { try AgentCommand.make(cli:cli,model:"opus",effort:"High",server:server,key:key,directory:dir,tools:tools,root:root,baseURL:address) }
         precondition((try? make(nil,root)) == nil)   // 아직 Git 저장소가 아니다.
         try git("init","-q","-b","main")
         precondition((try? make(nil,nil)) == nil)
@@ -313,6 +317,7 @@ struct AgentCommand {
             let lines = r.text.split(separator:"\n").map(String.init)
             precondition(lines.first == "code=0" && !r.text.contains("ALIAS") && !lines.contains("LEFT"),name + "\n" + r.text)
             for value in ["PATH=" + path,"CI=1","NO_COLOR=1","GIT_CONFIG_GLOBAL=/dev/null","GIT_OPTIONAL_LOCKS=0","GIT_CONFIG_COUNT=3","GIT_CONFIG_KEY_0=core.excludesFile","GIT_CONFIG_VALUE_0=/dev/null",
+                          "GIT_CONFIG_KEY_1=core.attributesFile","GIT_CONFIG_VALUE_1=" + attributes,"GIT_CONFIG_KEY_2=url.orch-blocked://.pushInsteadOf","GIT_CONFIG_VALUE_2=","ORCH_BASE_URL=" + address] { precondition(lines.contains(value),"\(name) \(value)\n\(r.text)") }
         }
 
         // attributes를 읽을 수 없으면 뒤의 명령을 실행하지 않는다.

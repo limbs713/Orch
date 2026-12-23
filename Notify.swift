@@ -41,10 +41,15 @@ struct Notice: Equatable {
         guard let story = f.workID else { return nil }
         // ponytail: 이름 없이 적은 비밀 값(mysql -phunter2 등)은 찾지 못한다. 프로그램별 옵션은 끝이 없으므로, 문제가 되면 모든 명령을 숨긴다.
         let secret = VaultReferences.safe(command)?.omitted != false || command.range(of:"cookie",options:.caseInsensitive) != nil
+        // 보이지 않는 문자나 줄바꿈으로 내용을 숨긴 명령을 전체가 보이는 것처럼 알리지 않도록 눈에 보이는 영문과 기호만 인정한다.
         // ponytail: 50자는 배너에 두 줄 안에 보이는 길이를 어림한 값이다. 배너에서 잘리면 줄인다.
         let whole = !secret && !command.isEmpty && command.count <= 50 && command.unicodeScalars.allSatisfy { (0x20...0x7E).contains($0.value) }
         let hidden = CharacterSet.controlCharacters.union(.newlines)   // 보이지 않는 서식 문자도 controlCharacters에 들어 있다.
         let start = String(String.UnicodeScalarView(command.prefix(80).unicodeScalars.map { hidden.contains($0) ? " " : $0 }))
+        // 어느 저장소에서 실행할지 알 수 있어야 한다. 태스크의 이름은 저장소의 이름으로 시작하지만 사용자가 바꿀 수 있다.
+        let folder = f.sourceFolder.map { ($0 as NSString).lastPathComponent } ?? "", named = folder.isEmpty || f.part != nil && f.title.contains(folder)
+        return Notice(kind:.command,story:story,stage:stage,request:request,title:"명령 실행 승인이 필요합니다",place:"\(f.project) · \(f.documentTitle)\(named ? "" : " · " + folder) · \(stages[stage])",
+            body:secret ? "명령 내용은 Orch에서 확인해 주세요." : whole ? command : "명령 전체는 Orch에서 확인해 주세요. " + start + "…")
     }
 }
 private func brief(_ text:String) -> String {
@@ -143,6 +148,10 @@ enum NoticeAccess { case unknown, undecided, off, silent, on }
     @Published var opened: (story:UUID,stage:Int,kind:NoticeKind,request:String?)?
     /// 누른 알림이 가리키는 명령 승인 요청("작업 ID/도구 호출 ID"). 승인 카드를 보여 주는 화면이 읽고 비운다.
     @Published var selectedRequest: String?
+    /// 알림에서 거부한 명령 승인 요청. 화면이 준비되면 Workspace가 가져가고 비운다. 명령의 위험을 모두 보여 줄 수 없으므로 알림에서는 허용하지 않는다.
+    var denied = [String]()
+    /// 응답이 거부이면 그 요청. 이전 버전이 남긴 알림의 "이번만 허용"(allow)을 포함해 나머지는 화면만 연다.
+    nonisolated static func denial(_ action:String,_ request:String?) -> String? { action == "deny" ? request : nil }
     var stories: [NoticeStory]?   // 마지막으로 확인한 상태. 다음 확인에서 비교할 기준이다.
     private var wanted = [String:Notice](), cleared = Set<String>()
     var on: Set<NoticeKind> { enabledNotices(choices) }
@@ -150,6 +159,7 @@ enum NoticeAccess { case unknown, undecided, off, silent, on }
     // 앱 실행이 끝나기 전에 delegate가 있어야 알림을 눌러 실행한 경우에도 응답을 받는다. 권한은 이유를 알 수 있을 때 묻도록 여기서 묻지 않는다.
     func start() {
         center?.delegate = self
+        center?.setNotificationCategories([UNNotificationCategory(identifier:"command",actions:[UNNotificationAction(identifier:"deny",title:"거부")],intentIdentifiers:[])])
     }
     func refresh() async {
         guard let settings = await center?.notificationSettings() else { return }
@@ -187,6 +197,7 @@ enum NoticeAccess { case unknown, undecided, off, silent, on }
         content.sound = choices["sound"] ?? true ? .default : nil
         content.threadIdentifier = notice.story.uuidString
         content.userInfo = ["story":notice.story.uuidString,"stage":notice.stage,"kind":notice.kind.rawValue].merging(notice.request.map { ["request":$0] } ?? [:]) { $1 }
+        if notice.kind == .command { content.categoryIdentifier = "command" }
         try? await center.add(UNNotificationRequest(identifier:notice.id,content:content,trigger:nil))
         if wanted[notice.id] == nil { center.removeDeliveredNotifications(withIdentifiers:[notice.id]) }
     }
@@ -217,6 +228,7 @@ enum NoticeAccess { case unknown, undecided, off, silent, on }
         Task { @MainActor in
             defer { completionHandler() }
             guard action != UNNotificationDismissActionIdentifier else { return }
+            if let request = Self.denial(action,request) { denied.append(request); return }
             if let story, let kind, let stage, stages.indices.contains(stage) { opened = (story,stage,kind,request) }
             for window in NSApplication.shared.windows where window.isMiniaturized { window.deminiaturize(nil) }
             NSApplication.shared.activate(ignoringOtherApps:true)
@@ -240,6 +252,9 @@ extension Workspace {
         return session.flatMap { jobs[$0] != nil ? $0 : nil }
     }
     func checkNotices() {
+        readRequests()
+        for request in Notifier.shared.denied { answer(.deny,to:request) }
+        Notifier.shared.denied = []
         let notifier = Notifier.shared, stories = noticeStories, on = notifier.on, open = openNotices(stories,on:on)
         if notifier.stories == nil { notifier.prune(keeping:Set(open.map(\.id))) }
         notifier.stories = stories
@@ -256,6 +271,8 @@ extension Workspace {
         guard ["","변경 내역","버전 비교","실행 기록","설계와 테스트 비교","검증 요약","달라진 API"].contains(modal) else { return }
         // 문서 내보내기 창은 modal을 쓰지 않는다. 열려 있을 때 이동하면 다른 스토리의 문서를 저장하게 된다. 읽기 전용 창 위에 열린 경우도 기다린다.
         notifier.opened = nil; modal = ""
+        // 이미 답했거나 끝난 요청이면 아래에서 그 스토리의 화면을 연다.
+        if target.kind == .command, commandRequests(target.story).contains(where:{ $0.id == target.request }) { showAgents = true; session = target.story; notifier.selectedRequest = target.request; return }
     }
 }
 
@@ -491,21 +508,33 @@ func noticeCheck() throws {
     var format = whole; _ = format.failSplit(SplitFormatError(errorDescription:"tasks[0] · 오류"),cancelled:false,retried:true)
     assert(NoticeStory(format,busy:false).todo.map(\.id) == [broken] && !NoticeStory(format,busy:false).todo[0].body.contains("tasks["))
 
+    // 명령: 전체를 그대로 보여 줄 수 있을 때만 본문이 명령이다. 실행 중에도 알린다.
     func command(_ text:String) -> Notice { Notice.command(testing,stage:3,request:"r1",command:text)! }
     let short = command("npm run build"), fifty = String(repeating:"a",count:50)
+    assert(short.body == "npm run build" && short.id == "\(id).command.r1" && short.place == "구내식당 · 식단 별점 남기기 · 구현" && command(fifty).body == fifty)
     // 태스크의 위치에는 스토리와 태스크의 이름이 모두 있어 폴더 이름이 같은 두 태스크의 알림을 구분할 수 있다.
     let parts = ["도서 신청","대출 연장"].map { name in edited(ready) { $0.workID = UUID(); $0.title = "backend"; $0.part = StoryPart(story:UUID(),storyTitle:name,quotes:[]) } }
     assert(change([],parts).post.map(\.place).sorted() == ["테스트 · 대출 연장 · backend","테스트 · 도서 신청 · backend"] && Set(change([],parts).post.map(\.id)).count == 2)
     assert(parts.map { Notice.command($0,stage:3,request:"r1",command:"ls")!.place } == ["테스트 · 도서 신청 · backend · 구현","테스트 · 대출 연장 · backend · 구현"])
     for text in [fifty + "b","ls\nrm -rf x","ls\u{200B}","ls\t-a","ls 가","ls \u{202E}x"] {
         let long = command(text)
+        assert(long.body.hasPrefix("명령 전체는 Orch에서 확인해 주세요. ") && long.body.hasSuffix("…") && !long.body.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) },text)
     }
     assert(command(String(repeating:"a",count:300)).body == "명령 전체는 Orch에서 확인해 주세요. " + String(repeating:"a",count:80) + "…")
+    // 비밀 값이 있을 수 있는 명령은 내용을 숨긴다.
     for text in ["PASSWORD=hunter2 run","run --token hunter2","run --client-secret hunter2","curl -H 'Authorization: x' a","curl -H 'Cookie: sid=x' a","curl --cookie sid=x a","git clone https://admin:hunter2@host/a",String(repeating:"a ",count:60) + "--token hunter2","mysql 비밀번호: hunter2"," "] {
+        assert(command(text).body == "명령 내용은 Orch에서 확인해 주세요.",text)
     }
+    for text in ["mkdir -p a/b","git push -u origin main","docker run -p 3000:3000 app"] { assert(command(text).body == text,text) }
     let running = NoticeStory(testing,busy:true)!, asking = NoticeStory(testing,busy:true,commands:[("r1",3,"npm run build")])!, next = NoticeStory(testing,busy:true,commands:[("r2",3,"npm run build")])!
     assert(noticeChanges(from:[running],to:[asking],viewing:nil,on:base) == ([short],[]) && noticeChanges(from:[asking],to:[asking],viewing:nil,on:base) == ([],[]))
     assert(noticeChanges(from:[asking],to:[next],viewing:nil,on:base).post.map(\.id) == ["\(id).command.r2"] && noticeChanges(from:[asking],to:[running],viewing:nil,on:base) == ([],[short.id]))
+    // 위치에는 저장소의 이름도 있어야 한다. 이름이 저장소와 같은 태스크에는 되풀이하지 않는다.
+    func place(_ f:Feature,_ folder:String,_ title:String? = nil) -> String { Notice.command(edited(f) { $0.sourceFolder = folder; $0.title = title ?? $0.title },stage:3,request:"r1",command:"ls")!.place }
+    assert(place(testing,"/w/library-api") == "구내식당 · 식단 별점 남기기 · library-api · 구현" && place(testing,"/w/api","api 개선").hasSuffix(" · api · 구현"))
+    assert(place(parts[0],"/w/backend") == "테스트 · 도서 신청 · backend · 구현" && place(parts[0],"/w/backend","서버") == "테스트 · 도서 신청 · 서버 · backend · 구현")
+    // 알림에서는 거부만 할 수 있다. 이전 버전이 남긴 "이번만 허용"과 알림을 누른 것, 닫은 것은 답으로 쓰지 않는다.
+    assert(Notifier.denial("deny","job/tool-1") == "job/tool-1" && Notifier.denial("deny",nil) == nil && ["allow","always","once",UNNotificationDefaultActionIdentifier,UNNotificationDismissActionIdentifier,""].allSatisfy { Notifier.denial($0,"job/tool-1") == nil })
     // 한 스토리의 요청이 두 개이면 둘 다 알리고, 하나만 처리되면 그 요청만 지운다.
     let first = (request:"job/tool-1",stage:3,command:"npm run build"), last = (request:"job/tool-2",stage:3,command:"npm test")
     let both = NoticeStory(testing,busy:true,commands:[first,last])!, left = NoticeStory(testing,busy:true,commands:[last])!

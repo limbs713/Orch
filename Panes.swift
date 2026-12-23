@@ -82,6 +82,8 @@ struct AnalysisJob: Codable, Identifiable {
         if let whole = object(raw), whole["type"] as? String ?? "result" == "result" { return whole }
         return raw.split(separator:"\n").reversed().lazy.compactMap { object(String($0)) }.first { $0["type"] as? String == "result" }
     }
+    /// 화면에 쌓는 항목 하나. live는 아직 끝나지 않은 항목, tokens는 추론한 토큰 수. call과 command는 셸 명령의 도구 호출 번호와 전체 글자이다.
+    struct Event: Equatable { var kind, title:String; var text = "", detail = ""; var live = false; var tokens = 0; var call:String?, command:String? }
     static func events(cli:String,raw:String) -> [Event] { var reader = EventReader(cli:cli); reader.read(Data((raw + "\n").utf8)); return reader.events }
     static let unsummarized = "추론 요약이 제공되지 않았습니다."
     /// 추론 요약은 항상 영어로 오고 진행 설명은 한국어로 요청하는데 둘을 구분하는 표식이 없어서 한글의 비중으로 구분한다. 한국어 문장에 긴 경로가 섞이거나 영어 문장에 한국어 단어가 섞여도 바뀌지 않는다.
@@ -164,6 +166,7 @@ struct EventReader {
     let cli:String
     private var rest = Data(), out:[Event] = [], current:Int?, calls:[String:Int] = [:], cwd = "", pending:(name:String,input:String)?
     private var asks:[String:[String:Any]] = [:], tasks:[(id:String,subject:String,status:String)] = [], board:Int?
+    private static let kinds = ["Glob":"파일 찾기","Grep":"검색","Read":"파일 읽기","Edit":"수정","Write":"작성","TaskCreate":"할 일","TaskUpdate":"할 일","Bash":"명령"]
     init(cli:String) { self.cli = cli }
     mutating func read(_ data:Data) {
         rest += data
@@ -172,6 +175,7 @@ struct EventReader {
         rest = Data(rest[(end+1)...])
     }
     private func relative(_ path:String) -> String { !cwd.isEmpty && path.hasPrefix(cwd + "/") ? String(path.dropFirst(cwd.count + 1)) : path }
+    private func line(_ command:String) -> String { command.split(whereSeparator:\.isNewline).joined(separator:" ") }
     private func clip(_ text:String,lines:Int = .max) -> String {
     }
     private mutating func add(_ o:[String:Any]) {
@@ -200,6 +204,7 @@ struct EventReader {
                     case "Read": Event(kind:kind,title:relative(value("file_path")),live:true)
                     case "Edit": Event(kind:kind,title:relative(value("file_path")),text:clip(value("old_string")),detail:clip(value("new_string")),live:true)
                     case "Write": Event(kind:kind,title:relative(value("file_path")),text:clip(value("content")),live:true)
+                    case "Bash": Event(kind:kind,title:line(value("command")),live:true,call:c["id"] as? String,command:value("command"))
                     default: nil
                     }
                     if let item { calls[c["id"] as? String ?? ""] = out.count; out.append(item) }
@@ -207,6 +212,7 @@ struct EventReader {
                 } else if o["type"] as? String == "user", c["type"] as? String == "tool_result", let n = calls[c["tool_use_id"] as? String ?? ""] {
                     let text = c["content"] as? String ?? ((c["content"] as? [[String:Any]])?.compactMap { $0["text"] as? String }.joined(separator:"\n") ?? "")
                     out[n].live = false
+                    else if c["is_error"] as? Bool == true { out[n].title += " · 실패"; out[n].text = clip(text,lines:12); out[n].detail = "" }
                     else if ["파일 찾기","검색","파일 읽기"].contains(out[n].kind) { out[n].text = clip(text,lines:12) }
                 } else if o["type"] as? String == "user", let input = asks[c["tool_use_id"] as? String ?? ""], c["is_error"] as? Bool != true, let result = o["tool_use_result"] as? [String:Any] {
                     // 없는 할 일을 고치려 한 호출은 is_error 없이 success만 false로 온다.
@@ -219,6 +225,11 @@ struct EventReader {
                     }
                 }
             }
+        } else if cli == "Claude Code", o["type"] as? String == "result" {
+            for n in out.indices { out[n].live = false }; current = nil; pending = nil
+            for call in o["permission_denials"] as? [[String:Any]] ?? [] {
+            }
+        }
         else if cli == "Claude Code", o["type"] as? String == "system", o["subtype"] as? String == "init" { cwd = o["cwd"] as? String ?? "" }
         else if cli == "Codex", o["type"] as? String == "item.completed", let item = o["item"] as? [String:Any], let t = item["text"] as? String, let k = ["reasoning":"생각","agent_message":"응답"][item["type"] as? String ?? ""] { out.append(Event(kind:k,title:"",text:t)) }
     }
@@ -230,6 +241,7 @@ struct EventReader {
             list[board].title = "\(tasks.count { $0.status == "completed" }) / \(tasks.count) 완료"
             list[board].text = tasks.map { (["completed":"완료","in_progress":"진행 중"][$0.status] ?? "대기") + " · " + $0.subject }.joined(separator:"\n")
         }
+        if let pending, let kind = Self.kinds[pending.name] { list.append(Event(kind:kind,title:kind == "할 일" ? "목록 갱신" : kind == "명령" ? line(AnalysisJob.values("command",pending.input).first ?? "") : relative(AnalysisJob.values("file_path|pattern",pending.input).first ?? ""),live:true)) }
         return list.compactMap { item in
             var e = item
             guard ["생각","응답"].contains(e.kind) else { return e.live || !e.text.isEmpty || !e.title.isEmpty ? e : nil }
@@ -353,6 +365,7 @@ extension AnalysisJob {
         #if PANE_CHECK
         try execute(tools,limit:minutes * 240) { _ in AgentCommand(executable:"/bin/sh",arguments:["-c",agent.model == "slow" ? "exec /bin/sleep 30" : "exec /bin/cat"],environment:[:]) }
         #else
+        try execute(tools,limit:minutes * 240) { try agent.command(in:directory,stage:stage,tools:$0,root:root,baseURL:rules?.baseURL) }
         #endif
     }
     /// 도구를 받아 만든 명령을 실행한다. limit과 tick은 0.25초 단위이다. Bash가 있는데 hook이 동작하지 않으면 명령이 묻지 않고 실행될 수 있으므로 Bash를 빼고 다시 시작한다.
@@ -363,6 +376,10 @@ extension AnalysisJob {
         var tick = tick, count = 0, started = !bash, waiting = false
         func restart(_ reason:String) throws {
             guard !stopped() else { throw PaneError("작업을 취소했습니다.") }
+            // 다시 시작하면 stderr를 비우므로 원인을 찾을 수 있게 끝부분을 이유와 함께 남긴다.
+            let left = Worktree.redacted((try? String(contentsOf:file("stderr"),encoding:.utf8)) ?? "").split(whereSeparator:\.isNewline).joined(separator:" ").suffix(300)
+            try Data((reason + (left.isEmpty ? "" : " Claude Code의 오류 출력: " + left)).utf8).write(to:file("unavailable"),options:.atomic); log(reason)
+            if let rules { try Data(String(contentsOf:file("prompt"),encoding:.utf8).replacingOccurrences(of:Self.commandGuide(rules),with:"",options:.literal).utf8).write(to:file("prompt"),options:.atomic) }
             try execute(String(tools.dropLast(5)),limit:limit,tick:tick,make:make)
         }
         // hook의 onFailure는 2.1.295에 추가되었다. 그보다 낮으면 hook이 실패했을 때 명령이 그대로 실행된다. 부하가 높으면 확인이 5초를 넘길 수 있어 세 번까지 해 본다.
@@ -380,6 +397,10 @@ extension AnalysisJob {
         if !FileManager.default.fileExists(atPath:output.path) { try Data().write(to:output) }
         try Data().write(to:file("stderr"))
         let writer = try FileHandle(forWritingTo:output)
+        let start = try writer.seekToEnd()
+        if start > 0 { try writer.write(contentsOf:Data("\n".utf8)) }
+        /// 이번에 실행한 에이전트의 출력. 앞에서 실행한 에이전트의 결과를 이번 결과로 읽지 않게 한다.
+        func printed() throws -> String { String(decoding:try Data(contentsOf:output).dropFirst(Int(start)),as:UTF8.self) }
         task.standardOutput = writer
         task.standardError = try FileHandle(forWritingTo:file("stderr"))
         guard !stopped() else { throw CancellationError() }
@@ -425,12 +446,14 @@ extension AnalysisJob {
         if let reason = problem() { return try restart(reason) }
         guard task.terminationStatus == 0 else {
             // Claude Code는 실패 사유를 stderr가 아니라 stdout JSON의 result에 남긴다.
+            let detail = Self.final((try? printed()) ?? "")?["result"] as? String ?? ""
             let error = ((try? String(contentsOf:file("stderr"),encoding:.utf8)) ?? "").lowercased() + detail.lowercased()
             if error.contains("401") || error.contains("403") || error.contains("login") { throw PaneError("에이전트의 로그인 상태와 모델 접근 권한을 확인해 주세요.") }
             if error.contains("429") { throw PaneError("요청 한도나 사용 예산을 확인해 주세요.") }
             throw PaneError("\(agent.cli) 실행에 실패했습니다. 모델과 추론 강도, 서버 설정을 확인해 주세요. (종료 코드 \(task.terminationStatus))" + (detail.isEmpty ? "" : " " + detail))
         }
         #if !PANE_CHECK
+        try unpack(printed())
         #endif
     }
 }
@@ -520,6 +543,8 @@ extension AnalysisJob {
             return (job,(text("calls") ?? "").split(separator:"\n").map(String.init),(text("order") ?? "").replacingOccurrences(of:"\n",with:" "),text("unavailable"),error)
         }
         let all = "Read,Grep,Glob,Edit,Write,TaskCreate,TaskUpdate,Bash", fallback = String(all.dropLast(5))
+        let config = ProjectConfig(path:"/w",build:"make",baseURL:"http://localhost:1",allowed:["mvn test"])
+        }
         // 정상. init 줄이 중간까지만 쓰였을 때는 기다린다.
         for body in ["touch ready; \(start); sleep 0.6; \(finish)",#"printf '{"type":"system","subtype":"init",'; sleep 0.7; touch ready; echo '"cwd":"/w"}'; "# + finish] {
             let r = try run(body); precondition(r.calls == [all] && r.reason == nil && r.error == nil && exists(r.job.file("result.txt")),"\(r)")
@@ -553,6 +578,26 @@ extension AnalysisJob {
         r = try run("\(start); \(finish)"); precondition(r.calls == [all,fallback] && r.reason?.contains("hook") == true && r.error == nil,"\(r)")   // 확인하기 전에 끝남
         // init 전에 종료됨
         for body in ["exit 1","touch ready; exit 1",#"echo '{"type":"result","is_error":true,"result":"x"}'"#] { r = try run(body); precondition(r.calls == [all,fallback] && r.reason?.contains("시작되지 않아") == true && r.error == nil,"\(r)") }
+        // 다시 시작하면 앞에서 실행한 에이전트의 오류 출력을 이유와 함께 남긴다. 비밀 값이 있는 줄은 뺀다.
+        r = try run("echo '알 수 없는 옵션' >&2; echo token=x >&2; echo '두 번째 줄' >&2; exit 1",second:"echo 다음 >&2; \(start); \(finish)")
+        precondition(r.error == nil && r.reason?.hasSuffix("진행합니다. Claude Code의 오류 출력: 알 수 없는 옵션 두 번째 줄") == true,"\(r)")
+        // 앞에서 실행한 에이전트의 결과를 다시 시작한 에이전트의 결과나 실패한 이유로 쓰지 않는다.
+        let early = #"echo '{"type":"result","result":"앞의 결과"}'"#
+        for (code,message) in [(0,"응답을 읽지 못했습니다"),(3,"종료 코드 3")] { r = try run(early,second:"\(start); exit \(code)"); precondition(r.calls == [all,fallback] && r.error?.contains(message) == true && r.error?.contains("앞의") == false && !exists(r.job.file("result.txt")),"\(r)") }
+        // 다시 시작한 에이전트에게는 명령을 실행할 수 있다고 알리지 않는다.
+        let ask = "요청" + guide(files:true,todo:true)
+        for body in ["exit 1","cat > first; touch ready; \(start); \(finish)"] {
+            r = try run(body,second:"cat > second; \(start); \(finish)") { try Data(("요청" + guide(files:true,todo:true,rules:$0.rules)).utf8).write(to:$0.file("prompt")) }
+            func text(_ name:String) -> String? { try? String(contentsOf:r.job.file(name),encoding:.utf8) }
+            precondition(r.error == nil && text("second") == (body == "exit 1" ? ask : nil) && (body == "exit 1" || text("first") == ask + commandGuide(.init(root:"/w"))),"\(r) \(text("second") ?? "")")
+        }
+        // 작업이 끝나면 실행하지 않은 명령과 명령 없이 다시 시작한 이유를 남긴다. 예전에 저장한 스토리도 읽는다.
+        var story = Feature.samples[3]; let blank = story.history.count; story.noteCommands(4,in:try make(rules:nil).directory); precondition(story.refused == nil && story.history.count == blank)
+        try JSONEncoder().encode(Command.Record(n:1,id:"t1",command:"mvn test",reason:nil,cwd:"/w",decision:.denied)).write(to:r.job.file("command-t1")); try Data("다시 시작한 이유".utf8).write(to:r.job.file("unavailable"))
+        story.refused = [3:[.init(command:"x",reason:"y")],4:[.init(command:"예전",reason:"y")]]; story.noteCommands(4,in:r.job.directory)
+        let refused = [3:[Command.Refused(command:"x",reason:"y")],4:[Command.Refused(command:"mvn test",reason:"거부함")]], stored = try JSONEncoder().encode(story), restored = try JSONDecoder().decode(Feature.self,from:stored)
+        precondition(story.refused == refused && restored.refused == refused && story.history.count == blank + 1 && story.history.last == "\(stages[4]) · 다시 시작한 이유","\(String(describing:story.refused)) \(story.history.suffix(2))")
+        var fieldless = object(String(decoding:stored,as:UTF8.self))!; fieldless["refused"] = nil; let older = try JSONDecoder().decode(Feature.self,from:JSONSerialization.data(withJSONObject:fieldless)); precondition(older.refused == nil && older.title == story.title)
         // init 뒤에 실패하면 지금처럼 실패로 끝난다. 취소와 시간 초과도 다시 시작하지 않는다.
         r = try run("touch ready; \(start); exit 3"); precondition(r.calls == [all] && r.reason == nil && r.error?.contains("종료 코드 3") == true,"\(r)")
         r = try run("(sleep 0.4; touch cancel) & exec sleep 30"); precondition(r.calls == [all] && r.reason == nil && r.error == "작업을 취소했습니다.","\(r)")

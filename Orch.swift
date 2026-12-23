@@ -191,6 +191,7 @@ struct StoryDot: View {
         case .done: .gray
         case .attention: .red
         case .review: purple
+        case .asking, .waiting, .held: amber
         }
     }
     var body: some View {
@@ -295,6 +296,7 @@ struct Workspace: View {
     @State var jobs: [UUID:AnalysisJob] = [:]
     @State var tasks: [UUID:Task<Void,Never>] = [:]
     @State var outputs: [UUID:String] = [:]
+    @State var requests: [UUID:[Command.Record]] = [:]   // 실행 중인 작업의 번호별로 답을 기다리는 명령. checkNotices()가 1초마다 확인한다.
     @State var paneError = ""
     @State var settingsProject = ""
     @State var editIndex = 0

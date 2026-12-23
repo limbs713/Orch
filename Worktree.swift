@@ -11,6 +11,8 @@ struct ProjectConfig: Codable {
     var repository: RepositoryLink?
     /// 에이전트가 찾았거나 이전 설정에서 이어받았고 사용자가 아직 확인하지 않은 명령. 확인하기 전에는 실행하지 않는다. 명령의 글자를 저장하므로 사용자가 고친 명령은 확인한 것이 되고, 값이 없으면 모두 확인한 것이다.
     var unconfirmed: [String]?
+    /// 사용자가 "항상 허용"한 명령의 전체 글자. 글자가 완전히 같은 명령만 이 저장소에서 묻지 않고 실행한다. 저장된 값이 기준이므로 화면에서 고치고 있는 설정에 넣지 않고 `allow`로 바로 저장한다.
+    var allowed: [String]?
     /// 요구사항 에이전트가 저장소를 분석해서 작성한 Markdown 문서와 분석한 커밋, 날짜. 사용자의 저장소에는 파일을 만들지 않는다.
     var document: String?, analyzedCommit: String?, analyzedAt: Date?
     var vaultFolder: String?   // 관련 문서로 사용할 Obsidian 폴더. 프로젝트 단위이므로 첫 폴더에만 둔다.
@@ -29,6 +31,7 @@ struct ProjectConfig: Codable {
                 // 상위 폴더가 있으면 다음에 포함한 저장소가 명령과 저장소 설정을 물려받지 않게 프로젝트 단위의 값만 남긴다.
                 if parent != nil { var empty = Self(); empty.share(self); self = empty; return }
                 if !path.isEmpty { var item = self; item.more = nil; item.share(Self()); last = [item] }
+                path = ""; repository = nil; allowed = nil; applyDefaults(nil); document = nil; analyzedCommit = nil; analyzedAt = nil; more = nil; return
             }
             first.share(self); first.last = nil
             first.more = newValue.count == 1 ? nil : newValue.dropFirst().map { var item = $0; item.share(Self()); return item }
@@ -56,7 +59,9 @@ struct ProjectConfig: Codable {
         } else if automatic { item.askAgain() }
         return item
     }
+    /// 이어받은 명령은 다른 저장소의 것일 수 있으므로 다시 확인받는다. "항상 허용"한 명령도 다시 묻게 한다.
     private mutating func askAgain() {
+        allowed = nil
         let commands = Set((unconfirmed ?? []) + [build,unit,integration,system].map(Self.trimmed)).subtracting([""])
         unconfirmed = commands.isEmpty ? nil : commands.sorted()
     }
@@ -166,6 +171,22 @@ struct ProjectConfig: Codable {
         if unit.isEmpty || unit == detected?.unit { unit = next?.unit ?? "" }
         if baseURL.isEmpty || baseURL == detected?.baseURL { baseURL = next?.baseURL ?? "" }
         detected = next
+    }
+    /// 에이전트가 작업 공간에서 묻지 않고 실행할 수 있는 명령. 아직 확인하지 않은 명령은 넣지 않는다.
+    func rules(root:String) -> Command.Rules {
+        Command.Rules(root:root,registered:[build,unit,integration,system].filter { !Self.trimmed($0).isEmpty && !needsConfirmation($0) },allowed:allowed ?? [],baseURL:baseURL)
+    }
+    /// "항상 허용"한 명령을 저장된 설정에 넣거나(on) 뺀다. folder는 스토리가 쓰는 폴더이고, 연결이 해제되었으면 저장하지 않는다.
+    static func allow(_ command:String,_ on:Bool = true,project:String,folder:String?) {
+        var config = load(project), item = config.folder(folder), list = item.allowed ?? []
+        guard !item.path.isEmpty, list.contains(where:{ Command.same($0,command) }) != on else { return }
+        if on { list.append(command) } else { list.removeAll { Command.same($0,command) } }
+        item.allowed = list.isEmpty ? nil : list; config.set(item); config.save(project)
+    }
+    /// 설정 화면이 열려 있는 동안 허용하거나 지운 명령이 사라지거나 되살아나지 않도록, 저장된 폴더는 화면의 값 대신 저장된 값을 쓴다.
+    mutating func keepAllowed(from saved:Self) {
+        func latest(_ item:Self) -> Self { var item = item; if let now = saved.folders.first(where:{ $0.path == item.path }) { item.allowed = now.allowed }; return item }
+        if path.isEmpty { last = last?.map(latest) } else { folders = folders.map(latest) }
     }
     private static func trimmed(_ command:String) -> String { command.trimmingCharacters(in:.whitespacesAndNewlines) }
     /// 에이전트가 찾은 값을 반영하고, 이미 확인한 명령과 다른 명령은 확인 전으로 기록한다. 사용자가 입력한 값이 있어서 반영하지 않은 명령도 "기본값" 버튼으로 쓸 수 있으므로 함께 기록한다.
@@ -1898,6 +1919,67 @@ enum Worktree {
         saved.folders = saved.folders.map { var item = $0; item.confirmCommands(item.unconfirmedCommands.map(\.command)); return item }; saved.save(project)
         precondition(ProjectConfig.load(project).folders.allSatisfy { $0.confirmationNotice == nil && !$0.needsConfirmation($0.build) })
         print("Command confirmation passed")
+    }
+    /// "항상 허용"한 명령은 그 저장소에서만 쓰고, 다른 저장소일 수 있거나 연결을 모두 해제하면 비우는지 확인한다.
+    static func allowed() throws {
+        let fm = FileManager.default, place = Worktree.home.appendingPathComponent("allowed"), group = place.appendingPathComponent("group"), project = UUID().uuidString; defer { ProjectConfig.remove(project) }
+        for name in ["group/app","group/web","other/app","other/new"] { try repository(place.appendingPathComponent(name)) }
+        let app = group.path + "/app", web = group.path + "/web", other = place.path + "/other", tree = place.path + "/tree"; try git(group.appendingPathComponent("app"),"worktree","add","-q",tree)
+        /// 폴더의 이름과 허용한 명령. 글자가 완전히 같은지 비교하도록 바이트로 바꾼다.
+        func lists(_ config:ProjectConfig) -> [String:[[UInt8]]?] { Dictionary(uniqueKeysWithValues:config.folders.map { (($0.path as NSString).lastPathComponent,$0.allowed?.map { Array($0.utf8) }) }) }
+        func bytes(_ commands:String...) -> [[UInt8]] { commands.map { Array($0.utf8) } }
+        func check(_ config:ProjectConfig,_ expected:[String:[[UInt8]]?],_ name:String) { precondition(lists(config) == expected && (config.path.isEmpty == false || config.allowed == nil),"\(name): \(config.folders.map { [$0.path] + ($0.allowed ?? ["없음"]) })") }
+
+        // 폴더별로 저장한다. 글자가 완전히 같은 명령은 한 번만 넣고, 연결하지 않은 폴더와 없는 프로젝트에는 저장하지 않는다.
+        var config = ProjectConfig(path:app,build:"make",vaultFolder:"docs"); config.add([web]); config.save(project)
+        for (command,folder) in [("mvn test",nil),("mvn test",app),("mvn caf\u{E9}",app),("mvn cafe\u{301}",app),("mvn test ",app),("npm run lint",web),("x",place.path + "/없음")] { ProjectConfig.allow(command,project:project,folder:folder) }
+        let absent = UUID().uuidString; ProjectConfig.allow("x",project:absent,folder:nil); precondition(!ProjectConfig.names.contains(absent) && ProjectConfig.load(absent).allowed == nil)
+        check(ProjectConfig.load(project),["app":bytes("mvn test","mvn caf\u{E9}","mvn cafe\u{301}","mvn test "),"web":bytes("npm run lint")],"폴더별로 저장")
+        var story = Feature.samples[0]; story.project = project; story.sourceFolder = web; precondition(story.config.allowed == ["npm run lint"] && ProjectConfig.load(project).vaultFolder == "docs" && ProjectConfig.load(project).build == "make")
+        // 지울 때도 글자가 완전히 같은 것만 지우고, 남은 것이 없으면 값을 저장하지 않는다.
+        for command in ["mvn cafe\u{301}","mvn test ","없는 명령"] { ProjectConfig.allow(command,false,project:project,folder:app) }; ProjectConfig.allow("npm run lint",false,project:project,folder:web)
+        check(ProjectConfig.load(project),["app":bytes("mvn test","mvn caf\u{E9}"),"web":nil],"지움")
+        let raw = try JSONSerialization.jsonObject(with:JSONEncoder().encode(ProjectConfig.load(project))) as! [String:Any]; precondition(((raw["more"] as? [[String:Any]])?.first?.keys.contains("allowed")) == false)
+        for command in ["mvn caf\u{E9}"] { ProjectConfig.allow(command,false,project:project,folder:app) }; ProjectConfig.allow("npm run lint",project:project,folder:web)
+        let saved = ProjectConfig.load(project), kept = bytes("mvn test"), lint = bytes("npm run lint"); check(saved,["app":kept,"web":lint],"기준")
+
+        // 순서를 바꾸거나 하나만 해제해도 다른 폴더의 값은 그대로이고, 해제한 폴더를 다시 연결하면 비어 있다.
+        var next = saved; next.folders = [next.folder(web),next.folder(app)]; check(next,["app":kept,"web":lint],"기본 폴더를 바꿈")
+        next.folders.removeAll { $0.path == web }; check(next,["app":kept],"하나만 해제"); next.add([web]); check(next,["app":kept,"web":nil],"해제한 폴더를 다시 연결")
+        next = saved; next.folders.removeFirst(); check(next,["web":lint],"첫 폴더를 해제")
+            var gone = saved; gone.folders = [gone.folder(app)]; gone.folders = []; precondition(gone.allowed == nil && gone.last?.first?.allowed == ["mvn test"],"모두 해제한 뒤에 남음: \(gone)")
+        }
+        var gone = saved; gone.folders = [gone.folder(app)]; gone.folders = []; let empty = gone
+        // 상위 폴더가 있는 프로젝트는 제외한 저장소를 기억하지 않는다.
+        var parent = saved; _ = parent.connect(group.path); check(parent,["app":kept,"web":lint],"상위 폴더를 지정"); next = parent; next.exclude(app); _ = next.connect(app); check(next,["app":nil,"web":lint],"제외하고 다시 포함")
+        next = parent; next.exclude(app); next.exclude(web); precondition(next.allowed == nil && next.last == nil); _ = next.connect(app); check(next,["app":nil],"모두 제외하고 다시 포함"); next = parent; next.release(); _ = next.connect(app); check(next,["app":nil],"상위 폴더를 해제하고 연결")
+
+        // 설정 화면이 열려 있는 동안 허용하거나 지운 명령은 화면을 저장해도 그대로이다. 화면에서 해제했다가 다시 연결한 폴더도 같다.
+        func edited(_ start:ProjectConfig,_ edit:(inout ProjectConfig) -> Void) -> ProjectConfig {
+            start.save(project); var draft = ProjectConfig.load(project); edit(&draft)
+            ProjectConfig.allow("새 명령",project:project,folder:app); ProjectConfig.allow("mvn test",false,project:project,folder:app); ProjectConfig.allow("npm run lint",false,project:project,folder:web)
+            draft.keepAllowed(from:ProjectConfig.load(project)); draft.save(project); return ProjectConfig.load(project)
+        }
+        let new = bytes("새 명령")
+        check(edited(saved) { $0.build = "typed" },["app":new,"web":nil],"화면을 저장"); precondition(ProjectConfig.load(project).build == "typed" && ProjectConfig.load(project).vaultFolder == "docs")
+        check(edited(saved) { $0.folders = [$0.folder(web),$0.folder(app)]; $0.add([other + "/new"]) },["app":new,"web":nil,"new":nil],"순서를 바꾸고 폴더를 추가")
+        for build in ["","typed"] { check(edited(parent) { $0.exclude(app); let paths = $0.connect(app); if !build.isEmpty { $0.set({ var item = $0.folder(app); item.build = build; return item }($0)) }; _ = $0.restore(paths,from:ProjectConfig.load(project)) },["app":new,"web":nil],"해제했다가 다시 연결 " + build) }
+        var single = saved; single.folders = [single.folder(app)]
+        var closed = edited(single) { $0.folders = [] }; precondition(closed.folders.isEmpty && closed.allowed == nil && closed.last?.first?.allowed == ["새 명령"],"\(closed)")
+
+        // 저장소의 이름이 바뀐 것을 확인하면 유지하고, 열려 있는 화면에도 반영한다. 상위 폴더를 옮긴 것은 같은 저장소인지 확인할 수 없어 비운다.
+        parent.save(project); let id = UUID(), work = try Worktree.prepare(path:app,id:id); story.sourceFolder = app; story.workID = id; story.workPath = work.path
+        try fm.moveItem(atPath:app,toPath:group.path + "/server"); let found = parent.refreshed(project,[story],found:Worktree.repositories(in:group)); check(found.config,["server":kept,"web":lint],"저장소의 이름이 바뀜")
+        var draft = parent; found.config.save(project); draft.merge(from:parent,to:found.config); ProjectConfig.allow("새 명령",project:project,folder:group.path + "/server"); draft.keepAllowed(from:ProjectConfig.load(project)); check(draft,["server":kept + new,"web":lint],"이름이 바뀐 저장소의 화면을 저장")
+        let away = place.appendingPathComponent("away"); try fm.moveItem(at:group,to:away); next = found.config; _ = next.connect(away.path); check(next,["server":nil,"web":nil],"상위 폴더를 옮김"); next.keepAllowed(from:found.config); check(next,["server":nil,"web":nil],"옮긴 뒤에 저장")
+
+        // 판정에 쓰는 규칙. 비어 있거나 아직 확인하지 않은 명령은 앞뒤의 공백이 달라도 넣지 않는다.
+        var typed = ProjectConfig(path:"/w/app",build:" make ",unit:" npm test\n",integration:" \n",system:"playwright test",baseURL:"http://localhost:1",unconfirmed:["npm test"],allowed:["mvn test"]), rules = typed.rules(root:"/w")
+        precondition(rules.root == "/w" && rules.registered == [" make ","playwright test"] && rules.allowed == ["mvn test"] && rules.baseURL == "http://localhost:1","\(rules)")
+        typed.unit = "npm test"; typed.unconfirmed = ["npm test","make","playwright test"]; rules = typed.rules(root:"/w"); precondition(rules.registered.isEmpty && rules.allowed == ["mvn test"],"\(rules)")
+        var detected = ProjectConfig(path:"/w/app"); detected.applyDetected(ProjectDefaults(build:"npm run build",unit:"npm test")); precondition(detected.rules(root:"/w").registered.isEmpty && detected.rules(root:"/w").allowed.isEmpty)
+        detected.confirmCommands(["npm test"]); precondition(detected.rules(root:"/w").registered == ["npm test"])
+        print("Always allowed commands and agent command rules passed")
     }
     @MainActor static func queue() async throws {
         let project = UUID().uuidString, place = Worktree.home.appendingPathComponent("queue"), all = ["a","b","c","d"].map { place.path + "/" + $0 }; defer { ProjectConfig.remove(project) }

@@ -370,6 +370,14 @@ extension Workspace {
                 let remaining = items.filter { $0.project != old }
                 let next = f.project == old ? 0 : items[..<index].filter { $0.project != old }.count
     }
+    /// 프로젝트 설정 화면의 내용을 저장한다. old는 화면을 열 때의 이름이고 새 프로젝트이면 비어 있다.
+        if !old.isEmpty { items.moveProject(old,to:name,folder:saved.path,next:config.path,before:saved.folders.map(\.path),after:config.folders.map(\.path)) }
+        config.save(name)
+        if !old.isEmpty && name != old {
+        }
+        settingsProject = name; save(); reconnect(name); modal = ""; AnalysisQueue.shared.prune()
+        // 프로젝트를 저장하기 전에 분석이 끝났거나 Obsidian 폴더를 바꾸었으면 아직 저장하지 않은 문서가 있다.
+    }
     /// 상위 폴더를 지정한 프로젝트의 저장소 목록을 디스크와 맞춘다. 새로 추가한 저장소는 분석 대기열에 넣고 경로를 돌려준다.
     @discardableResult func refreshFolders(_ project:String) async -> [String] {
         guard !locked, let next = await ProjectConfig.refreshed(project,items:{ items }) else { return [] }

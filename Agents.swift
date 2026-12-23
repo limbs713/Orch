@@ -763,6 +763,19 @@ private struct AccountEditor: View {
         precondition(read(typing("Grep",#"{"pattern":"a\"b","pa"#)) == [AnalysisJob.Event(kind:"검색",title:"a\"b",live:true)] && read(typing("TaskUpdate","{")) == [AnalysisJob.Event(kind:"할 일",title:"목록 갱신",live:true)])
         precondition(read([start] + typing("Write","{") + [write]).map(\.title) == ["src/a.js"] && read(typing("Write","{") + block("thinking","",open:true)).isEmpty && read(typing("Write","{") + [result]).isEmpty)
 
+        // 셸 명령: 제목은 한 줄로 줄이고 전체 글자와 호출 번호는 따로 둔다. 출력은 줄이지 않는다. 실행하지 않은 명령은 실패와 구분한다.
+        func shell(_ id:String,_ command:String) -> String { line(["type":"assistant","message":["content":[["type":"tool_use","id":id,"name":"Bash","input":["command":command,"description":"설명"]]]]]) }
+        func printed(_ id:String,_ text:String,error:Bool = false) -> String { line(["type":"user","message":["content":[["type":"tool_result","tool_use_id":id,"is_error":error,"content":text]]]]) }
+        let script = "cat <<EOF\n본문\nEOF", output = String(repeating:"출력\n",count:900)
+        func item(_ id:String,_ title:String,_ command:String,_ text:String = "",live:Bool = false) -> AnalysisJob.Event { .init(kind:"명령",title:title,text:text,live:live,call:id,command:command) }
+        var items = [item("b1","cat <<EOF 본문 EOF",script,output),item("b2","mvn test","mvn test",live:true),item("b3","exit 3 · 실패","exit 3","Exit code 3"),
+        precondition(read(ran) == items,"\(read(ran))")
+        // 관리자 정책이 막은 호출은 결과가 나온 뒤에 알 수 있다.
+        precondition(read(ran) == items,"\(read(ran))")
+        for (input,title) in [("{\"comm",""),(#"{"command":"ls\nrm x","de"#,"ls rm x")] { precondition(read(typing("Bash",input)) == [AnalysisJob.Event(kind:"명령",title:title,live:true)]) }
+        precondition(read([start,write]).allSatisfy { $0.call == nil && $0.command == nil })
+
+        let all = ([tooling] + todo + mixed + ran + typing("Read",#"{"file_path":"/w/한글.js""#)).joined(separator:"\n") + "\n", bytes = Array(all.utf8)
         for size in [7,1000] {
             var reader = EventReader(cli:"Claude Code")
             for at in stride(from:0,to:bytes.count,by:size) { reader.read(Data(bytes[at..<min(at+size,bytes.count)])) }
@@ -810,9 +823,14 @@ private struct AccountEditor: View {
         for files in [true,false] {
             for todo in [true,false] {
                 let guide = AnalysisJob.guide(files:files,todo:todo)
+                // 명령을 실행할 수 없는 작업의 안내는 그대로이고, 실행할 수 있으면 끝에 명령의 안내만 붙는다.
+                let commands = AnalysisJob.commandGuide(.init(root:"/w")); precondition(!guide.contains("셸 명령") && AnalysisJob.guide(files:files,todo:todo,rules:nil) == guide && (!files || AnalysisJob.guide(files:files,todo:todo,rules:.init(root:"/w")) == guide + commands))
                 precondition(guide.hasPrefix("\n\n여기까지가 요청과 자료입니다. 다음은 작업 방법입니다.\n모든 답변과 설명은 한국어로 작성하세요.") && guide.contains("인용하는 구절은 번역하지 말고"))
                 precondition(guide.contains("사용자가 진행 상황을 실시간으로 봅니다.") == (files || todo) && guide.hasSuffix("설명 없이 요청한 JSON만 출력하세요.") == (files || todo))
             }
+        }
+        // 등록한 명령은 줄마다 그대로 적고, 비밀 값이 있을 수 있는 명령은 적지 않는다.
+            let guide = AnalysisJob.commandGuide(.init(root:"/w",registered:registered,allowed:["항상 허용한 명령"]))
         }
     }
 }
@@ -834,6 +852,7 @@ struct Analyst: Codable, Equatable {
               a.models[row.cli]?.contains(row.model) == true, efforts.contains(row.effort) else { return nil }
         return Analyst(account:a.id,cli:row.cli,model:row.model,effort:row.effort,server:a.server,api:a.api)
     }
+    func command(in directory:URL,stage:Int,tools:String = "",root:String? = nil,baseURL:String? = nil) throws -> AgentCommand {
         guard Self.current(stage) == self else { throw PaneError("에이전트 설정이 바뀌었습니다. 다시 시작해 주세요.") }
         var secret: String?
         if api {
@@ -842,5 +861,6 @@ struct Analyst: Codable, Equatable {
             }
             secret = login.password
         }
+        return try AgentCommand.make(cli:cli,model:model,effort:effort,server:server,key:secret,directory:directory,tools:tools,root:root,baseURL:baseURL)
     }
 }

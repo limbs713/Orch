@@ -148,6 +148,7 @@ private struct AnalysisWait: View {
 extension Workspace {
     /// 사용하는 API가 바뀌었거나 기다리는 API를 만드는 태스크가 없으면 사용자가 정할 일이 있으므로 실행 중이거나 완료한 것이 아니면 확인 필요로 본다.
     func workState(_ i:Int) -> StoryState {
+        return [.asking,.working,.done,.attention].contains(state) || items.changedAPIs(for:items[i]).isEmpty && items.missingAPIs(for:items[i]) == nil ? state : .attention
     }
     /// 사이드바의 도움말과 스토리 화면의 카드에 쓰는 자세한 상태. state는 workState의 값이다.
     func workStatus(_ i:Int,_ state:StoryState) -> String {
@@ -368,6 +369,7 @@ extension Workspace {
         }.padding(16).frame(maxWidth:.infinity,alignment:.leading).background(mist,in:RoundedRectangle(cornerRadius:12)).panel()
     }
     private func taskCard(_ i:Int,_ story:Story) -> some View {
+        let f = items[i], part = f.part, state = workState(i), working = [.asking,.working].contains(state), left = working ? 0 : f.unansweredCount
         let made = part?.provides ?? []
         let used: [String] = (part?.needs ?? []).map { need in
             let name = items.first { $0.workID == need.workID }?.title
@@ -398,6 +400,7 @@ extension Workspace {
             if let lines = part?.quotes, !lines.isEmpty { DisclosureGroup("맡은 원문 \(lines.count)곳") { quotes(lines,purple) }.disclosureGroupStyle(OrchDisclosure()) }
             if !made.isEmpty { apis("만드는 API",made) }
             if !used.isEmpty { apis("사용하는 API",used) }
+            if f.held && !working {
                 HStack(spacing:12) {
                     Text(waitNotice(f)).lineSpacing(3).fixedSize(horizontal:false,vertical:true); Spacer(minLength:0)
                     if !items.awaited(by:f).isEmpty { Button("기다리지 않고 진행") { proceed(i) }.buttonStyle(OrchButton(small:true)).disabled(locked).fixedSize() }
