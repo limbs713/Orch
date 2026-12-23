@@ -280,6 +280,8 @@ extension Feature {
 #if !FLOW_CHECK
 extension Workspace {
     var versionView: some View {
+        DesignComparison(feature:f, busy:tasks[f.workID] != nil) { target in
+            guard tasks[f.workID] == nil else { return }
             save(); focus(index); modal = ""
         }
     }

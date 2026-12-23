@@ -87,7 +87,10 @@ extension Workspace {
         return badge(value,value == "실패" ? .red : value == "통과" ? green : .gray)
     }
     @ViewBuilder var testControls: some View {
+        if tasks[f.workID] != nil {
             ProgressView().progressViewStyle(OrchSpinner())
+            Text(outputs[f.workID] ?? "테스트 실행 중").lineLimit(1)
+            Spacer(); Button("중단") { tasks[f.workID]?.cancel() }.buttonStyle(OrchButton())
         } else if f.testRoot == nil {
             Spacer()
             if Analyst.current(f.step) == nil { Button("에이전트 설정") { show("설정") }.buttonStyle(OrchButton()) }

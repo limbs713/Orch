@@ -141,6 +141,30 @@ struct Feature: Codable {
     #endif
 }
 
+extension [Feature] {
+    /// 실행 중인 스토리를 `workID`로 찾는다. 작업을 기다리는 동안 항목이 추가되거나 삭제되면 위치가 바뀌므로 `await` 뒤에는 위치 대신 이것을 쓴다.
+    /// 찾지 못하면 결함이므로 검사에서는 실패하고, 앱에서는 빈 값을 읽고 저장하지 않는다. `assert`는 최적화 없이 빌드하는 앱에서도 동작해서 쓰지 않는다.
+    subscript(id:UUID) -> Feature {
+        get {
+            if let item = first(where:{ $0.workID == id }) { return item }
+            #if CHECK
+            preconditionFailure("스토리를 찾지 못했습니다: \(id)")
+            #else
+            return Feature(project:"",title:"",spec:"",endpoint:"",expected:"")
+            #endif
+        }
+        set {
+            if let i = firstIndex(where:{ $0.workID == id }) { self[i] = newValue; return }
+            #if CHECK
+            preconditionFailure("스토리를 찾지 못했습니다: \(id)")
+            #endif
+        }
+    }
+}
+extension Dictionary where Key == UUID {
+    /// `workID`가 없는 스토리는 실행한 적이 없으므로 nil을 돌려준다.
+    subscript(id:UUID?) -> Value? { if let id { self[id] } else { nil } }
+}
 struct RequirementDraft {
     var title = ""
     var text = ""
@@ -496,6 +520,7 @@ extension Feature {
 
 #if ANALYSIS_CHECK
 @main struct AnalysisCheck {
+    static func main() async throws {
         do {
             var r = restore([Feature].self,from:d,key:"k")
             assert(r.value == nil && !r.failed && !d.dictionaryRepresentation().keys.contains { $0.hasPrefix("k.backup.") })
@@ -838,7 +863,36 @@ extension Feature {
         var previous = try JSONSerialization.jsonObject(with:JSONEncoder().encode(named)) as! [String:Any]; previous["vaultTitle"] = nil
         let reread = try JSONDecoder().decode(Feature.self,from:JSONSerialization.data(withJSONObject:previous))
         assert(reread.vaultTitle == nil && reread.title == "셋째")
+        // 실행 상태의 키: workID가 없는 스토리는 실행 중이 아니다
+        let keys = (0..<4).map { _ in UUID() }, keyed = [keys[0]:"실행 중"]
+        assert(keyed[UUID?.none] == nil && keyed[UUID?.some(keys[0])] == "실행 중" && keyed[UUID?.some(keys[1])] == nil)
+        await liveItems(keys)
         print("Analysis checks passed")
+    }
+    /// 작업을 기다리는 동안 앞의 스토리를 삭제하고 새 스토리를 추가해도 결과는 자기 `workID`의 스토리에만 저장된다.
+    @MainActor static func liveItems(_ keys:[UUID]) async {
+        @MainActor final class Store { var items = [Feature](), started = 0, outputs = [UUID:String]() }
+        func story(_ id:UUID?) -> Feature { var f = Feature.samples[0]; f.workID = id; f.history = []; return f }
+        let store = Store(), (first,openFirst) = AsyncStream.makeStream(of:Void.self), (second,openSecond) = AsyncStream.makeStream(of:Void.self)
+        let gates = [Task { for await _ in first {} },Task { for await _ in second {} }]
+        store.items = [story(nil)] + keys.map(story)
+        let running = keys.dropFirst()
+        let jobs = running.map { id in Task { @MainActor in
+            store.started += 1; await gates[0].value
+            store.items[id].history.append("중간 \(id)"); store.outputs[id] = "\(id)"; store.started += 1; await gates[1].value
+            store.items[id].history.append("결과 \(id)"); store.items[id].workPath = "\(id)"; store.outputs[id] = nil
+        } }
+        while store.started < running.count { await Task.yield() }
+        store.items.remove(at:1); store.items.append(story(UUID())); openFirst.finish()
+        while store.started < running.count * 2 { await Task.yield() }
+        assert(running.allSatisfy { store.outputs[$0] == "\($0)" })
+        store.items.remove(at:0); store.items.append(story(UUID())); openSecond.finish()
+        for job in jobs { await job.value }
+        assert(store.outputs.isEmpty && store.items.count == running.count + 2 && store.items.prefix(running.count).map(\.workID) == running.map { $0 })
+        for item in store.items {
+            let id = item.workID!, mine = running.contains(id)
+            assert(item.history == (mine ? ["중간 \(id)","결과 \(id)"] : []) && item.workPath == (mine ? "\(id)" : nil))
+        }
     }
 }
 #endif

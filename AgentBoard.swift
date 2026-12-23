@@ -29,6 +29,8 @@ extension Workspace {
         }
     }
     @ViewBuilder var analysisControls: some View {
+        if let job = jobs[f.workID] {
+            Button("중단") { tasks[f.workID]?.cancel() }.buttonStyle(OrchButton(.danger))
         } else {
             if (1...3).contains(f.step) { backButton }
             Spacer()
@@ -40,11 +42,14 @@ extension Workspace {
     @ViewBuilder var agentBoard: some View {
     }
     /// 지금 하는 일 한 줄. 에이전트가 끝났거나 아직 응답이 없으면(current가 nil) 앱이 알린 상태의 마지막 줄을 쓴다.
+    func agentStatus(_ id:UUID,_ job:AnalysisJob,_ current:String?) -> String {
         let done = FileManager.default.fileExists(atPath:job.file("done").path)
+        let lines = (outputs[id] ?? "").components(separatedBy:.newlines).map { $0.trimmingCharacters(in:.whitespaces) }
     }
     func elapsedTime(_ job:AnalysisJob,prefix:String = "") -> some View {
         TimelineView(.periodic(from:.now,by:1)) { context in Text(prefix + AnalysisJob.elapsed(Int(context.date.timeIntervalSince(job.started))) + " 경과").monospacedDigit().lineLimit(1) }
     }
+    func sessionView(_ id:UUID,_ job:AnalysisJob) -> some View {
         return VStack(spacing:0) {
             }
         }.background(Color.white)
@@ -91,6 +96,7 @@ extension Workspace {
             }
         } else { Text(text).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading) }
     }
+        let recent = items.indices.filter { items[$0].analysisDate != nil && jobs[items[$0].workID] == nil }.sorted { (items[$0].analysisDate ?? .distantPast) > (items[$1].analysisDate ?? .distantPast) }
         return VStack(spacing:0) {
             HStack {
                 Text("Agent").font(.title2.bold()); Spacer()
@@ -107,6 +113,7 @@ extension Workspace {
             }
         }.background(Color.white)
     }
+        if let job = jobs[id] {
     }
     func recentCard(_ i:Int) -> some View {
         let tokens = item.runTokens ?? last.map { $0.input + $0.output }

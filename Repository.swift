@@ -686,6 +686,7 @@ extension Workspace {
             guard !locked, !results.isEmpty else { return }
             for story in stories {
                 // 확인하는 동안 삭제되거나, 순서가 바뀌거나, 작업이 시작되고 끝나거나, 프로젝트의 저장소 설정이 바뀌었을 수 있다.
+                guard let id = story.workID, let outcome = results[id], let i = items.firstIndex(where:{ $0.workID == id }), tasks[id] == nil, jobs[id] == nil else { continue }
                 let used = configs[id], now = items[i].config
                 guard now.path == used?.path, now.repository == used?.repository,
                       items[i].project == story.project, items[i].step == story.step, items[i].history.count == story.history.count else { continue }

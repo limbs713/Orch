@@ -522,6 +522,7 @@ extension Workspace {
                         let title = HStack(spacing:10) {
                             Text(p.name).font(.system(size:stage == 1 && page == 1 ? 20 : 16,weight:.bold)).fixedSize(horizontal:false,vertical:true)
                             Spacer()
+                            if f.step == stage && jobs[f.workID] == nil && modal.isEmpty && page == 1 {
                                 Button(stage == 1 ? "명세 편집" : "설계 편집") { editIndex = i; show("설계 편집") }.buttonStyle(OrchButton()).fixedSize()
                             }
                         }

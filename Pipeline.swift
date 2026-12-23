@@ -5,6 +5,7 @@ private struct ValidationFailure: LocalizedError { let errorDescription:String? 
 extension Workspace {
 
         let old = items[i].step
+        guard !locked, tasks[items[i].workID] == nil, items[i].ready, items[i].blocker == nil else { return }
         if old < 3 && items[i].managed { items[i].snapshot("\(stages[old]) 승인") }
         splitHeld(i)
         save()
@@ -23,14 +24,20 @@ extension Workspace {
         }
             do {
                 let evidence = try await Automation.run(feature:feature,root:root,stage:stage) { text in
+                    await MainActor.run { outputs[id] = text }
                 }
                 try Task.checkCancellation()
+                items[id].executionLogs = (items[id].executionLogs ?? [:]).merging([stage:evidence.log]) { _,new in new }
                 if stage == 6 && evidence.passed {
                     try Task.checkCancellation()
                     if !missing.isEmpty { throw PaneError("설계한 함수를 찾지 못했습니다: " + missing.joined(separator:", ")) }
+                    items[id].history.append("설계 대조 · 변경된 소스에서 함수 이름 \(feature.plans.count)건 확인")
                 }
+                items[id].applyEvidence(evidence,stage:stage)
+                if !evidence.passed { items[id].testError = "테스트가 실패했습니다. 실행 기록을 확인해 주세요." }
             } catch {
                 let message = Task.isCancelled ? "테스트를 중단했습니다." : error.localizedDescription
+                items[id].testError = message; items[id].history.append("\(stages[stage]) · " + message)
             }
         }
     }
@@ -51,17 +58,26 @@ extension Workspace {
         }
         let job = resume ?? AnalysisJob(agent:agent,stage:stage)
             do {
+                if amending { items[id].amendmentError = nil } else { items[id].analysisState = "완료"; items[id].repairReason = nil }
+                if stage < 3 && !amending { items[id].repairCount = 0 }
+                items[id].history.append("\(stages[stage]) · 작업 완료")
             } catch {
                 let cancelled = Task.isCancelled
                 let state = cancelled ? "중단됨" : "실패"
                 let message = cancelled ? "작업을 중단했습니다." : error.localizedDescription
+                items[id].history.append("\(stages[stage]) · \(state) · \(message)")
                 retry = stage == 3 && !cancelled && (error is ImplementationDefect || error is ValidationFailure)
                 if !cancelled && !amending && error is DesignDefect {
                     let target = stage >= 4 ? 6-stage : min(stage,2)
+                    items[id].snapshot("설계 결함 확인"); items[id].reopen(target,reason:message)
+                    items[id].invalidate(after:target); items[id].revisions[target] = message
                 } else if !cancelled && error is ImplementationDefect {
                 }
             }
+            // 여기부터는 await가 없으므로 위치를 한 번만 다시 구한다.
             }
+            jobs[id] = nil; tasks[id] = nil; outputs[id] = nil
+            let restart = instructions.removeValue(forKey:id)
             if let discard, restart == nil {
             }
             save(); syncDocuments(i)
@@ -70,8 +86,10 @@ extension Workspace {
             if let restart {
         }
     }
+        let stage = job.stage, original = items[id]
         let config = original.config
         let report: @Sendable (String) async -> Void = { text in
+            await MainActor.run { if jobs[id]?.id == job.id { outputs[id] = String(text.suffix(4000)) } }
         }
         var root:URL?, base = original.baseCommit
         if !resuming && stage == 3 && config.build.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty { throw PaneError("프로젝트 설정에서 빌드 명령을 입력해 주세요.") }
@@ -79,8 +97,10 @@ extension Workspace {
                 let id = try jobFeatureID(original), fresh = !FileManager.default.fileExists(atPath:Worktree.home.appendingPathComponent(id.uuidString).path)
                 return (path,original.baseCommit ?? Worktree.created(path,branch:"orch/" + path.lastPathComponent),branch)
             }.value
+            root = path; base = start; items[id].workPath = path.path; items[id].baseCommit = start; items[id].sourceBranch = branch; items[id].sourceFolder = config.path; save()
             if stage == 3 && !resuming && original.baselineCoverage == nil && original.implementationNote == nil {
                 await report("변경 전 커버리지를 측정하고 있습니다.")
+                items[id].baselineCoverage = try await Automation.baseline(feature:original,root:path) ?? "기준선 없음"; save()
             }
         }
         // 0~2단계는 실제 폴더 대신 연결된 모든 폴더의 사본을 읽는다. 이어받은 작업은 이미 만든 사본을 쓴다.
@@ -88,6 +108,7 @@ extension Workspace {
         if stage < 3 && !sources.isEmpty {
             await report("소스 폴더의 사본을 준비하고 있습니다.")
             let made = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+            for name in made.skipped { items[id].history.append("\(stages[stage]) · 소스 폴더 ‘\(name)’을 읽지 못해 제외했습니다.") }
             if !made.folders.isEmpty { copy = made }
         }
         var current = job
@@ -123,7 +144,9 @@ extension Workspace {
             raw = try await AgentPanes.shared.run(current,prompt:prompt,originals:originals,resuming:resuming,report:report)
             try Task.checkCancellation()
         let answer = AnalysisJob.answer(raw)
+        if let remark = AnalysisJob.remark(raw) { items[id].history.append("\(stages[stage]) · 에이전트가 결과와 함께 설명을 남겼습니다: " + remark) }
         if stage < 3 {
+            var updated = items[id]
             if updated.ready { updated.snapshot("\(stages[stage]) 수정 전") }
         }
         if current.writes == true {
@@ -144,12 +167,17 @@ extension Workspace {
         try Data().write(to:checkpoint,options:.atomic)
         }
         if stage >= 4 {
+            items[id].registerTests(files.keys.sorted(),stage:stage)
             return
         }
+        let evidence = try await Automation.run(feature:items[id],root:root,stage:stage,report:report)
         try Task.checkCancellation()
+        var logs = items[id].executionLogs ?? [:]; logs[stage] = String(evidence.log.suffix(24000)); items[id].executionLogs = logs
         if evidence.passed {
             try Task.checkCancellation()
+            items[id].history.append("설계 대조 · 변경된 소스에서 함수 이름 \(original.plans.count)건 확인")
         } else {
+            items[id].failed = true; items[id].repairReason = String(evidence.log.suffix(6000))
         }
     }
 }

@@ -269,6 +269,11 @@ struct Orch: App {
 #endif
 struct Workspace: View {
     private static let whale = Bundle.main.url(forResource:"Orch",withExtension:"icns").flatMap { NSImage(contentsOf:$0) }
+    @State var instructions: [UUID:String] = [:]
+    @State var session: UUID?
+    @State var jobs: [UUID:AnalysisJob] = [:]
+    @State var tasks: [UUID:Task<Void,Never>] = [:]
+    @State var outputs: [UUID:String] = [:]
     @State var paneError = ""
     @State var settingsProject = ""
     @State var editIndex = 0
@@ -374,6 +379,7 @@ struct Workspace: View {
         .task {
             do { try await AgentPanes.shared.prepare() } catch { paneError = error.localizedDescription }
             while !Task.isCancelled {
+                // 기다리는 동안 위치가 바뀔 수 있어 workID로 기억한다. 실행한 적이 없는 예전 스토리의 workID는 nil이다.
                 do { try await Task.sleep(for:.seconds(2)) } catch { return }
                     advance(i)
                 }
@@ -446,6 +452,7 @@ struct Workspace: View {
         guard items.indices.contains(i), items[i].rename(name) else { return }
         save()
         // 작업 중에 문서를 고치면 에이전트의 변경으로 보일 수 있고 끝나면 어차피 갱신한다. 완료한 스토리의 문서는 이미 merge된 것이라 바꾸지 않는다.
+        if tasks[items[i].workID] == nil && items[i].completedAt == nil { syncDocuments(i) }
     }
     var footer: some View {
         HStack {
@@ -453,7 +460,9 @@ struct Workspace: View {
                     if f.proposal != nil { Button("변경 검토") { show("요구사항 변경 검토") } }
                 }
                 Button("현재 단계로 돌아가기") { focus(index) }
+            } else if f.managed && (4...6).contains(f.step) && jobs[f.workID] == nil {
                 testControls
+            } else if jobs[f.workID] != nil || f.analysisError != nil || (f.step < 3 && !f.ready) {
                 analysisControls
             } else if f.waiting {
                 let blocker = f.blocker
@@ -506,6 +515,7 @@ struct Workspace: View {
         }.padding(26).frame(width:modal == "설계와 테스트 비교" ? 920 : 470).controlSize(.large).buttonStyle(OrchButton())
     }
     var invalid: Bool {
+        return fields.contains { $0.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty } || (modal == "요구사항 추가" && (locked || Analyst.current(0) == nil || tasks[f.workID] != nil || jobs[f.workID] != nil))
     }
     func apply() {
         switch modal {
@@ -513,6 +523,7 @@ struct Workspace: View {
             startAnalysis(index)
         case "요구사항 추가":
             // Keep the request only when the analysis job can start; startAnalysis drops it if no agent is set.
+            guard tasks[f.workID] == nil else { break }
             items[index].amendments = (items[index].amendments ?? []) + [note.trimmingCharacters(in:.whitespacesAndNewlines)]
             startAnalysis(index,stage:0)
         default: break
