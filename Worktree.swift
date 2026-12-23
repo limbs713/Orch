@@ -73,6 +73,11 @@ struct ProjectConfig: Codable {
                 for (from,to) in moved where !folders.contains(where:{ $0.path == to }) {
                     rename(from,to:to); var item = folder(to)
                     guard item.path == to else { continue }
+                    if item.analyzedCommit.flatMap({ try? Worktree.git(URL(fileURLWithPath:to),["cat-file","-e",$0 + "^{commit}"]) }) == nil {
+                        // 같은 저장소인지 확인하지 못하면 이전 원격 프로젝트의 리뷰에 답하거나 이전 대상 브랜치로 완료를 판단하지 않도록 대상 브랜치와 프로젝트 지정을 비운다.
+                        item.repository = nil
+                        // 다른 저장소의 문서이므로 함께 찾은 명령과 기술 요약도 비운다. 직접 입력한 값은 남는다.
+                        if item.document != nil { item.document = nil; item.analyzedCommit = nil; item.analyzedAt = nil; item.applyDefaults(nil); stale.append(to) }
                     }
                     item.askAgain(); set(item)   // 이름이 같아도 다른 저장소일 수 있다.
                 }
@@ -1289,6 +1294,8 @@ enum Worktree {
         try git(target.appendingPathComponent("web"),"worktree","add","-q",target.path + "/old")
         let new = g.config.connect(target.path), moved2 = ["web","app"].map { target.path + "/" + $0 }
         precondition(g.config.folders.map(\.path) == moved2 + [g.root.path + "/old",target.path + "/fresh"] && new == [target.path + "/fresh"] && g.config.parent == target.path && g.config.excluded == [target.path + "/api"],"옮긴 상위 폴더의 저장소가 다릅니다: \(g.config.folders.map(\.path)) \(g.config.excluded ?? [])")
+        // 분석한 커밋을 몰라서 같은 저장소인지 확인할 수 없으면 명령은 남기고 저장소 연동 설정만 비운다
+        precondition(g.config.folder(moved2[1]).build == "make" && saved.folder(g.root.path + "/app").repository?.target == "dev" && g.config.folder(moved2[1]).repository == nil && g.config.folder(moved2[1]).detected?.summary == "Go","확인하지 못한 저장소의 연동 설정이 남아 있습니다: \(g.config.folder(moved2[1]))")
         // 이름이 같아도 다른 저장소일 수 있으므로 이어받은 명령은 다시 확인받는다. 다시 분석해도 확인한 것이 되지 않는다
         var inherited = g.config.folder(moved2[1]); let asked = inherited.unconfirmedCommands.map(\.command)
         inherited.applyDetected(ProjectDefaults(unit:"make test")); let askedAgain = inherited.unconfirmedCommands.map(\.command)
@@ -1301,13 +1308,17 @@ enum Worktree {
         for (story,after) in [(g.items[1],g.config.folders.map(\.path)),(g.items[0],[present.path + "/app"])] {
             items = [story]; items.moveProject(project,to:project,folder:saved.path,next:after[0],before:saved.folders.map(\.path),after:after); precondition(items[0].sourceFolder == g.root.path + "/app" && items[0].history == story.history,"이름만 같은 저장소로 옮겼습니다: \(items[0].sourceFolder ?? "")")
         }
+        // 옮긴 상위 폴더에 이름만 같은 다른 저장소가 있거나 분석한 커밋을 모르면 문서, 자동으로 찾은 값, 저장소 연동 설정을 비우고 다시 분석한다. 실제로 옮긴 저장소의 값은 그대로이다
         var k = try group("documents"); try repository(k.root.appendingPathComponent("api")); _ = k.config.connect(k.root.path)
         k.config.folders = k.config.folders.map { var item = $0; item.document = "문서"; item.analyzedCommit = item.path.hasSuffix("/api") ? nil : Worktree.head(item.path); item.analyzedAt = Date(timeIntervalSince1970:1)
+            item.repository = RepositoryLink(project:"lib/" + (item.path as NSString).lastPathComponent,target:"dev"); item.build = "make"; item.unit = "typed test"; item.integration = "newman run"; item.baseURL = "http://localhost:1"; item.detected = ProjectDefaults(build:"make",unit:"make test",baseURL:"http://localhost:1",summary:"Go"); return item }
         let stored = k.config, commit = stored.analyzedCommit, there = place.appendingPathComponent("documents-moved"), replaced = there.appendingPathComponent("web"); try fm.moveItem(at:k.root,to:there); try fm.removeItem(at:replaced); try write(replaced,["b.txt":"b\n"]); try repository(replaced)
         let stale = k.config.restore(k.config.connect(there.path),from:stored), documents = k.config.folders.map { [$0.document,$0.analyzedCommit,$0.analyzedAt?.description].compactMap { $0 }.count }
         precondition(names(k.config) == ["app","web","api"] && documents == [3,0,0] && k.config.document == "문서" && commit != nil && k.config.analyzedCommit == commit && stale == ["api","web"].map { there.path + "/" + $0 },"다른 저장소의 문서를 물려받았습니다: \(documents) \(stale)")
+        precondition(k.config.build == "make" && k.config.unit == "typed test" && k.config.baseURL == "http://localhost:1" && k.config.detected?.summary == "Go" && k.config.unconfirmed == ["make","newman run","typed test"] && k.config.repository == RepositoryLink(project:"lib/app",target:"dev") && k.config.connect(there.path).isEmpty,"실제로 옮긴 저장소의 설정을 바꿨습니다: \(k.config)")
         // 직접 입력한 명령은 남아서 계속 확인받고, 분석이 끝나면 새 저장소에서 찾은 명령을 확인 전으로 채운다
         for path in stale {
+            var other = k.config.folder(path); precondition(stored.folders.allSatisfy { $0.repository?.target == "dev" } && other.repository == nil && other.build.isEmpty && other.baseURL.isEmpty && other.detected == nil && other.unit == "typed test" && other.integration == "newman run" && other.unconfirmed == ["newman run","typed test"],"다른 저장소의 값이 남아 있습니다: \(other)")
             other.apply(RepositoryAnalysis(defaults:ProjectDefaults(build:"cargo build",unit:"cargo test",baseURL:"http://localhost:2",summary:"Rust"),document:"새 문서"),renew:false)
             precondition(other.build == "cargo build" && other.unit == "typed test" && other.baseURL == "http://localhost:2" && other.detected?.summary == "Rust" && other.document == "새 문서" && other.unconfirmedCommands.map(\.command) == ["cargo build","typed test","newman run"],"새 저장소의 분석 결과를 반영하지 않았습니다: \(other)")
         }
