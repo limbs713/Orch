@@ -54,3 +54,187 @@ extension Workspace {
         return AnalysisJob.answer(raw)
     }
 }
+
+/// 태스크를 나누기 전의 안내. 저장소 하나의 분석이 끝날 때마다 문구를 바꾸려고 대기열을 지켜본다.
+private struct AnalysisWait: View {
+    @ObservedObject private var queue = AnalysisQueue.shared
+    let analyzing:() -> [String], start:() -> Void
+    var body: some View {
+        let paths = analyzing(), names = paths.map { "‘\(folderTitle($0,in:paths))’" }.joined(separator:", ")
+        HStack(spacing:12) {
+            ProgressView().progressViewStyle(OrchSpinner())
+            Text(paths.isEmpty ? "곧 태스크를 나눕니다." : names + " 저장소를 분석하고 있습니다. 끝나면 태스크를 나눕니다.").lineSpacing(3).fixedSize(horizontal:false,vertical:true)
+            Spacer(minLength:0)
+            if !paths.isEmpty { Button("기다리지 않고 나누기",action:start).buttonStyle(OrchButton()).fixedSize() }
+        }
+    }
+}
+
+extension Workspace {
+
+    // MARK: 사이드바
+    /// 스토리 줄과 그 아래의 태스크 줄. 태스크가 없으면 펼칠 것이 없으므로 기존 스토리와 같은 한 줄이다.
+    func storyGroup(_ story:Story,_ line:StoryLine) -> some View {
+        let key = line.key, single = line.items.isEmpty, open = !single && isOpen(folders,story.project,story.id,line.folder)
+        let (state,note) = story.state(line.items.map(workState),busy:tasks[story.id] != nil)
+        return VStack(alignment:.leading,spacing:2) {
+            HStack(spacing:0) {
+                if !single {
+                    Button { withAnimation(.easeOut(duration:0.15)) { folders[story.project,default:[:]][story.id.uuidString] = !open } } label: {
+                        Image(systemName:open ? "chevron.down" : "chevron.right").font(.system(size:9,weight:.semibold)).frame(width:18,height:33).contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityLabel("\(story.title)의 태스크").accessibilityValue(open ? "펼침" : "접힘")
+                }
+                if renaming == key {
+                    HStack { StoryDot(state:state); RenameField("스토리 이름",text:story.title) { name in renaming = nil; if let name { renameStory(story.id,name) } } }
+                        .padding(.leading,single ? 9 : 0).padding(.trailing,3).padding(.vertical,3)
+                } else {
+                    Button { focus(index,story:story.id) } label: {
+                        HStack { StoryDot(state:state); Text(story.title).lineLimit(1); Spacer(minLength:0) }
+                            .padding(.leading,single ? 9 : 0).padding(.trailing,9).padding(.vertical,9).contentShape(Rectangle())
+                    }.buttonStyle(.plain).help(story.title + "\n" + note).accessibilityLabel("\(story.title), \(note)")
+                    if hovered == key {
+                            .help("이름 수정").accessibilityLabel("\(story.title) 이름 수정")
+                    }
+                }
+            }.background(openStory == story.id ? purple.opacity(0.11) : .clear,in:RoundedRectangle(cornerRadius:7))
+                .onHover { hovered = $0 ? key : hovered == key ? nil : hovered }
+            if open {
+                VStack(alignment:.leading,spacing:1) { ForEach(line.items,id:\.self) { storyRow($0) } }
+                    .padding(.leading,10).overlay(alignment:.leading) { Rectangle().fill(ink.opacity(0.12)).frame(width:1).padding(.leading,6) }
+            }
+        }
+    }
+    /// 스토리의 이름을 바꾼다. 태스크의 문서를 다시 쓰는 조건은 rename과 같다.
+    func renameStory(_ id:UUID,_ text:String) {
+        let name = text.trimmingCharacters(in:.whitespacesAndNewlines), own = items.indices.filter { items[$0].part?.story == id }
+        guard let story = stories[id], !name.isEmpty, name != story.title else { return }
+        stories[id]?.title = name
+        for i in own { items[i].renameStory(name) }
+        save()
+        for i in own where tasks[items[i].workID] == nil && items[i].completedAt == nil { syncDocuments(i) }
+    }
+
+    // MARK: 스토리 화면
+    func storyScreen(_ story:Story) -> some View {
+        VStack(spacing:0) {
+            HStack {
+                Text(story.project).foregroundStyle(.secondary); Text("/").foregroundStyle(.tertiary); Text(story.title).bold().lineLimit(1).help(story.title); Spacer()
+                Button { show("설정") } label: { Label("설정",systemImage:"gearshape") }
+            }.padding(.horizontal,26).frame(height:54)
+            Divider()
+            ScrollView { storyDetails(story).padding(26) }.id(story.id)
+        }.background(Color.white)
+            // 설정 창에서 저장소를 바꾸거나 나누기가 끝나면 다시 읽는다.
+            .task(id:[story.id.uuidString,story.project,modal,"\(jobs[story.id] == nil)"]) { storyFolders = ProjectConfig.load(story.project).folders.map(\.path) }
+    }
+    func storyDetails(_ story:Story) -> some View {
+        return VStack(alignment:.leading,spacing:18) {
+            VStack(alignment:.leading,spacing:8) {
+                HStack(alignment:.firstTextBaseline,spacing:16) {
+                    Text(story.title).font(.system(size:25,weight:.bold)).lineLimit(2).textSelection(.enabled).help(story.title); Spacer(minLength:0)
+                    if let url = story.source { Link("원본 티켓 ↗",destination:url).fixedSize() }
+                }
+                if let goal = story.split?.summary, !goal.isEmpty { Text(goal).lineSpacing(4).textSelection(.enabled) }
+            }
+            splitStatus(story,empty:cards.isEmpty)
+            }
+            if !cards.isEmpty {
+                VStack(alignment:.leading,spacing:12) {
+                    Text("태스크 \(cards.count)개 · " + cards.map(workState).counts).font(.headline)
+                }
+            }
+            VStack(alignment:.leading,spacing:14) {
+                        VStack(alignment:.leading,spacing:10) {
+                                VStack(alignment:.leading,spacing:3) { Text(folderTitle(item.folder,in:storyFolders)).bold().help(item.folder); Text(item.reason).lineSpacing(3) }
+                            }
+                        }.textSelection(.enabled)
+                    }
+                }
+                if !rest.isEmpty {
+                    DisclosureGroup {
+                        VStack(alignment:.leading,spacing:8) {
+                            Text("태스크가 없고, 변경이 필요 없다는 결과도 없는 저장소입니다. 고쳐야 할 내용이 있는지 확인해 주세요.").foregroundStyle(.secondary)
+                            ForEach(rest,id:\.self) { Text(folderTitle($0,in:storyFolders)).bold().help($0) }
+                        }
+                    } label: { Text("확인하지 못한 저장소 \(rest.count)개").foregroundStyle(amber) }
+                }
+                DisclosureGroup("원문") { Text(verbatim:story.spec).lineSpacing(5).textSelection(.enabled) }
+                DisclosureGroup("이력과 사용량") {
+                    VStack(alignment:.leading,spacing:12) {
+                        usageView(story.usage ?? [],work:"태스크 나누기")
+                        ForEach(Array(story.history.enumerated().reversed()),id:\.offset) { _,text in
+                            HStack(alignment:.firstTextBaseline,spacing:10) { Image(systemName:"clock").foregroundStyle(purple); Text(verbatim:text).lineSpacing(3).textSelection(.enabled) }
+                        }
+                    }
+                }
+            }.disclosureGroupStyle(OrchDisclosure())
+        }.frame(maxWidth:.infinity,alignment:.leading)
+    }
+    /// 태스크를 나누는 상태. 다 나눴으면 아무것도 보여 주지 않는다.
+    @ViewBuilder private func splitStatus(_ story:Story,empty:Bool) -> some View {
+        Group {
+            if let job = jobs[story.id] {
+                HStack(alignment:.top,spacing:12) {
+                    ProgressView().progressViewStyle(OrchSpinner())
+                    VStack(alignment:.leading,spacing:6) {
+                        if !queued {
+                        }
+                        Group { if queued { Text(job.agent.summary) } else { elapsedTime(job,prefix:job.agent.summary + " · ") } }.font(.callout).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength:0)
+                }
+            } else if let error = story.splitError {
+                HStack(alignment:.top,spacing:12) {
+                    Image(systemName:"exclamationmark.circle").foregroundStyle(.red)
+                    VStack(alignment:.leading,spacing:6) {
+                        Text(verbatim:error).lineSpacing(3).fixedSize(horizontal:false,vertical:true).textSelection(.enabled)
+                    }
+                    Spacer(minLength:0)
+                }
+            } else if story.unsplit(in:items) {
+                AnalysisWait(analyzing:{ analyzing(story.project) }) { startSplit(story.id,now:true) }
+        }.padding(16).frame(maxWidth:.infinity,alignment:.leading).background(mist,in:RoundedRectangle(cornerRadius:12)).panel()
+    }
+        let made = part?.provides ?? []
+        let used: [String] = (part?.needs ?? []).map { need in
+            let name = items.first { $0.workID == need.workID }?.title
+            return "\(name ?? "삭제된 태스크") · \(need.api)"
+        }
+        return VStack(alignment:.leading,spacing:12) {
+            HStack(spacing:10) {
+                StoryDot(state:state)
+                Text(f.title).font(.headline).lineLimit(1).truncationMode(.middle).help(f.sourceFolder ?? f.title)
+                Spacer(minLength:12)
+                Text(stage).foregroundStyle(.secondary).lineLimit(1).layoutPriority(1)
+                Button("열기") { focus(i) }.buttonStyle(OrchButton(small:true)).accessibilityLabel("\(f.title) 열기")
+            }
+            if let lines = part?.quotes, !lines.isEmpty { DisclosureGroup("맡은 원문 \(lines.count)곳") { quotes(lines,purple) }.disclosureGroupStyle(OrchDisclosure()) }
+            if !made.isEmpty { apis("만드는 API",made) }
+            if !used.isEmpty { apis("사용하는 API",used) }
+                HStack(spacing:12) {
+                    Text(waitNotice(f)).lineSpacing(3).fixedSize(horizontal:false,vertical:true); Spacer(minLength:0)
+                    if !items.awaited(by:f).isEmpty { Button("기다리지 않고 진행") { proceed(i) }.buttonStyle(OrchButton(small:true)).disabled(locked).fixedSize() }
+                }.padding(12).background(mist,in:RoundedRectangle(cornerRadius:9))
+            }
+        }.padding(16).frame(maxWidth:.infinity,alignment:.leading).panel()
+    }
+    private func apis(_ name:String,_ list:[String]) -> some View {
+        HStack(alignment:.firstTextBaseline,spacing:12) {
+            Text(name).foregroundStyle(.secondary).frame(width:80,alignment:.leading)
+            VStack(alignment:.leading,spacing:4) { ForEach(list.indices,id:\.self) { Text(verbatim:list[$0]).textSelection(.enabled) } }
+        }
+    }
+    /// 원문에서 인용한 구절
+    private func quotes(_ lines:[String],_ color:Color) -> some View {
+        VStack(alignment:.leading,spacing:8) { ForEach(lines.indices,id:\.self) { Text(verbatim:lines[$0]).lineSpacing(3).textSelection(.enabled) } }
+            .padding(.leading,12).overlay(alignment:.leading) { Rectangle().fill(color.opacity(0.35)).frame(width:2) }
+    }
+    /// API 대기인 태스크가 무엇을 기다리는지 알리는 문구
+    func waitNotice(_ f:Feature) -> String {
+        let others = items.awaited(by:f)
+        if others.isEmpty { return f.proposal == nil ? "곧 API 설계를 시작합니다." : "요구사항 변경을 검토하면 API 설계를 시작합니다." }
+    }
+    /// 기다리던 API 설계를 기다리지 않고 시작한다. 검토할 요구사항 변경이 있으면 검토를 마친 뒤에 2초 반복이 시작한다.
+    func proceed(_ i:Int) {
+    }
+}

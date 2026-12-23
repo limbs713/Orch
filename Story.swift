@@ -71,6 +71,43 @@ extension [Story] {
         return all
     }
 }
+/// 사이드바의 스토리 한 줄
+struct StoryLine: Equatable {
+    let id: UUID?          // 나눈 스토리는 Story.id, 기존 스토리는 workID. 실행한 적이 없는 스토리에는 없다.
+    let split: Bool        // 태스크로 나누는 스토리인지
+    let project: String, folder: StoryFolder
+    /// 화면에서 줄을 구분하는 값. 기존 스토리는 지금처럼 위치로 구분한다.
+    var key: AnyHashable { if split, let id { AnyHashable(id) } else { AnyHashable(items[0]) } }
+}
+/// 나눈 스토리는 첫 태스크의 자리에 놓고, 아직 태스크가 없는 스토리는 새로 추가한 스토리처럼 맨 뒤에 놓는다.
+func storyLines(_ items:[Feature],_ stories:[Story]) -> [StoryLine] {
+    let known = Set(stories.map(\.id)), own = Dictionary(grouping:items.indices) { i in items[i].part.flatMap { known.contains($0.story) ? $0.story : nil } }
+    let lines = items.indices.compactMap { i -> StoryLine? in
+        // 스토리 정보를 읽지 못했으면 태스크를 각각 한 줄로 보여 준다.
+        guard let id = items[i].part?.story, let all = own[id] else { return StoryLine(id:items[i].workID,split:false,project:items[i].project,folder:items[i].folder,items:[i]) }
+    }
+    return lines + stories.filter { own[$0.id] == nil }.map { StoryLine(id:$0.id,split:true,project:$0.project,folder:.active,items:[]) }
+}
+extension [StoryState] {
+    /// "승인 대기 1 · 작업 중 2"처럼 상태별 개수를 적은 문구
+    var counts: String { Story.order.compactMap { state in let n = count { $0 == state }; return n == 0 ? nil : "\(state.rawValue) \(n)" }.joined(separator:" · ") }
+}
+extension Story {
+    /// 스토리의 동그라미를 정하는 순서. 사용자가 할 일이 있는 상태가 먼저이다.
+    /// 스토리의 상태와 도움말. tasks는 태스크의 상태이고 busy는 태스크를 나누는 중인지를 나타낸다.
+    func state(_ tasks:[StoryState],busy:Bool) -> (dot:StoryState,note:String) {
+        func note(_ text:String) -> String { tasks.isEmpty ? text : text + " · " + tasks.counts }
+        if let first = Self.order.first(where:tasks.contains) { return (first,tasks.counts) }
+        // 나누기 전이면 저절로 시작하므로 사용자가 할 일이 없다. 나눈 뒤에 태스크를 모두 삭제했으면 확인해야 한다.
+        return split == nil ? (.working,"태스크를 나누기 전") : (.attention,"남은 태스크가 없음")
+    }
+    /// 확인하지 못한 저장소. 연결된 저장소 가운데 태스크도 없고 변경이 필요 없다는 결과도 없는 것이다.
+    func unchecked(_ folders:[String],items:[Feature]) -> [String] {
+        guard let split else { return [] }
+        let known = Set(items.filter { $0.part?.story == id }.compactMap(\.sourceFolder) + split.skipped.map(\.folder))
+        return folders.filter { !known.contains($0) }
+    }
+}
 extension Feature {
     /// 스토리의 이름을 바꿀 때 태스크마다 적용한다. rename처럼 Obsidian에 저장한 태스크에는 지금 이름을 남겨 같은 문서를 계속 갱신한다.
     mutating func renameStory(_ name:String) {
@@ -88,6 +125,20 @@ struct SplitFormatError: LocalizedError { let errorDescription: String? }
 extension ProjectConfig {
     /// 태스크를 나누기 전에 분석이 끝나기를 기다릴 저장소의 경로. 분석에 실패했거나 중지했거나 에이전트를 선택하지 않은 저장소는 기다리지 않는다.
     func analyzing(_ state:(String) -> AnalysisQueue.State) -> [String] { folders.map(\.path).filter { state($0).isPending } }
+    /// 새 스토리를 저장소별 태스크로 나눌 때의 안내와 저장소의 이름. 저장소가 0~1개이면 나누지 않으므로 nil이다.
+    var splitNotice: (text:String,names:String)? {
+        let paths = folders.map(\.path)
+        guard paths.count > 1 else { return nil }
+        // 상위 폴더 밖의 저장소도 연결했으면 상위 폴더의 이름만으로는 설명할 수 없다.
+        let place = paths.allSatisfy(inParent) ? "‘\(((parent ?? "") as NSString).lastPathComponent)’ 폴더의" : "연결된"
+        return ("저장소는 에이전트가 정합니다. \(place) 저장소 \(paths.count)개를 읽고, 고쳐야 하는 저장소마다 태스크를 만듭니다.",paths.map { folderTitle($0,in:paths) }.joined(separator:", "))
+    }
+}
+/// 태스크의 제목과 화면에 쓰는 저장소의 이름. 이름이 같은 저장소가 있으면 상위 폴더의 이름도 붙인다.
+func folderTitle(_ path:String,in folders:[String]) -> String {
+    func name(_ path:String) -> String { (path as NSString).lastPathComponent }
+    let last = name(path), same = folders.contains { $0 != path && name($0).lowercased() == last.lowercased() }
+    return same ? name((path as NSString).deletingLastPathComponent) + "/" + last : last
 }
 extension Story {
     /// 나눈 결과도 태스크도 없는지
@@ -164,6 +215,7 @@ extension Story {
             if made.prefix(i).contains(row.folder) { problem("같은 폴더의 태스크가 앞에 있습니다. 폴더 하나에는 태스크를 하나만 만들어야 합니다.") }
             if !present(row.reason) { problem("reason이 비어 있습니다.") }
             if quotes.isEmpty { problem("quotes에 원문과 일치하는 구절이 없습니다.") }
+            return SplitResult.Piece(folder:row.folder,title:folderTitle(row.folder,in:folders),reason:row.reason,quotes:quotes,provides:(row.provides ?? []).filter(present),uses:uses)
         }
         let skipped = (result.skipped ?? []).filter { folders.contains($0.folder) && !made.contains($0.folder) }
         droppedQuotes += (result.excluded?.count ?? 0) - excluded.count
@@ -260,6 +312,19 @@ extension Feature {
     var cited: [String] { (part?.quotes ?? []) + (drafted ?? []).flatMap(\.references) + [nonfunctional,technical,outOfScope].flatMap { $0 ?? [] }.flatMap(\.references) }
 }
 extension [Feature] {
+    /// 스토리 화면에 놓을 태스크의 순서. API를 만드는 태스크가 먼저이고, 사용하는 태스크는 그 API를 만드는 태스크 뒤에 온다. 서로 사용하면 원래 순서를 따른다.
+    func cards(_ story:UUID) -> [Int] {
+        var rest = indices.filter { self[$0].part?.story == story }, sorted = [Int]()
+        func needs(_ i:Int) -> Set<UUID?> { Set((self[i].part?.needs ?? []).map(\.workID)) }
+        let used = rest.reduce(into:Set<UUID?>()) { $0.formUnion(needs($1)) }
+        func makes(_ i:Int) -> Bool { used.contains(self[i].workID) || self[i].part?.provides?.isEmpty == false }
+        while !rest.isEmpty {
+            let left = Set(rest.map { self[$0].workID }), free = rest.filter { needs($0).isDisjoint(with:left) }
+            let next = free.first(where:makes) ?? free.first ?? rest.first(where:makes) ?? rest[0]
+            sorted.append(next); rest.removeAll { $0 == next }
+        }
+        return sorted
+    }
     /// API 설계를 기다려야 하는 태스크. 삭제된 태스크, 기다리지 않기로 한 태스크, API가 승인된 태스크는 빠진다.
     func awaited(by f:Feature) -> [Feature] {
     }
@@ -825,6 +890,66 @@ import SwiftUI
         f.drafted = (0..<count).map { Requirement("요구 \($0)","내용 \($0)",references:[api],Scenario("a","b","c")) }
         f.part = StoryPart(story:story,storyTitle:"희망 도서",quotes:[api],provides:provides,needs:uses.map { Need(workID:$0.workID!,api:$0.title + " 조회 API") })
         f.designLevel = 0; f.advance(); precondition(f.step == 1 && !f.ready && !f.held); return f
+    }
+    static func checkLines() {
+        var a = story(), b = story(), new = story(), next = story(); a.title = "A"; b.title = "B"; new.title = "새"; next.title = "다음"; b.project = "Q"; next.project = "Q"
+        func piece(_ s:Story,done:Bool = false) -> Feature { var f = Feature.samples[3]; f.project = s.project; f.workID = UUID(); f.part = StoryPart(story:s.id,storyTitle:s.title,quotes:[]); if done { f.complete() }; return f }
+        var plain = Feature.samples[3], ended = Feature.samples[2]; plain.project = "P"; plain.workID = UUID(); ended.project = "Q"; ended.completedAt = Date()
+        // 나눈 스토리는 첫 태스크의 자리에 한 줄로 놓이고, 태스크가 없는 스토리는 맨 뒤에 놓인다. 태스크는 세지 않는다.
+        var items = [plain,piece(a),ended,piece(b,done:true),piece(a,done:true),piece(b,done:true)]; let stories = [new,b,a,next]
+        var lines = storyLines(items,stories)
+        precondition(lines.map(\.items) == [[0],[1,4],[2],[3,5],[],[]] && lines.map(\.id) == [plain.workID,a.id,nil,b.id,new.id,next.id] && lines.map(\.split) == [false,true,false,true,true,true])
+        precondition(lines.map(\.project) == ["P","P","Q","Q","P","Q"] && lines.map(\.folder) == [.active,.active,.done,.done,.active,.active])
+        func count(_ project:String,_ folder:StoryFolder) -> Int { lines.count { $0.project == project && $0.folder == folder } }
+        precondition(count("P",.active) == 3 && count("P",.done) == 0 && count("Q",.active) == 1 && count("Q",.done) == 2)
+        precondition(lines.map(\.key) == [AnyHashable(0),AnyHashable(a.id),AnyHashable(2),AnyHashable(b.id),AnyHashable(new.id),AnyHashable(next.id)])
+        // 기존 스토리만 있으면 스토리마다 한 줄이고 순서와 위치가 같다.
+        let olds = storyLines(Feature.samples,[]); precondition(olds.map(\.items) == Feature.samples.indices.map { [$0] } && olds.map(\.folder) == Feature.samples.map(\.folder) && olds.allSatisfy { !$0.split })
+        // 스토리 정보를 읽지 못했으면 태스크를 각각 한 줄로 보여 준다.
+        precondition(storyLines(items,[]).map(\.items) == items.indices.map { [$0] })
+
+        // 태스크 하나가 완료되어도 스토리의 위치는 같고, 마지막 태스크가 완료되거나 되돌아가면 그 스토리만 옮겨진다.
+        func change(_ edit:() -> Void) -> [Int] { let old = lines; edit(); lines = storyLines(items,stories); return relocated(old,lines) }
+        precondition(change { items[1].complete() } == [1] && lines[1].folder == .done && change { items[4].reactivate() } == [1] && change { items[1].reactivate() } == [])
+        // 태스크를 추가하거나 삭제하면 스토리의 자리가 바뀔 수 있지만 옮겨진 것은 아니다. 새 스토리의 첫 태스크가 생길 때도 같다.
+        precondition(change { items.append(piece(new)) } == [] && lines[4].id == new.id && change { items.remove(at:1) } == [] && lines.map(\.items) == [[0],[1],[2,4],[3],[5],[]])
+        // 태스크를 모두 삭제한 완료 스토리는 진행 중으로 돌아간다. 삭제와 추가가 함께 일어나 줄의 수가 같으면 추가한 스토리만 찾는다.
+        precondition(change { items.removeAll { $0.part?.story == b.id } } == [4] && lines[4].id == b.id && lines[4].folder == .active)
+        let more = story(), after = storyLines(Array(items.dropFirst()),stories + [more]); precondition(after.count == lines.count && relocated(lines,after).map { after[$0].id } == [more.id])
+
+        // 동그라미는 할 일이 있는 상태가 먼저이다. 어떤 순서로 섞여 있어도 앞의 상태를 쓴다.
+        for i in order.indices { precondition(s.state(order[i...].reversed(),busy:false).dot == order[i] && s.state(Array(order[i...]) + [order[i]],busy:false).dot == order[i]) }
+        precondition(s.state([.done,.working,.waiting,.working],busy:false) == (.waiting,"승인 대기 1 · 작업 중 2 · 완료 1"))
+        precondition(s.state([.attention],busy:true) == (.working,"태스크를 나누는 중 · 확인 필요 1") && s.state([],busy:false) == (.attention,"남은 태스크가 없음"))
+        s.splitError = "실패"; precondition(s.state([.working],busy:false) == (.attention,"태스크를 나누지 못함 · 작업 중 1") && s.state([],busy:true) == (.working,"태스크를 나누는 중"))
+        precondition(story().state([],busy:false) == (.working,"태스크를 나누기 전"))
+
+        // 완료한 스토리는 접고 진행 중인 스토리는 펼친다. 직접 접거나 펼친 상태는 스토리마다 남는다.
+        precondition(isOpen([:],"P",a.id,.active) && !isOpen([:],"P",a.id,.done) && !isOpen(["P":[a.id.uuidString:false]],"P",a.id,.active) && isOpen(["P":[a.id.uuidString:false]],"P",b.id,.active))
+    }
+    static func checkCards() {
+        let id = UUID()
+        func names(_ items:[Feature]) -> String { items.cards(id).map { items[$0].title }.joined(separator:" ") }
+        let maker = piece(id,"maker",provides:["신청 API"]), user = piece(id,"user",uses:[maker]), other = piece(id,"other")
+        // API를 만드는 태스크가 먼저 나온다. 나누기 결과에 만드는 API가 빠져 있어도 사용하는 태스크가 있으면 같다.
+        var quiet = maker; quiet.part?.provides = nil
+        for first in [maker,quiet] { precondition(names([other,user,Feature.samples[0],first,piece(UUID(),"남의 것")]) == "maker other user",names([other,user,first])) }
+        // 만들면서 사용하기도 하는 태스크는 그 사이에 나온다. 서로 사용하면 원래 순서이다.
+        let middle = piece(id,"middle",uses:[maker],provides:["중간 API"]), last = piece(id,"last",uses:[middle]); precondition(names([last,middle,other,maker]) == "maker middle last other",names([last,middle,other,maker]))
+        var one = maker, two = middle; one.part?.needs = [Need(workID:two.workID!,api:"API")]; two.part?.provides = nil; precondition(names([one,two]) == "maker middle" && names([two,one]) == "middle maker" && names([last,two,one,other]) == "other middle maker last",names([last,two,one,other]))
+
+        // 태스크도 없고 변경이 필요 없다는 결과도 없는 저장소만 확인하지 못한 저장소이다. 나누기 전에는 아무것도 아니다.
+        var s = story(), items = [Feature](); precondition(s.unchecked(folders,items:[]).isEmpty)
+        _ = s.merge(try! s.readSplit(answer([row(back,[api])],skipped:[["folder":batch,"reason":"집계는 그대로입니다."]]),folders:folders,items:[]),into:&items,running:[])
+        precondition(s.unchecked(folders,items:items) == [front] && s.unchecked(folders + ["/w/new"],items:items) == [front,"/w/new"] && s.unchecked([back,batch],items:items).isEmpty && s.unchecked([],items:items).isEmpty)
+        precondition(s.unchecked(folders,items:[]) == [back,front] && s.unchecked(folders,items:[task(UUID(),"다른 스토리","frontend")]) == [back,front])
+
+        // 새 스토리의 안내는 저장소가 2개 이상일 때만 있다. 이름이 같은 저장소는 태스크의 제목처럼 구분한다.
+        var config = ProjectConfig(); precondition(config.splitNotice == nil); config.add([back]); precondition(config.splitNotice == nil)
+        config.add([front,"/w/old/backend"])
+        precondition(config.splitNotice! == ("저장소는 에이전트가 정합니다. 연결된 저장소 3개를 읽고, 고쳐야 하는 저장소마다 태스크를 만듭니다.","library/backend, frontend, old/backend"))
+        config.parent = "/w/library"; precondition(config.splitNotice!.text.contains(" 연결된 저장소 3개"))
+        config.folders.removeLast(); precondition(config.splitNotice! == ("저장소는 에이전트가 정합니다. ‘library’ 폴더의 저장소 2개를 읽고, 고쳐야 하는 저장소마다 태스크를 만듭니다.","backend, frontend"))
     }
     /// 2초 반복에서 자동으로 승인하는지
     @MainActor static func approves(_ items:[Feature],_ f:Feature) -> Bool {

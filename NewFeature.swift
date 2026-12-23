@@ -10,6 +10,8 @@ struct NewFeature: View {
     let create: (Feature) -> Void
     /// 연결된 소스 폴더가 없을 때의 안내. 설정을 읽어야 하므로 프로젝트 이름이 바뀔 때만 구한다.
     @State private var sourceNotice: String?
+    /// 저장소별 태스크로 나누는 프로젝트의 안내. sourceNotice와 같은 때에 구한다.
+    @State var splitNotice: (text:String,names:String)?
     @State private var gates = savedGates(UserDefaults.standard.array(forKey:gatesKey))
     @State private var fromTicket = false
     @State private var manual = RequirementDraft()
@@ -36,6 +38,13 @@ struct NewFeature: View {
                     Spacer(minLength:0)
                     Button("프로젝트 설정") { openSettings(projectName) }.fixedSize()
                 }.padding(12).background(mist,in:RoundedRectangle(cornerRadius:9))
+            }
+            if let splitNotice {
+                // 저장소의 이름은 고르는 항목처럼 보이지 않게 글자로만 보여 준다.
+                VStack(alignment:.leading,spacing:6) {
+                    Text(splitNotice.text).font(.callout).lineSpacing(3).fixedSize(horizontal:false,vertical:true)
+                    Text(splitNotice.names).font(.caption).foregroundStyle(.secondary).lineLimit(3).fixedSize(horizontal:false,vertical:true).help(splitNotice.names)
+                }.padding(12).frame(maxWidth:.infinity,alignment:.leading).background(mist,in:RoundedRectangle(cornerRadius:9))
             }
             OrchSegment(selection:$fromTicket,options:[(false,"직접 입력"),(true,"티켓 URL")]).accessibilityLabel("요구사항 입력 방식")
             if fromTicket {
@@ -82,10 +91,15 @@ struct NewFeature: View {
             HStack {
                 Text("선택하지 않은 단계는 자동으로 진행됩니다.").font(.callout).foregroundStyle(.secondary)
                 Spacer(); Button("취소") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(Analyst.current() == nil ? "생성" : splitNotice == nil ? "생성 후 분석" : "생성 후 태스크 나누기") { if let result { create(result) } }.buttonStyle(OrchButton(.primary)).disabled(result == nil)
             }
         }.padding(24).frame(width:590).buttonStyle(OrchButton())
         .task(id:projectName) {
             await refreshFolders(projectName)
+            if !Task.isCancelled {
+                let config = ProjectConfig.load(projectName)
+                sourceNotice = projectName.isEmpty ? nil : Feature.sourceNotice(folder:nil,in:config); splitNotice = config.splitNotice
+            }
         }
         .task(id:request) {
             guard let url = request else { return }

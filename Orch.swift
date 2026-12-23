@@ -21,10 +21,22 @@ func isOpen(_ state:FolderState,_ project:String,_ folder:StoryFolder) -> Bool {
 // 프로젝트 자체의 펼침 상태. StoryFolder의 case 이름과 겹치지 않아야 합니다.
 let projectOpenKey = "project"
 func isOpen(_ state:FolderState,_ project:String) -> Bool { state[project]?[projectOpenKey] ?? true }
+// 스토리의 태스크 목록의 펼침 상태. 저장한 값이 없으면 진행 중인 스토리만 펼칩니다.
+func isOpen(_ state:FolderState,_ project:String,_ story:UUID,_ folder:StoryFolder) -> Bool { state[project]?[story.uuidString] ?? (folder == .active) }
 func moving(_ state:FolderState,_ project:String,to name:String?) -> FolderState {
     var state = state; let value = state.removeValue(forKey:project)
     if let name { state[name] = value }
     return state
+}
+// 새로 추가되거나 다른 폴더로 옮겨진 스토리의 new에서의 위치. 추가와 삭제가 함께 일어나도 구분하도록 id로 비교합니다.
+func relocated(_ old:[StoryLine],_ new:[StoryLine]) -> [Int] {
+    new.indices.filter { i in
+        if let same = old.first(where:{ $0.id != nil && $0.id == new[i].id }) { return same.folder != new[i].folder }
+        guard old.indices.contains(i) else { return true }
+        // 실행한 적이 없는 예전 스토리에는 id가 없고 처음 실행할 때 생기므로 위치로 비교합니다. 삭제하면 뒤의 위치가 밀리므로 비교하지 않습니다.
+        guard old[i].id == nil else { return new[i].id != nil }
+        return new.count >= old.count && old[i].folder != new[i].folder
+    }
 }
 func pill(_ str:String,_ color:Color) -> some View {
     Text(str).font(.system(size:11,weight:.semibold)).foregroundStyle(color).padding(.horizontal,9).padding(.vertical,4).background(color.opacity(0.1),in:Capsule())
@@ -179,6 +191,8 @@ struct StoryDot: View {
     }
     var body: some View {
         Group {
+            if state == .held { Circle().strokeBorder(color,lineWidth:1.5) }
+            else if state == .working && !reduceMotion {
                 TimelineView(.animation(minimumInterval:1.0/30)) { context in
                     Circle().fill(color).opacity(0.65 + 0.35 * cos(context.date.timeIntervalSinceReferenceDate / 1.2 * 2 * .pi))
                 }
@@ -271,6 +285,8 @@ struct Orch: App {
 struct Workspace: View {
     private static let whale = Bundle.main.url(forResource:"Orch",withExtension:"icns").flatMap { NSImage(contentsOf:$0) }
     @State var instructions: [UUID:String] = [:]
+    @State var openStory: UUID?   // 열려 있는 스토리 화면. 태스크나 다른 화면을 열면 비운다.
+    @State var storyFolders = [String]()   // 열려 있는 스토리의 프로젝트에 연결된 저장소의 경로
     @State var session: UUID?
     @State var jobs: [UUID:AnalysisJob] = [:]
     @State var tasks: [UUID:Task<Void,Never>] = [:]
@@ -294,10 +310,16 @@ struct Workspace: View {
     @State var note = ""
     @State var stage = DiagramState()
     @State var pair = 0
+    @State var hovered: AnyHashable?   // 사이드바의 줄. 태스크와 기존 스토리는 위치, 나눈 스토리는 id이다.
+    @State var renaming: AnyHashable?
     @State var mergeRun = MergeRun()
     @State var reviews = ReviewStore()
     @State var folders = savedFolders(UserDefaults.standard.object(forKey:foldersKey))
+    var openedStory: Story? { openStory.flatMap { stories[$0] } }
+    /// 태스크나 기존 스토리의 화면을 보고 있는지
+    var showsWork: Bool { !showAgents && openedStory == nil }
     var locked: Bool { !unread.isEmpty }
+    var projects: [String] { (items.map(\.project) + ProjectConfig.names + stories.map(\.project)).reduce(into:[]) { if !$0.contains($1) { $0.append($1) } } }
     func save() { if !locked { store(items,stories) } }
     /// 불러온 내용으로 이어서 시작한다. 잠겨 있으면 작업을 시작할 수 없으므로 잠금을 푼 뒤에 부른다.
     func resume() {
@@ -309,10 +331,12 @@ struct Workspace: View {
             }
         }
     }
+    /// 태스크나 기존 스토리를 연다. story를 넘기면 그 스토리의 화면을 연다. 첫 스토리를 나누는 중이라 태스크가 하나도 없으면 스토리 화면을 연다.
     var body: some View {
         HStack(spacing:0) {
             sidebar.frame(width:224).background(mist)
             Divider()
+            if showAgents { agentBoard } else if let story = openedStory { storyScreen(story) } else if items.isEmpty {
                 VStack(spacing:16) {
                     if projects.isEmpty {
                         Text("첫 프로젝트를 추가해 주세요.").font(.title2.bold())
@@ -325,6 +349,13 @@ struct Workspace: View {
             } else {
             VStack(spacing:0) {
                 HStack {
+                    Text(f.project).foregroundStyle(.secondary); Text("/").foregroundStyle(.tertiary)
+                    if let part = f.part {
+                        Button { focus(index,story:part.story) } label: { Text(part.storyTitle).foregroundStyle(.secondary).lineLimit(1).contentShape(Rectangle()) }
+                            .buttonStyle(.plain).disabled(stories[part.story] == nil).help("\(part.storyTitle) 스토리 보기")
+                        Text("/").foregroundStyle(.tertiary)
+                    }
+                    Text(f.title).bold().lineLimit(1).help(f.title).layoutPriority(f.part == nil ? 0 : 1); Spacer()
                     OrchMenu("작업 기록") {
                         Button("버전 비교") { show("버전 비교") }
                         Button("변경 파일과 Diff") { show("변경 내역") }.disabled(f.workPath == nil)
@@ -368,6 +399,10 @@ struct Workspace: View {
             } else if modal == "실행 기록" { activityView
             } else if modal == "새 스토리" {
                 NewFeature(project:settingsProject.isEmpty ? f.project : settingsProject, number:items.count+1, refreshFolders:{ await refreshFolders($0); AnalysisQueue.shared.add(AnalysisQueue.shared.pending(ProjectConfig.load($0))) }, openSettings:{ settingsProject = $0; show("프로젝트 설정") }) { feature in
+                    if ProjectConfig.load(feature.project).splitNotice == nil { items.append(feature); focus(items.count-1); save(); modal = ""; startAnalysis(index); return }
+                    // 저장소가 2개 이상이면 스토리만 만든다. 나누기는 2초 반복이 시작한다.
+                    let story = Story(project:feature.project,title:feature.title,spec:feature.spec,source:feature.source,gates:feature.gates,isModification:feature.isModification,history:feature.history)
+                    stories.append(story); focus(index,story:story.id); save(); modal = ""
                 }
             } else if modal == "설계 편집" {
                 PlanEditor(plan:f.plans[editIndex],stage:f.step) { updated in
@@ -379,7 +414,17 @@ struct Workspace: View {
             }.buttonStyle(OrchButton())
         }
         .onChange(of:folders) { UserDefaults.standard.set(folders,forKey:foldersKey) }
+        .onChange(of:storyLines(items,stories)) { old,new in
+            let moved = relocated(old,new)
+            if new.count < old.count || moved.contains(where:{ new[$0].key == renaming }) { renaming = nil }   // 삭제로 번호가 밀리거나 고치는 스토리가 다른 폴더로 옮겨지면 편집을 끝냅니다.
             // 자동으로 완료되거나 되돌아간 스토리는 지금 보고 있을 때만 펼칩니다. 직접 옮기는 스토리는 항상 선택된 스토리입니다.
+            for i in moved {
+                let line = new[i], added = line.id.map { id in !old.contains { $0.id == id } } ?? !old.indices.contains(i)
+                let work = openStory == nil && line.items.contains(index)
+                guard added || work || line.split && line.id == openStory else { continue }
+                folders[line.project,default:[:]].merge([projectOpenKey:true,line.folder.rawValue:true]) { $1 }
+                if work && line.split, let id = line.id { folders[line.project]?[id.uuidString] = true }   // 완료한 스토리는 접혀 있어서 보고 있는 태스크가 목록에서 사라진다.
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for:VaultLink.changed)) { _ in vaultLink = VaultLink.saved }
         .onChange(of:completions(items)) { old,new in for (id,date) in new where old[id] != date { archive(id) } }
@@ -429,6 +474,7 @@ struct Workspace: View {
                                 HStack { Label(p,systemImage:"folder").font(.headline).multilineTextAlignment(.leading); Spacer(minLength:0) }.padding(.vertical,7).contentShape(Rectangle())
                             }.buttonStyle(.plain).accessibilityValue(isOpen(folders,p) ? "펼침" : "접힘")
                             Button { settingsProject = p; show("새 스토리") } label: { Image(systemName:"plus") }
+                                .buttonStyle(.plain).disabled(locked).help("\(p)에 새 스토리 추가").accessibilityLabel("\(p)에 새 스토리 추가").keyboardShortcut(p == (openedStory?.project ?? f.project) ? KeyboardShortcut("n") : nil)
                             Button { settingsProject = p; show("프로젝트 설정") } label: { Image(systemName:"gearshape") }
                                 .buttonStyle(.plain).help("\(p) 프로젝트 설정 · 소스 폴더")
                         }
@@ -448,12 +494,14 @@ struct Workspace: View {
         if folder == .documents {
             RelatedDocuments(project:project,settled:modal.isEmpty,saves:vaultSaves[project] ?? 0,expanded:expanded,list:$documents[project],connect:{ show("설정",page:"Obsidian") },configure:{ settingsProject = project; show("프로젝트 설정",page:"관련 문서") })
         } else {
+            let rows = storyLines(items,stories).filter { $0.project == project && $0.folder == folder }
             DisclosureGroup(isExpanded:expanded) {
                 VStack(alignment:.leading,spacing:5) {
                     if rows.isEmpty {
                         Text(folder == .active ? "진행 중인 스토리가 없습니다." : "완료한 스토리가 없습니다.")
                             .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true).padding(.leading,12)
                     }
+                    ForEach(rows,id:\.key) { line in if line.split, let story = line.id.flatMap({ stories[$0] }) { storyGroup(story,line) } else { storyRow(line.items[0]) } }
                 }
             } label: { folderLabel(folder,"\(rows.count)") }.disclosureGroupStyle(OrchDisclosure(indent:8))
         }
@@ -461,14 +509,24 @@ struct Workspace: View {
     func storyRow(_ i:Int) -> some View {
         let name = a.title
         return HStack(spacing:0) {
+            if renaming == key {
                 HStack { StoryDot(state:state); RenameField("스토리 이름",text:a.title) { name in renaming = nil; if let name { rename(i,name) } } }
                     .padding(.leading,9).padding(.trailing,3).padding(.vertical,3)
             } else {
                 Button { focus(i) } label: {
+                    // 저장소의 이름은 뒤쪽이 달라서 가운데를 줄인다.
+                    HStack { StoryDot(state:state); Text(name).font(task ? .system(size:12.5) : nil).lineLimit(1).truncationMode(task ? .middle : .tail); Spacer(minLength:task ? 0 : nil) }
+                        .padding(.horizontal,task ? 7 : 9).padding(.vertical,task ? 6 : 9).contentShape(Rectangle())
+                }.buttonStyle(.plain).help(task ? name + "\n" + note : note).accessibilityLabel("\(name), \(note)")
+                if hovered == key {
+                    if !task {
+                        Button { renaming = key } label: { Image(systemName:"pencil") }.buttonStyle(.plain).padding(.trailing,8)
                             .help("이름 수정").accessibilityLabel("\(a.title) 이름 수정")
                     }
                 }
             }
+        }.background(showsWork && index == i ? purple.opacity(0.11) : .clear,in:RoundedRectangle(cornerRadius:7))
+            .onHover { hovered = $0 ? key : hovered == key ? nil : hovered }
     }
     func rename(_ i:Int,_ name:String) {
         guard items.indices.contains(i), items[i].rename(name) else { return }

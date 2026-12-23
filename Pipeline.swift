@@ -9,6 +9,7 @@ extension Workspace {
         guard !locked, tasks[items[i].workID] == nil, items[i].ready, items[i].blocker == nil else { return }
         if old < 3 && items[i].managed { items[i].snapshot("\(stages[old]) 승인") }
         splitHeld(i)
+        if index == i && showsWork && selected == old { focus(i) }
         save()
         // 테스트가 끝나기 전에 merge된 스토리는 7단계에 도달하면 바로 완료로 옮긴다.
         if items[i].step == 7, let id = items[i].workID { checkMerges(only:[id]) }

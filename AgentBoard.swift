@@ -6,6 +6,7 @@ extension Workspace {
             HStack { Text("실행 기록과 사용량").font(.title2.bold()); Spacer(); Button("닫기") { modal = "" }.buttonStyle(OrchButton()) }
             ScrollView {
                 VStack(alignment:.leading,spacing:12) {
+                    usageView(f.agentUsage ?? [])
                     ForEach((f.executionLogs ?? [:]).keys.sorted(),id:\.self) { stage in
                         DisclosureGroup(stages[stage]) { Text(f.executionLogs?[stage] ?? "").font(.body).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading) }.disclosureGroupStyle(OrchDisclosure())
                     }
@@ -14,6 +15,7 @@ extension Workspace {
             }
         }.padding(24).frame(width:790,height:540)
     }
+    @ViewBuilder func usageView(_ usage:[AgentUsage],work:String? = nil) -> some View {
         if !usage.isEmpty {
             let costs = usage.compactMap(\.cost)
             DisclosureGroup("누적 \(usage.reduce(0) { $0 + $1.input + $1.output })토큰 · " + (costs.isEmpty ? "비용 정보 없음" : String(format:"비용 보고 %d/%d건 · $%.4f",costs.count,usage.count,costs.reduce(0,+)))) {

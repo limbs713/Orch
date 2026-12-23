@@ -884,6 +884,13 @@ extension Feature {
         assert(savedFolders(folderDefaults.object(forKey:foldersKey)) == [:] && savedFolders("손상된 값") == [:])
         folderDefaults.set(folderState,forKey:foldersKey); assert(savedFolders(folderDefaults.object(forKey:foldersKey)) == folderState)
         // 새로 생기거나 폴더가 바뀐 스토리만 펼칠 대상이고, 삭제로 번호가 밀린 스토리는 대상이 아니다
+        let rowIDs = (0..<4).map { _ in UUID() }
+        func lines(_ rows:(Int?,StoryFolder)...) -> [StoryLine] { rows.enumerated().map { StoryLine(id:$1.0.map { rowIDs[$0] },split:false,project:"P",folder:$1.1,items:[$0]) } }
+        assert(relocated(lines((0,.active),(1,.done)),lines((0,.active),(1,.done),(2,.active))) == [2] && relocated(lines((0,.active),(1,.done)),lines((0,.done),(1,.done))) == [0] && relocated(lines((0,.done),(1,.active)),lines((1,.active))) == [] && relocated([],lines((0,.active))) == [0])
+        // 추가와 삭제가 함께 일어나 개수가 같거나 줄어도 새 스토리만 찾는다
+        assert(relocated(lines((0,.done),(1,.active)),lines((1,.active),(2,.active))) == [1] && relocated(lines((0,.done),(1,.active),(2,.done)),lines((2,.done),(3,.active))) == [1] && relocated(lines((0,.done),(1,.active)),lines((1,.done),(2,.active))) == [0,1])
+        // id가 없는 스토리는 위치로 비교하고, 처음 실행해서 id가 생긴 것은 새 스토리로 보지 않는다
+        assert(relocated(lines((nil,.active),(nil,.active)),lines((nil,.active),(nil,.done))) == [1] && relocated(lines((nil,.active),(nil,.done)),lines((nil,.done))) == [] && relocated(lines((nil,.active),(0,.done)),lines((1,.active),(0,.done))) == [] && relocated(lines((nil,.active)),lines((nil,.active),(0,.active))) == [1])
         // 이름 수정: 공백 제거, 빈 이름은 거부, Obsidian에 저장한 스토리는 처음 이름을 기억한다
         var named = draft.feature(project:"테스트",number:20,gates:[false,false,false])!
         let first = named.title, events = named.history.count
