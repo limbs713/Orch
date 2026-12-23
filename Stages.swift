@@ -226,6 +226,7 @@ struct DraftReview: View {
             }.frame(height:390)
             if !kept {
                 let spun = feature.allRequirements.indices.filter { feature.spunOff?.contains(feature.requirementID(at:$0)) == true }.map { "\(feature.requirementID(at:$0)) · \(feature.allRequirements[$0].name)" }
+                Text("별도 \(feature.unit)로 분리한 요구사항(\(spun.joined(separator:", ")))은 위치와 이름을 그대로 두어야 합니다.").foregroundStyle(.red)
             }
         }.padding(24).frame(width:800)
     }

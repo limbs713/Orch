@@ -704,6 +704,7 @@ struct ReviewPanel: View {
             if let board {
                 if let error = board.error { failed(error,board) }
                 if store.notices["\(id)/"] != nil { ReviewNotice(key:"\(id)/",store:store,running:running,check:check) }
+                if board.source == nil { if board.error == nil { Text("이 \(story.unit)의 작업 폴더와 브랜치가 없어 커밋과 리뷰를 확인할 수 없습니다.") } }
                 else if let kind = board.kind { if board.date == nil { commits(board) } else { linked(board,kind) } }
                 else { unlinked(board) }
             } else { ProgressView { Text("리뷰를 확인하고 있습니다.") }.progressViewStyle(OrchSpinner()) }
@@ -712,6 +713,7 @@ struct ReviewPanel: View {
     @ViewBuilder private func linked(_ board:ReviewBoard,_ kind:Integration.Kind) -> some View {
         if story.completedAt != nil { finished } else { tiles(board,kind) }
         ForEach(board.limits,id:\.self) { Text($0).foregroundStyle(amber) }
+        if board.items.isEmpty { if board.error == nil { Text("\(story.unit)에서 만든 커밋이 없습니다. 작업 폴더에서 커밋하고 푸시하면 여기에 리뷰가 표시됩니다.").foregroundStyle(quiet) } }
         else {
             let item = board.items.first { $0.id == store.chosen[id] } ?? board.items[0]
             HStack(alignment:.top,spacing:20) {
@@ -753,6 +755,7 @@ struct ReviewPanel: View {
     }
     private var finished: some View {
         let target = board?.source?.target ?? "", total = story.mergeCheck?.total ?? 0, saved = story.vaultSavedAt != nil && story.vaultSavedAt == story.completedAt
+        let title = story.mergedTip == nil ? "사용자가 완료로 옮긴 \(story.unit)입니다." : (total > 0 ? "커밋 \(total)개가 모두 " : "커밋이 모두 ") + "\(target)에 merge됐습니다."
         let detail = [story.completedAt.map { ReviewText.when($0) + "에 완료로 옮겼습니다." },saved ? "설계 문서는 Obsidian에 저장했습니다." : nil].compactMap { $0 }.joined(separator:" ")
         return banner("checkmark.circle.fill",green,title,detail) { if saved, let folder { SavedDocuments(story:story,folder:folder) } }
     }
@@ -787,6 +790,8 @@ struct ReviewPanel: View {
     }
     private func commits(_ board:ReviewBoard) -> some View {
         VStack(alignment:.leading,spacing:0) {
+            HStack(spacing:8) { Text("\(story.unit)의 커밋"); Text("\(board.items.count)").foregroundStyle(quiet) }.font(.headline).padding(.bottom,6)
+            if board.items.isEmpty { Text("\(story.unit)에서 만든 커밋이 없습니다.").foregroundStyle(quiet) }
             ForEach(board.items) { item in
                 if item.id != board.items.first?.id { Divider() }
                 HStack(spacing:12) {

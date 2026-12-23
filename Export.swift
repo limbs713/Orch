@@ -184,6 +184,7 @@ struct FeatureDocuments {
         let outside = components.filter { $0.kind == "외부 시스템" }
         let external = !outside.isEmpty ? table("외부 시스템|역할|참조|호출 관계", outside.map { c in [c.name,c.role,c.source?.nonEmpty ?? "-",f.architectureData!.links.filter { $0.from == c.name || $0.to == c.name }.map { "\($0.from) → \($0.to) · \($0.action)" }.joined(separator:"\n").nonEmpty ?? "-"] }) : !components.isEmpty && components.allSatisfy { $0.kind != nil } ? "설계에서 확인된 외부 시스템이 없습니다." : "미확인"
         let held = f.allRequirements.indices.filter { !indices.contains($0) }
+        let scope = held.map { [f.requirementID(at:$0) + " " + f.allRequirements[$0].name, f.spunOff?.contains(f.requirementID(at:$0)) == true ? "별도 \(f.unit)로 분리" : "결정 보류"] } + (f.outOfScope ?? []).map { [$0.name,$0.detail] }
         let common = [f.apiCommon?.headers.map { "공통 헤더: \(cell($0))." }, f.apiCommon?.version.map { "버전: \(cell($0))." }].compactMap { $0 }.joined(separator:" ").nonEmpty ?? "공통 헤더와 버전은 미정입니다."
         let quality = table("ID|품질 항목|기준|원문 근거",(f.nonfunctional ?? []).enumerated().map { i,q in ["QA-"+number(i),q.name,q.detail,q.references.joined(separator:"\n")] })
         let pending = f.questions.compactMap { q, _ -> String? in

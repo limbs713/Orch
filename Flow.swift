@@ -81,6 +81,8 @@ struct Feature: Codable {
     var vaultError: String?
     var vaultTitle: String?   // Obsidian에 문서를 쓰기 시작한 이름. 이름을 바꿔도 이 이름의 폴더와 파일을 갱신한다.
     var part: StoryPart?      // 스토리에서 나눈 태스크에만 있다.
+    /// 화면의 문구에서 이 항목을 부르는 말. 둘 다 받침이 없어서 뒤에 오는 조사가 같다.
+    var unit: String { part == nil ? "스토리" : "태스크" }
     var managed: Bool { workID != nil || endpoint.hasPrefix("POST /demo/features/") || hasAnalysis }
     var ready: Bool { !requirements.isEmpty && (!managed || step == 0 || (designLevel ?? 0) >= min(step,2)) }
     var nonfunctional: [QualityRequirement]?
@@ -294,6 +296,7 @@ extension Feature {
             }
         }
         guard keepsSpunOff(result.requirements) else {
+            throw Invalid(errorDescription:"별도 \(unit)로 분리한 요구사항은 그대로 유지해야 합니다. 다시 분석해 주세요.")
         }
         designLevel = 0
         analysisSummary = result.summary
@@ -380,6 +383,7 @@ extension Feature {
         let item = branch(picked.map { rows[$0] },decisions:linked,answers:answers?.filter { a in linked.contains { $0.question == a.key } } ?? [:],number:number,
                           history:"보류 결정: " + decided.joined(separator:", "))
         spunOff = (spunOff ?? []).union(ids)
+        history.append("보류 결정 · \(ids.joined(separator:", "))을 별도 \(unit)로 분리")
         return item
     }
     /// A new feature with its own workID, so it runs in its own work space and branch. Requirements were approved here, so it starts at design unless a question is open.
@@ -464,6 +468,7 @@ extension Feature {
         // A requirement split off after the proposal was made belongs to its own feature now.
         let skipped = rows.indices.filter { proposal.modified[requirementID(at:$0)] != nil && spunOff?.contains(requirementID(at:$0)) == true }
         let changed = rows.indices.filter { proposal.modified[requirementID(at:$0)] != nil && spunOff?.contains(requirementID(at:$0)) != true }
+        for i in skipped { history.append("\(requirementID(at:i))는 별도 \(unit)로 분리되어 수정을 반영하지 않았습니다.") }
         drafted = rows
         let ids = changed.map { requirementID(at:$0) }.joined(separator:", ")
         let reopened = step >= 1 && changed.contains(where:active.contains)

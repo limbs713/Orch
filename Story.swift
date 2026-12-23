@@ -259,6 +259,34 @@ extension Story {
         return SplitResult(split:StorySplit(summary:result.summary ?? "",skipped:skipped,excluded:excluded),pieces:pieces,droppedQuotes:droppedQuotes,droppedUses:droppedUses)
     }
 
+    /// 저장소 하나를 맡는 태스크. 나눈 결과로 만들 때와 직접 추가할 때 함께 쓴다.
+    private func task(_ folder:String,_ name:String,number:Int,reason:String? = nil,quotes:[String] = [],provides:[String]? = nil) -> Feature? {
+        guard var item = RequirementDraft(title:name,text:spec,source:source,isModification:isModification).feature(project:project,number:number,gates:gates) else { return nil }
+        item.workID = UUID(); item.sourceFolder = folder
+        item.part = StoryPart(story:id,storyTitle:title,reason:reason,quotes:quotes,provides:provides); return item
+    }
+    /// 태스크를 추가할 수 있는 저장소. folders는 지금 연결된 저장소이고, 그 가운데 태스크가 있는 것을 뺀다. 분리된 태스크만 있는 저장소에는 추가할 수 있다.
+    func addable(_ folders:[String],items:[Feature]) -> [String] {
+        let used = Set(items.filter { $0.part?.story == id && $0.part?.origin == nil }.compactMap(\.sourceFolder))
+        return folders.filter { !used.contains($0) }
+    }
+    /// 저장소의 태스크를 직접 추가하고 workID를 돌려준다. note는 맡길 내용이고 needs는 API 명세를 받을 태스크이다. 추가할 수 없는 저장소이면 만들지 않는다.
+    mutating func add(_ folder:String,note:String,needs:[UUID],folders:[String],to items:inout [Feature]) -> UUID? {
+        guard addable(folders,items:items).contains(folder), var item = task(folder,folderTitle(folder,in:folders),number:items.count+1) else { return nil }
+        let note = note.trimmingCharacters(in:.whitespacesAndNewlines)
+        if !note.isEmpty { item.amendments = [note] }   // 원문에 없는 내용이어도 요구사항의 근거로 인용할 수 있다.
+        items.append(item); history.append("태스크 추가 · ‘\(item.title)’ 태스크를 직접 추가했습니다."); return item.workID
+    }
+    /// 태스크를 다시 나눌 수 없는 이유. 나눌 수 있으면 nil이다. running은 실행 중이거나 순서를 기다리는 작업이고, analyzing은 분석이 끝나기를 기다릴 저장소의 경로이다.
+    }
+    /// 다시 나누기 전의 확인 문구. 태스크가 없으면 확인할 것이 없으므로 nil이다. merge는 분리된 태스크도 바꾸지 않으므로 그대로 두는 태스크에 넣는다.
+    func resplitNotice(in items:[Feature]) -> String? {
+        let own = items.filter { $0.part?.story == id }, kept = own.count { $0.step > 0 || $0.part?.origin != nil }
+        guard !own.isEmpty else { return nil }
+        return [kept == 0 ? nil : "진행한 태스크 \(kept)개는 그대로 두고 나머지만 다시 나눕니다.",
+                kept == own.count ? nil : "아직 요구사항을 승인하지 않은 태스크는 맡은 내용이 달라지면 다시 분석합니다."].compactMap { $0 }.joined(separator:"\n")
+    }
+
     /// 나눈 결과를 폴더별로 합치고, 요구사항 분석을 시작할 태스크의 workID를 돌려준다. 첫 나누기와 다시 나누기가 함께 쓴다.
     /// running은 결과가 도착했을 때 실행 중인 태스크이다. 실행 중이거나 요구사항을 승인한 태스크와 분리된 태스크는 바꾸지 않고, 어떤 태스크도 삭제하지 않는다.
     mutating func merge(_ result:SplitResult,into items:inout [Feature],running:Set<UUID>) -> [UUID] {
@@ -269,6 +297,7 @@ extension Story {
                     items[i].history.append("태스크 다시 나누기 · 맡은 내용이 달라져서 다시 분석합니다.")
                 } else if items[i].lastStage == nil && items[i].requirements.isEmpty { start.append(own) }   // 태스크를 만든 뒤 분석을 시작하지 못했다.
                 targets.append((own,piece.uses))
+            } else if let item = task(piece.folder,piece.title,number:items.count+1,reason:piece.reason,quotes:piece.quotes,provides:piece.provides), let own = item.workID {
                 items.append(item); start.append(own); added += 1; targets.append((own,piece.uses))
             }
         }
@@ -359,7 +388,26 @@ extension Feature {
     /// 맡은 구절과 분석의 모든 근거
     var cited: [String] { (part?.quotes ?? []) + (drafted ?? []).flatMap(\.references) + [nonfunctional,technical,outOfScope].flatMap { $0 ?? [] }.flatMap(\.references) }
 }
+/// 항목을 지운 뒤에 선택할 위치. 선택한 항목을 지우면 바로 뒤의 항목을, 뒤에 남은 항목이 없으면 맨 끝의 항목을 고른다. count는 지우기 전의 수이다.
+func nearest(_ index:Int,removing rows:Set<Int>,of count:Int) -> Int { min(index - rows.count { $0 < index },max(count - rows.count - 1,0)) }
 extension [Feature] {
+    /// 지울 항목의 위치. story를 넘기면 분리된 태스크까지 그 스토리의 태스크를 모두 넣는다. 지울 것 가운데 하나라도 실행 중이거나 순서를 기다리면 결과를 저장할 곳이 없어지므로 nil이다.
+    func removal(_ rows:Set<Int>,story:UUID?,running:Set<UUID>) -> Set<Int>? {
+        let all = indices.filter { rows.contains($0) || story != nil && self[$0].part?.story == story }
+    }
+    /// 태스크나 기존 스토리를 지우기 전의 확인 문구
+    func removalNotice(_ i:Int) -> String {
+        let f = self[i], split = f.part.map { $0.origin != nil } ?? (f.history.first?.contains("에서 분리 · ") == true), soon = Set(released.map { self[$0].workID })
+        var rest = self; rest.remove(at:i); let freed = rest.released.map { rest[$0] }.filter { !soon.contains($0.workID) }
+        return [f.part == nil ? nil : "\(stages[f.step]) 단계까지 진행한 기록이 사라집니다.",
+                freed.isEmpty ? nil : "이 태스크를 기다리던 태스크(\(freed.names))는 바로 설계를 시작합니다.",
+    }
+    /// 스토리를 태스크와 함께 지우기 전의 확인 문구
+    func removalNotice(story:UUID) -> String {
+        let own = filter { $0.part?.story == story }, built = own.count { $0.step >= 3 }
+        return [own.isEmpty ? "원문과 진행 기록을 삭제합니다." : "태스크 \(own.count)개와 진행 기록을 함께 삭제합니다.",
+                built == 0 ? nil : "그중 \(built)개는 구현을 시작했습니다.",
+    }
     /// 스토리 화면에 놓을 태스크의 순서. API를 만드는 태스크가 먼저이고, 사용하는 태스크는 그 API를 만드는 태스크 뒤에 온다. 서로 사용하면 원래 순서를 따른다.
     func cards(_ story:UUID) -> [Int] {
         var rest = indices.filter { self[$0].part?.story == story }, sorted = [Int]()
@@ -483,6 +531,9 @@ extension [Feature] {
 
 #if STORY_CHECK
 import SwiftUI
+/// @State는 화면에 올려야 값이 바뀐다. Workspace의 화면은 그리지 않고 상태만 연결해서, 앱에서 실행하는 함수를 그대로 검사한다.
+extension Workspace: DynamicProperty {}
+private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; var body: some View { connect(screen); return Color.clear.frame(width:1,height:1) } }
 @main private enum StoryCheck {
     static let quote = "결과를 정렬합니다."
     static func task(_ story:UUID,_ name:String,_ title:String = "backend",origin:UUID? = nil) -> Feature {
@@ -513,6 +564,8 @@ import SwiftUI
         try checkWaiting(); print("API 대기와 명세 전달 확인 완료")
         try checkNoAPI(); print("API가 없는 태스크 확인 완료")
         try checkChanges(); print("API 변경 안내와 분리된 태스크 확인 완료")
+        checkRemoval(); print("삭제할 수 있는 조건과 삭제한 뒤의 화면, 확인 문구 확인 완료")
+        try checkUnits(); print("태스크를 부르는 말과 승인 단계 설정 확인 완료")
     }
 
     static func checkStorage() throws {
@@ -1256,6 +1309,184 @@ import SwiftUI
         let task = board.agentInfo(u,1), split = board.agentInfo(own.id,0), usual = board.agentInfo(plain.workID!,0)
         // 나눈 이유가 없으면 어떻게 만든 태스크인지 알린다.
         var part = ui; part.part?.reason = "이유"; precondition(part.partReason == "이유"); part.part?.reason = nil; precondition(part.partReason == "직접 추가한 태스크입니다."); part.part?.origin = s; precondition(part.partReason == "다른 태스크에서 분리한 태스크입니다.")
+    }
+
+    @MainActor private static var renderers = [ImageRenderer<Host>]()   // 없어지면 연결한 상태도 사라진다.
+        var screen: Workspace?
+        _ = renderers.last?.cgImage; return screen!
+    }
+    @MainActor static func checkRemoval() {
+        // 앞, 선택한 위치, 뒤를 지웠을 때와 여러 개를 한 번에 지웠을 때, 모두 지웠을 때
+        for (index,rows,count,next) in [(3,[0,1],5,1),(2,[2],5,2),(4,[4],5,3),(2,[4],5,2),(2,[1,2,3],5,1),(3,[1,3,4],5,1),(1,[0,1,2],3,0),(0,[],0,0)] as [(Int,Set<Int>,Int,Int)] { precondition(nearest(index,removing:rows,of:count) == next,"\(index) \(rows)") }
+
+        let a = story(), b = story(), empty = story(), one = piece(a.id,"backend"), other = piece(b.id,"backend"), two = piece(a.id,"frontend",uses:[one]); var part = piece(a.id,"backend · 정렬"); part.part?.origin = one.workID
+        var plain = Feature.samples[2]; plain.workID = UUID(); let items = [Feature.samples[0],one,other,two,part,plain], stories = [a,b,empty], first = one.workID!, second = two.workID!
+        func ids(_ list:[Feature]) -> [String] { list.map { $0.workID?.uuidString ?? $0.title } }
+        /// 지운 뒤의 화면: 열려 있는 스토리, 선택한 항목, 화면의 종류
+        func shown(_ w:Workspace) -> String { (w.showAgents ? "Agent" : w.openedStory.map { $0.id == a.id ? "A" : $0.id == b.id ? "B" : "빈 스토리" } ?? "작업") + " \(w.index)" }
+
+        // 실행 중이거나 순서를 기다리는 태스크가 있으면 그 태스크도 스토리도 지우지 않고 아무것도 바꾸지 않는다.
+        for (jobs,tasks) in [([first],[]),([],[first]),([part.workID!],[])] as [([UUID],[UUID])] {
+            let w = live(items,stories,index:3,open:a.id,session:first,jobs:jobs,tasks:tasks), row = jobs + tasks == [first] ? 1 : 4
+            precondition(!w.remove([row]) && !w.remove(story:a.id) && !w.remove([0,row]) && w.removable(story:a.id) == nil)
+            precondition(ids(w.items) == ids(items) && w.stories.map(\.id) == stories.map(\.id) && shown(w) == "A 3" && w.session == first && w.hovered != nil && w.renaming != nil && w.selected == 6 && w.tab == 3)
+            // 다른 태스크만 실행 중이면 태스크 하나는 지울 수 있고, 다른 스토리도 지울 수 있다.
+            precondition(w.remove([3]) && ids(w.items) == ids([items[0],one,other,part,plain]) && w.remove(story:b.id) && ids(w.items) == ids([items[0],one,part,plain]) && w.stories.map(\.id) == [a.id,empty.id])
+        }
+        // 스토리를 나누는 중이면 스토리는 지울 수 없고 태스크는 지울 수 있다.
+        let splitting = live(items,stories,jobs:[a.id]); precondition(!splitting.remove(story:a.id) && splitting.items.count == 6 && splitting.remove([1]) && splitting.items.count == 5)
+
+        // 스토리를 지우면 분리된 태스크도 지우고 다른 스토리의 태스크는 남긴다.
+        func removed(_ rows:Set<Int> = [],story:UUID? = nil,index:Int,open:UUID? = nil,agents:Bool = false,left:[Feature]) -> String {
+            let w = live(items,stories,index:index,open:open,agents:agents,session:first); precondition(w.remove(rows,story:story) && ids(w.items) == ids(left) && w.stories.map(\.id) == stories.map(\.id).filter { $0 != story } && w.hovered == nil && w.renaming == nil)
+            precondition(w.session == (ids(left).contains(first.uuidString) ? first : nil))
+            // 선택한 항목이나 열린 스토리가 바뀌면 그 항목의 지금 단계부터 보여 주고, 그대로이면 보던 단계와 탭을 유지한다.
+            let same = story == nil || open != story, kept = same && items[index].workID == w.f.workID && w.index < left.count && items[index].title == w.f.title
+            precondition(kept ? w.selected == 6 && w.tab == 3 : w.selected == w.f.step && w.tab == 0); return shown(w)
+        }
+        let rest = [items[0],other,plain], tasks = [items[0],one,other,part,plain]
+        precondition(removed([3],index:3,left:tasks) == "A 3")                                 // 보고 있던 태스크를 지우면 그 스토리로 돌아간다.
+        precondition(removed([3],index:3,agents:true,left:tasks) == "Agent 3")                 // Agent 화면은 그대로 둔다.
+        precondition(removed([3],index:0,left:tasks) == "작업 0" && removed([3],index:5,left:tasks) == "작업 4" && removed([3],index:3,open:b.id,left:tasks) == "B 3" && removed([3],index:0,open:a.id,left:tasks) == "A 0")
+        precondition(removed(story:a.id,index:0,open:a.id,left:rest) == "작업 1" && removed(story:a.id,index:5,open:a.id,left:rest) == "작업 1")   // 열려 있던 스토리의 자리에서 가장 가까운 항목
+        precondition(removed(story:a.id,index:3,left:rest) == "작업 2" && removed(story:a.id,index:5,left:rest) == "작업 2" && removed(story:a.id,index:3,open:b.id,left:rest) == "B 2" && removed(story:a.id,index:4,agents:true,left:rest) == "Agent 2")
+        precondition(removed(story:empty.id,index:2,open:empty.id,left:items) == "작업 2" && removed(story:empty.id,index:2,open:b.id,left:items) == "B 2")
+        // 모두 지우면 빈 화면이고, 남은 스토리가 있으면 그 스토리를 연다.
+        for (stories,screen) in [([a],"작업 0"),([a,empty],"빈 스토리 0")] { let w = live([one,two,part],stories,index:2); precondition(w.remove(story:a.id) && w.items.isEmpty && shown(w) == screen && w.f.title.isEmpty && w.selected == 0) }
+        // 태스크를 모두 지운 스토리는 저절로 다시 나누지 않는다. 처음 나누기를 기다리던 스토리는 계속 기다린다.
+        let last = live([one],[a,empty]); precondition(last.remove([0]) && last.items.isEmpty && shown(last) == "A 0" && last.stories.map { $0.unsplit(in:last.items) } == [false,true]); let none = live([plain]); precondition(none.remove([0]) && none.items.isEmpty && none.stories.isEmpty && shown(none) == "작업 0" && !none.items.indices.contains(none.index))
+        // 기존 스토리는 지금까지와 같은 항목을 선택한다.
+        let old = (0..<4).map { i in var f = Feature.samples[2]; f.workID = UUID(); f.title = "\(i)"; return f }
+        for i in 0..<4 { for index in 0..<4 { let w = live(old,index:index); precondition(w.remove([i]) && w.index == (index > i ? index - 1 : min(index,2)) && w.items.map(\.title) == old.map(\.title).filter { $0 != "\(i)" } && shown(w) == "작업 \(w.index)") } }
+
+        // 태스크를 지우면 그 태스크만 기다리던 태스크가 바로 시작한다. 확인 문구에는 그런 태스크만 적는다.
+        var waits = items, batch = piece(a.id,"batch",uses:[one,other]); batch.part?.held = true; waits[3].part?.held = true; waits.append(batch); waits[1].workPath = "/worktree"
+        let freed = live(waits,stories); precondition(freed.remove([1]) && freed.items.released.map { freed.items[$0].workID } == [second])
+        waits[3].part?.held = nil; waits[1].workPath = nil; waits[1].part?.quotes = []; waits[1].step = 0; precondition(waits.removalNotice(1) == "요구사항 단계까지 진행한 기록이 사라집니다.")
+        // 이미 시작할 태스크는 이 태스크를 지워서 시작하는 것이 아니다.
+        var ready = waits; ready[3].part?.held = true; ready[3].part?.needs = []; precondition(ready.released == [3] && !ready.removalNotice(1).contains("바로 설계를"))
+        waits[4].step = 7; precondition(waits.removalNotice(4) == "리뷰 단계까지 진행한 기록이 사라집니다.\n원래 태스크에서 분리된 요구사항은 삭제해도 원래 태스크로 돌아가지 않습니다.")
+        // 스토리의 문구
+        waits = items; precondition(waits.removalNotice(story:empty.id) == "원문과 진행 기록을 삭제합니다." && waits.removalNotice(story:a.id) == "태스크 3개와 진행 기록을 함께 삭제합니다.")
+        waits[1].step = 3; waits[2].step = 3; waits[3].step = 2; precondition(waits.removalNotice(story:a.id) == "태스크 3개와 진행 기록을 함께 삭제합니다.\n그중 1개는 구현을 시작했습니다."); waits[2].workPath = "/worktree"; precondition(!waits.removalNotice(story:a.id).contains("Git"))
+    }
+
+        var s = story(URL(string:"https://tickets.example.com/polarion/#/project/A/workitem?id=ABC-1")), items = [Feature.samples[0]]; s.spec = spec + "\nABC-1. 접수"
+        _ = s.merge(try s.readSplit(answer([row(back,[api]),row(front,[confirm],uses:[back])]),folders:folders,items:items),into:&items,running:[])
+        let server = items[1].workID!, before = items, history = s.history, note = "운영 로그를 90일 동안 보관합니다."
+        // 연결된 저장소 가운데 태스크가 없는 것에만 추가한다. 다른 스토리의 태스크는 세지 않는다.
+        precondition(s.addable(folders,items:items) == [batch] && story().addable(folders,items:items) == folders && s.addable([back],items:items).isEmpty)
+        for folder in [back,"/w/none",""] { precondition(s.add(folder,note:note,needs:[],folders:folders,to:&items) == nil && items.count == 3 && s.history == history) }
+        let id = s.add(batch,note:" \n\(note)\n ",needs:[server],folders:folders,to:&items)!, made = items[3]
+        precondition(items.count == 4 && made.workID == id && items[1...2].map(\.part) == before[1...].map(\.part) && made.title == "batch" && made.sourceFolder == batch && made.amendments == [note] && made.partReason == "직접 추가한 태스크입니다." && made.step == 0 && made.requirements.isEmpty)
+        precondition(made.part == StoryPart(story:s.id,storyTitle:s.title,reason:nil,quotes:[],needs:[Need(workID:server,api:"요구사항에 필요한 API")]) && s.history == history + ["태스크 추가 · ‘batch’ 태스크를 직접 추가했습니다."] && s.addable(folders,items:items).isEmpty)
+        // 나눈 결과로 만든 태스크와 나머지 값이 같다.
+        func fields(_ f:Feature) throws -> NSDictionary { var f = f; f.workID = nil; f.part = nil; f.title = ""; f.sourceFolder = nil; f.endpoint = ""; f.amendments = nil; return try JSONSerialization.jsonObject(with:JSONEncoder().encode(f)) as! NSDictionary }
+        let mine = try fields(made), theirs = try fields(before[2]); precondition(mine == theirs)
+        precondition(s.add(batch,note:"",needs:[],folders:folders,to:&items) == nil && items.count == 4)
+        // 맡길 내용은 0단계 프롬프트에 들어가고, 원문에 없어도 근거로 인용할 수 있다. 적지 않으면 들어가지 않는다.
+        let prompt = made.analysisPrompt + items.scope(of:made)
+        precondition(prompt.contains("\n[추가 요구사항]\n\(note)\n\n여기까지가 원문입니다.") && prompt.contains("[추가 요구사항]은 이 태스크에 요청한 내용입니다.") && prompt.contains("원문에서 이 폴더가 맡을 내용을 골라 분석하세요.") && !prompt.contains("이 태스크가 맡은 이유:"))
+        let result = #"{"summary":"보관","requirements":[{"name":"보관","detail":"로그를 보관합니다.","references":["\#(note)"],"cases":[{"setup":"a","action":"b","check":"c"}]}],"nonfunctional":[],"decisions":[]}"#
+        var bare = [Feature](), t = story(); _ = t.add(back,note:" \n",needs:[],folders:folders,to:&bare); precondition(bare[0].amendments == nil && bare[0].part?.needs == [] && !(bare[0].analysisPrompt + bare.scope(of:bare[0])).contains("[추가 요구사항]"))
+        do { try bare[0].acceptAnalysis(result); fatalError("원문에 없는 근거를 받았습니다") } catch { precondition(bare[0].requirements.isEmpty) }
+        items[id].designLevel = nil; try items[id].acceptAnalysis(result); precondition(items[id].requirements.map(\.name) == ["보관"])
+        // 요구사항을 승인하면 고른 태스크의 API를 기다린다.
+        for i in 0..<3 { items[id].gates[i] = false }; items[id].advance(); precondition(items[id].step == 1 && items.awaited(by:items[id]).map(\.workID) == [server] && items.hold(id,stage:1) && deliver(items,id).prompt.contains(#"‘backend’의 API 설계는 아직 승인되지 않았습니다. 필요한 API: ["요구사항에 필요한 API"]."#))
+        // 분리된 태스크만 남은 저장소에는 추가할 수 있다. 이름이 같은 저장소는 상위 폴더의 이름을 붙인다.
+        var parted = before; parted[1].part?.origin = UUID(); var u = s; precondition(u.addable(folders,items:parted) == [back,batch] && u.add(back,note:"",needs:[],folders:[back,"/w/gallery/backend"],to:&parted) != nil && parted[3].title == "library/backend")
+    }
+
+    static func checkResplit() throws {
+        var s = story(), items = [Feature.samples[0]]
+        // 시작할 수 없는 이유
+        _ = s.merge(try s.readSplit(answer([row(back,[api]),row(front,[confirm])]),folders:folders,items:items),into:&items,running:[]); let own = items[1...2].map { $0.workID! }
+        func block(_ running:[UUID] = [],_ analyzing:[String] = []) -> String? { s.resplitBlock(in:items,running:Set(running),analyzing:analyzing) }
+        precondition(block() == nil && block([UUID()]) == nil && block([s.id] + own,[back]) == "이미 태스크를 나누고 있습니다.")
+        precondition(block([own[0]],[back]) == "‘backend’ 태스크가 실행 중이거나 순서를 기다리고 있습니다. 끝나면 태스크를 다시 나눌 수 있습니다." && block(own)?.hasPrefix("‘backend’, ‘frontend’ 태스크가") == true)
+        precondition(block([],[back,"/w/gallery/backend",front]) == "‘library/backend’, ‘gallery/backend’, ‘frontend’ 저장소를 분석하고 있습니다. 끝나면 태스크를 다시 나눌 수 있습니다.")
+        // 확인 문구에는 필요한 문장만 넣는다. 분리된 태스크는 승인하기 전이어도 다시 나누지 않는다.
+        let kept = "진행한 태스크 1개는 그대로 두고 나머지만 다시 나눕니다.", open = "아직 요구사항을 승인하지 않은 태스크는 맡은 내용이 달라지면 다시 분석합니다."
+        var list = items; precondition(s.resplitNotice(in:[items[0],task(UUID(),"다른 스토리")]) == nil && s.resplitNotice(in:list) == open)
+        list[1].step = 1; precondition(s.resplitNotice(in:list) == kept + "\n" + open); list[2].part?.origin = own[0]; precondition(s.resplitNotice(in:list) == kept.replacingOccurrences(of:"1개",with:"2개")); list.remove(at:2); precondition(s.resplitNotice(in:list) == kept)
+
+        // 직접 추가한 태스크는 결과에 있으면 맡은 구절을 받아 다시 분석하고, 없으면 그대로 남아 결과에 없는 태스크가 된다.
+        let id = s.add(batch,note:"로그를 남깁니다.",needs:[own[0]],folders:folders,to:&items)!; items[id].lastStage = 0
+        for given in [true,false] {
+            var t = s, after = items; let rows = [row(back,[api]),row(front,[confirm])] + (given ? [row(batch,[nightly],uses:[front])] : [])
+            for own in own { after[own].lastStage = 0 }
+            let start = t.merge(try t.readSplit(answer(rows),folders:folders,items:after),into:&after,running:[]), part = after[id].part!
+            precondition(after.count == 4 && after[id].amendments == ["로그를 남깁니다."] && start == (given ? [id] : []) && t.split?.missing == (given ? [] : [id]))
+            precondition(given ? part.quotes == [nightly] && part.reason == "이유" && part.needs?.map(\.workID) == [own[1]] : part == items[id].part)
+        }
+    }
+
+    @MainActor static func checkFolders() async throws {
+        let fm = FileManager.default, place = Worktree.home.appendingPathComponent("folders"), app = place.appendingPathComponent("app"), web = place.appendingPathComponent("web"), copy = place.appendingPathComponent("copy")
+        defer { try? fm.removeItem(at:Worktree.home); try? fm.removeItem(at:Worktree.copies) }
+        for root in [app,web] {
+            try fm.createDirectory(at:root,withIntermediateDirectories:true); try Data("a\n".utf8).write(to:root.appendingPathComponent("a.txt"))
+            for args in [["init","-q"],["add","-A"],["commit","-qm","initial"]] { try Worktree.git(root,args,config:["user.name=Test","user.email=test@example.com"]) }
+        }
+        func made(_ story:UUID,_ root:URL,_ title:String = "app") -> Feature { var f = piece(story,title); f.sourceFolder = root.path; return f }
+
+        let a = story(), whole = made(a.id,app); var part = made(a.id,app,"app · 정렬"); part.part?.origin = whole.workID; var items = [whole,made(a.id,web,"web"),part,Feature.samples[0]]
+        for i in 0..<3 {
+            let root = try Worktree.prepare(path:items[i].sourceFolder!,id:items[i].workID!); items[i].workPath = root.path
+            try Data("고친 내용 \(i)\n".utf8).write(to:root.appendingPathComponent("a.txt")); try Data("새 파일 \(i)\n".utf8).write(to:root.appendingPathComponent("new.txt")); try Worktree.git(root,["add","a.txt"])
+        }
+        func state() throws -> [String] {
+            try items[..<3].flatMap { f in
+                let root = URL(fileURLWithPath:f.workPath!), source = URL(fileURLWithPath:f.sourceFolder!)
+                return try [Worktree.git(root,["status","--porcelain","--branch"]),Worktree.git(source,["rev-parse","refs/heads/orch/" + f.workID!.uuidString]),Worktree.git(source,["worktree","list","--porcelain"])] + ["a.txt","new.txt"].map { try String(contentsOf:root.appendingPathComponent($0),encoding:.utf8) }
+            }
+        }
+        let before = try state(); precondition(before[0] == "## orch/\(items[0].workID!.uuidString)\nM  a.txt\n?? new.txt\n" && before[3] == "고친 내용 0\n",before[0])
+
+        // worktree가 없는 태스크도 같은 저장소의 다른 폴더로 바꾸면 따라가고, 다른 저장소로 바꾸면 연결 해제로 남는다.
+        try Worktree.git(app,["worktree","add","-q",copy.path])
+        func moved(_ list:[Feature],_ before:[URL],_ after:[URL]) -> [String?] {
+            var list = list; list.moveProject("P",to:"P",folder:before[0].path,next:after[0].path,before:before.map(\.path),after:after.map(\.path)); return list.map(\.sourceFolder)
+        }
+        func notice(_ f:Feature,_ stage:Int,_ folders:[URL]) -> String? { var config = ProjectConfig(); config.add(folders.map(\.path)); return f.detachedNotice(stage,in:config) }
+        let fresh = made(a.id,app), lost = "이 태스크에서 사용하던 소스 폴더 ‘app’의 연결이 해제되었습니다. 프로젝트 설정에서 다시 연결하거나, 태스크를 삭제하고 다시 추가해 주세요."
+        precondition(fresh.workPath == nil && moved([fresh],[app],[copy]) == [copy.path] && moved([fresh],[app,web],[web,copy]) == [copy.path] && moved([fresh],[app],[app,web]) == [app.path])
+        precondition(moved([fresh],[app],[web]) == [app.path] && moved([fresh],[app,web],[web]) == [app.path])
+        // 폴더의 이름을 바꾸면 예전 폴더와 비교할 수 없다. 같은 폴더를 쓰던 다른 태스크의 worktree로 확인했을 때만 따라간다.
+        let renamed = place.appendingPathComponent("renamed"); try fm.moveItem(at:app,to:renamed)
+        precondition(moved([fresh],[app],[renamed]) == [app.path] && moved([fresh,items[0]],[app],[renamed]) == [renamed.path,renamed.path] && moved([fresh,items[1]],[app,web],[renamed,web]) == [app.path,web.path])
+        // 연결이 해제된 태스크는 모든 단계를 실행하지 않고, 기존 스토리는 지금처럼 구현 단계부터 실행하지 않는다.
+        var plain = fresh; plain.part = nil; let usual = "이 스토리에서 사용하던 소스 폴더 ‘app’의 연결이 해제되었습니다. 프로젝트 설정에서 다시 연결해 주세요."
+        for stage in 0...6 { precondition(notice(fresh,stage,[web]) == lost && notice(plain,stage,[web]) == (stage < 3 ? nil : usual) && notice(fresh,stage,[web,app]) == nil && notice(plain,stage,[app]) == nil,"\(stage)") }
+        var free = fresh; free.sourceFolder = nil; precondition(notice(free,0,[web]) == nil)   // 폴더를 정하지 않은 항목은 첫 폴더를 쓴다.
+        // 화면의 안내도 같은 문구를 쓴다. 저장한 적이 없는 프로젝트에는 연결된 폴더가 없다.
+        for f in [fresh,plain] { var f = f; f.project = UUID().uuidString; let text = f.part == nil ? usual : lost; precondition(f.detachedNotice == text && f.sourceNotice == text) }
+
+        // 만든 커밋이 없는 태스크의 merge 확인과 다른 저장소의 worktree
+        for (task,text) in [(true,"태스크에서 만든 커밋 없음"),(false,"스토리에서 만든 커밋 없음")] {
+            var f = made(a.id,web); if !task { f.part = nil }; f.workPath = try Worktree.prepare(path:web.path,id:f.workID!).path
+            let check = await Repository.check([f],configs:[f.workID!:ProjectConfig(path:web.path)],integrations:[]) { _ in nil }[f.workID!]?.check
+            precondition(check?.state == .empty && check?.summary == text && (check?.note == nil) == !task,check?.summary ?? "")
+            do { _ = try Worktree.prepare(path:renamed.path,id:f.workID!,unit:f.unit); fatalError("다른 저장소의 worktree를 받았습니다") } catch { precondition(error.localizedDescription == "이 \(task ? "태스크" : "스토리")에서 사용하던 Git 저장소와 현재 소스 폴더가 다릅니다.",error.localizedDescription) }
+        }
+    }
+
+    static func checkUnits() throws {
+        // 태스크에서는 태스크라고 부르고, 기존 스토리의 문구는 그대로이다.
+        for unit in ["태스크","스토리"] {
+            let question = "정렬 기준은?"; var f = piece(UUID(),"backend",2); if unit == "스토리" { f.part = nil }; precondition(f.unit == unit)
+            f.decisions = [AnalysisDecision(question:question,choices:["이름","날짜"],requirementIDs:["FR-02-01"])]; f.deferred = [question]; f.answers = [question:"이름"]
+            let item = f.spinOff(number:2)!; precondition(item.unit == unit && f.history.last == "보류 결정 · FR-02-01을 별도 \(unit)로 분리" && item.history[0].contains("에서 분리 · "))
+            precondition(FeatureDocuments(f:f).files().values.contains { $0.contains("별도 \(unit)로 분리") })
+            f.proposal = Amendment(added:[],decisions:[],modified:["FR-02-01":f.drafted![0]],resolved:nil); _ = f.applyAmendment(number:3); precondition(f.history.contains("FR-02-01는 별도 \(unit)로 분리되어 수정을 반영하지 않았습니다."))
+            f.step = 0; let result = #"{"summary":"요약","requirements":[{"name":"접수","detail":"a","references":["\#(api)"],"cases":[{"setup":"a","action":"b","check":"c"}]}],"nonfunctional":[],"decisions":[]}"#
+            do { try f.acceptAnalysis(result); fatalError("분리한 요구사항이 빠진 분석을 받았습니다") } catch { precondition(error.localizedDescription == "별도 \(unit)로 분리한 요구사항은 그대로 유지해야 합니다. 다시 분석해 주세요.",error.localizedDescription) }
+            f.drafted = nil; precondition(f.agentWork(0).title == "요구사항 · 새 \(unit)를 분석하고 있습니다" && NoticeStory(f,busy:false)?.unit == unit)
+        }
+        // 승인 단계의 설정을 바꾸면 스토리에는 바꾼 단계만 적용한다. 나중에 만드는 태스크가 이 값을 이어받는다.
+        var s = story(), items = [Feature](); s.gates = applying([false,true,true],from:[true,true,false],to:s.gates); precondition(s.gates == [false,false,true] && applying([true,true,true],from:[true,true,true],to:[false,true,false]) == [false,true,false])
+        _ = s.add(back,note:"",needs:[],folders:folders,to:&items); precondition(items[0].gates == s.gates)
+        var later = items[0]; later.step = 1; precondition(applying([true,true,false],from:[false,false,true],to:[later])[0].gates == [false,true,false])
     }
 }
 #endif

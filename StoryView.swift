@@ -47,6 +47,30 @@ extension Workspace {
             if let retry { startSplit(id,now:true,failure:retry) }
         }
     }
+    /// 실행 중이거나 순서를 기다리는 작업. 태스크는 workID, 나누는 스토리는 id이다.
+    var runningIDs: Set<UUID> { Set(jobs.keys).union(tasks.keys) }
+    /// 태스크를 다시 나눌 수 없는 이유. nil이면 startSplit으로 시작할 수 있다.
+    func resplitBlock(_ story:Story) -> String? { story.resplitBlock(in:items,running:runningIDs,analyzing:analyzing(story.project)) }
+    /// 함께 지울 항목의 위치. 실행 중인 것이 있어 지울 수 없으면 nil이다. 버튼을 막을 때도 쓴다.
+    func removable(_ rows:Set<Int> = [],story:UUID? = nil) -> Set<Int>? { items.removal(rows,story:story,running:runningIDs) }
+    /// 태스크나 기존 스토리를 지운다. story를 넘기면 그 스토리와 태스크를 모두 지운다. 확인 창을 연 뒤에 시작한 작업이 있을 수 있으므로 여기에서 다시 확인하고, 지울 수 없으면 아무것도 바꾸지 않는다.
+    @discardableResult func remove(_ rows:Set<Int> = [],story:UUID? = nil) -> Bool {
+        guard let rows = removable(rows,story:story) else { return false }
+        let closed = story != nil && openStory == story, gone = closed || rows.contains(index), board = showAgents
+        // 보고 있던 태스크를 지우면 그 스토리의 화면을 열고, 열려 있던 스토리를 지우면 그 스토리의 자리에서 가장 가까운 항목을 연다.
+        let next = nearest(closed ? rows.min() ?? index : index,removing:rows,of:items.count), parent = showsWork ? f.part?.story : openStory
+        if let id = session, id == story || rows.contains(where:{ items[$0].workID == id }) { session = nil }
+        items = items.indices.filter { !rows.contains($0) }.map { items[$0] }; stories.removeAll { $0.id == story }
+        // 나눈 결과가 저장되지 않은 스토리도 태스크를 모두 지웠을 때 저절로 다시 나누지 않게 한다.
+        for i in stories.indices where stories[i].unsplit(in:items) && !unsplit.contains(stories[i].id) { stories[i].split = StorySplit(summary:"",skipped:[],excluded:[]) }
+        hovered = nil; renaming = nil
+        if gone { focus(next,story:parent.flatMap { stories[$0]?.id }); showAgents = board } else { index = next }
+    }
+    /// 저장소의 태스크를 직접 추가하고 요구사항 분석을 시작한다. 화면은 옮기지 않는다. 추가할 수 없으면 false를 돌려준다.
+    @discardableResult func addTask(_ folder:String,to id:UUID,note:String,needs:[UUID]) -> Bool {
+        guard !locked, var story = stories[id], story.add(folder,note:note,needs:needs,folders:ProjectConfig.load(story.project).folders.map(\.path),to:&items) != nil else { return false }
+        stories[id] = story; save(); startAnalysis(items.count-1); return true
+    }
             guard let story = stories[id] else { throw CancellationError() }
             try Task.checkCancellation()
         }

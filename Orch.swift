@@ -9,6 +9,10 @@ func savedGates(_ value:Any?) -> [Bool] { (value as? [Bool]).flatMap { $0.count 
 // 이미 지나간 단계와, 설정을 바꾸지 않은 단계의 승인 대기는 그대로 둡니다.
 func applying(_ gates:[Bool], from old:[Bool], to items:[Feature]) -> [Feature] {
 }
+// 스토리의 값은 나중에 만드는 태스크가 이어받으므로 지나간 단계가 없습니다.
+func applying(_ gates:[Bool], from old:[Bool], to own:[Bool], step:Int = 0) -> [Bool] {
+    own.indices.map { $0 >= step && $0 < gates.count && gates[$0] != old[$0] ? gates[$0] : own[$0] }
+}
 func startFolder(_ saved:String?, home:String) -> String {
     let path = ((saved ?? "") as NSString).expandingTildeInPath; var folder: ObjCBool = false
     return path.hasPrefix("/") && FileManager.default.fileExists(atPath:path,isDirectory:&folder) && folder.boolValue ? path : home
@@ -512,6 +516,7 @@ struct Workspace: View {
         }
     }
     func storyRow(_ i:Int) -> some View {
+        let a = items[i], key = AnyHashable(i), task = a.part != nil, unit = a.unit
         let state = workState(i), status = workStatus(i,state)
         let note = state == .working || state.rawValue == status ? status : "\(state.rawValue) · \(status)"
         let name = a.title

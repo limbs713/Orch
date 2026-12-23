@@ -146,6 +146,7 @@ extension Workspace {
                                 let fields = [("이름",old.name,new.name),("내용",old.detail,new.detail),("시나리오",text(old.cases),text(new.cases))].filter { $0.1 != $0.2 }
                                 VStack(alignment:.leading,spacing:8) {
                                     HStack { Label("수정",systemImage:"pencil").bold().foregroundStyle(amber); badge(id,purple).fixedSize(); Text(old.name).bold().foregroundStyle(amber) }
+                                    if f.spunOff?.contains(id) == true { Text("별도 \(f.unit)로 분리되어 반영되지 않습니다.").foregroundStyle(.secondary) }
                                     ForEach(fields,id:\.0) { field in
                                         Text(field.0).font(.caption.bold())
                                         HStack(alignment:.top,spacing:10) {
@@ -199,6 +200,7 @@ extension Workspace {
             Text(name).bold()
             if spun { badge("별도 진행",green) } else if !reasons.isEmpty { badge("보류",amber) }
         }
+        if spun { Text("별도 \(f.unit)로 분리하여 진행 중입니다.").foregroundStyle(green) }
         else if !reasons.isEmpty {
             Text("보류 사유: " + reasons.joined(separator:"\n")).foregroundStyle(amber)
         }

@@ -223,7 +223,11 @@ extension Feature {
         return (own.path.isEmpty ? [] : [own]) + ProjectConfig.load(project).folders.filter { $0.path != own.path }
     }
     /// 스토리에서 사용하던 폴더의 연결이 해제되었을 때의 안내
+    var detachedNotice: String? { Self.detachedNotice(folder:sourceFolder,in:ProjectConfig.load(project),task:part != nil) }
+    /// 연결이 해제되어 이 단계를 실행할 수 없는 이유. 태스크는 맡은 저장소를 읽지 못하면 분석과 설계도 할 수 없으므로 모든 단계를 막고, 기존 스토리는 구현 단계부터 막는다.
+    func detachedNotice(_ stage:Int,in config:ProjectConfig) -> String? { part != nil || stage >= 3 ? Self.detachedNotice(folder:sourceFolder,in:config,task:part != nil) : nil }
     /// 기존 코드를 읽을 수 없는 이유
+    var sourceNotice: String? { Self.sourceNotice(folder:sourceFolder,in:ProjectConfig.load(project),task:part != nil) }
     /// 구현 단계에서 설계의 경로에 적용할 규칙. 설계한 뒤에 폴더의 이름이나 순서가 바뀔 수 있으므로 설계할 때의 이름을 쓴다.
     func pathRule(top:[String]) -> (folder:String?,notice:String) {
         Worktree.pathRule(designFolders ?? Worktree.folderNames(sources.map(\.path)),top:top,calls:plans.compactMap { $0.tidy.customDetail?.calls },named:designFolders != nil)
@@ -232,8 +236,12 @@ extension Feature {
     fileprivate mutating func follow(_ old:String,to new:String) {
         sourceFolder = new; history.append("소스 폴더의 위치가 바뀌어 연결을 옮겼습니다: \(old) → \(new)")
     }
+    static func detachedNotice(folder:String?,in config:ProjectConfig,task:Bool = false) -> String? {
         guard let folder, config.folder(folder).path.isEmpty else { return nil }
+        return "이 \(task ? "태스크" : "스토리")에서 사용하던 소스 폴더 ‘\((folder as NSString).lastPathComponent)’의 연결이 해제되었습니다. 프로젝트 설정에서 다시 연결" + (task ? "하거나, 태스크를 삭제하고 다시 추가해 주세요." : "해 주세요.")
     }
+    static func sourceNotice(folder:String?,in config:ProjectConfig,task:Bool = false) -> String? {
+        detachedNotice(folder:folder,in:config,task:task) ?? (config.folders.isEmpty ? "연결된 소스 폴더가 없어 기존 코드를 확인하지 않고 분석합니다. 프로젝트 설정에서 연결할 수 있습니다." : nil)
     }
 }
 extension [Feature] {
@@ -390,6 +398,7 @@ enum Worktree {
         if data.count > limit && args.first != "diff" { throw Problem("파일 목록이 너무 커서 읽을 수 없습니다.") }
         return String(decoding:data.prefix(limit),as:UTF8.self) + (data.count > limit ? "\n… 일부 변경 내용만 표시합니다." : "")
     }
+    static func prepare(path:String,id:UUID,unit:String = "스토리") throws -> URL {
         guard !path.isEmpty else { throw Problem("프로젝트 설정에서 Git 저장소의 최상위 폴더를 선택해 주세요.") }
         guard !missing(path) else { throw Problem("소스 폴더 ‘\((path as NSString).lastPathComponent)’을 찾을 수 없습니다. 프로젝트 설정에서 확인해 주세요.") }
         let source = URL(fileURLWithPath:path).resolvingSymlinksInPath(), root = home.appendingPathComponent(id.uuidString)
@@ -399,6 +408,7 @@ enum Worktree {
             try git(source,["worktree","add","-b","orch/\(id)",root.path,"HEAD"])
         } else { try reconnect(root.path,to:source.path) }
         try validate(root)
+        guard try git(source,["rev-parse","--path-format=absolute","--git-common-dir"]) == git(root,["rev-parse","--path-format=absolute","--git-common-dir"]) else { throw Problem("이 \(unit)에서 사용하던 Git 저장소와 현재 소스 폴더가 다릅니다.") }
         return root
     }
     private static func real(_ path:String) -> String? { realpath(path,nil).map { value in defer { free(value) }; return String(cString:value) } }

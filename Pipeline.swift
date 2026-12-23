@@ -120,8 +120,10 @@ extension Workspace {
         if !resuming && stage == 3 && config.build.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty { throw PaneError("프로젝트 설정에서 빌드 명령을 입력해 주세요.") }
         // 에이전트를 실행한 뒤에 막히면 사용량만 쓰게 되므로 먼저 확인한다. 이어받은 작업은 아래에서 에이전트를 멈추고 고친 파일을 되돌린 뒤에 알린다.
         if !resuming, let notice { throw PaneError(notice) }
+            await report("\(original.unit)별 Git 작업 공간을 확인하고 있습니다.")
             let (path,start,branch) = try await Task.detached { () throws -> (URL,String?,String?) in
                 let id = try jobFeatureID(original), fresh = !FileManager.default.fileExists(atPath:Worktree.home.appendingPathComponent(id.uuidString).path)
+                let branch = original.sourceBranch ?? (fresh ? Repository.branch(URL(fileURLWithPath:config.path)) : nil), path = try Worktree.prepare(path:config.path,id:id,unit:original.unit)
                 return (path,original.baseCommit ?? Worktree.created(path,branch:"orch/" + path.lastPathComponent),branch)
             }.value
             root = path; base = start; items[id].workPath = path.path; items[id].baseCommit = start; items[id].sourceBranch = branch; items[id].sourceFolder = config.path; save()

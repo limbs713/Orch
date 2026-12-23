@@ -510,11 +510,13 @@ enum Repository {
         var files = [String]()
         if let folder {
             try Worktree.validate(folder)
+            guard try shared(folder) == shared(source) else { throw PaneError("이 \(story.unit)에서 사용하던 Git 저장소와 현재 소스 폴더가 다릅니다.") }
             // Orch가 만든 문서는 제외한다.
             let status = try Worktree.git(folder,["--no-optional-locks","status","--porcelain","-z","--no-renames","--untracked-files=all","--",".",":(exclude,literal)docs/orch-" + id.uuidString.lowercased()],limit:50_000_000)
             files = status.split(separator:"\u{0}").map { String($0.dropFirst(3)) }
         } else { _ = try shared(source) }
         guard let tip = commit(root,"refs/heads/" + branch) else {
+            if folder != nil { throw PaneError("\(story.unit)의 브랜치를 읽지 못했습니다.") }
             return nil
         }
         let base = (story.baseCommit ?? Worktree.created(root,branch:branch)).flatMap { commit(root,$0) }
@@ -569,6 +571,7 @@ enum Repository {
                 // 완료한 뒤 대상 브랜치가 바뀌어도 완료를 유지하고 바뀐 대상만 기록한다. 지금 대상을 알 수 없으면 이전 기록을 그대로 둔다.
                 let landed = story.mergedTarget, now = landed == nil ? nil : (try? detect(source,config.repository,branch:story.sourceBranch).target)?.nonEmpty
                 let changed = now == nil ? story.mergeCheck?.changed : now == landed ? nil : now
+                func finish(_ state:MergeCheck.State,_ target:String = "",merged:Int = 0,total:Int = 0,note:String? = nil,seen:String? = nil,tip:String? = nil,exact:Bool? = true) { results[id] = Outcome(check:MergeCheck(state:state,target:target,merged:merged,total:total,note:note ?? (state == .empty && story.part != nil ? "태스크에서 만든 커밋 없음" : nil),tip:tip ?? local.tip,seen:seen,exact:exact,changed:landed != nil && state == .merged ? changed : nil),base:local.base) }
                 // 이전에 확인한 커밋 수. 모두 merge됐거나 브랜치가 그대로일 때만 지금도 유효하다.
                 let prior = story.mergeCheck.flatMap { $0.total > 0 && ($0.merged == $0.total || $0.tip == local.tip) ? $0 : nil }, merged = prior?.merged ?? 0, total = prior?.total ?? 0
                 // 이전 커밋 수를 유지할 때는 그 수를 확인한 때의 브랜치와 대상 브랜치도 유지한다.
@@ -608,6 +611,7 @@ enum Repository {
                         try commit(local.root,sha) != nil && lines(local.root,["rev-list","--max-count=1",sha,"--not"] + targets + ["--"]).isEmpty
                     }
                     if total > 0, valid { finish(.merged,info.target,merged:total,total:total,seen:seen) }
+                    else { finish(.empty,info.target,note:history.complete && history.own.isEmpty ? nil : "\(story.unit)에서 만든 커밋의 기록이 없음",seen:seen) }
                     continue
                 }
                 let asked = asks && !pending.isEmpty

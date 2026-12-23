@@ -73,6 +73,7 @@ struct Diagram: View {
         return ["\(requirements) · \(scenarios)  |  분석 결과를 검토해 주세요.",f.apiSummary,"함수별 처리 순서와 충돌 시 대응 방법을 확인해 주세요.","구현 내역을 검토하고 단위 테스트로 이동하세요.","단위 테스트 결과를 확인해 주세요.","통합 테스트 결과를 확인해 주세요.","사용자 시나리오 결과를 확인해 주세요.",reviewSummary][current]
     } }
     private var reviewSummary: String {
+        if f.completedAt != nil { return f.mergedTip == nil ? "\(f.unit)를 직접 완료로 옮겼습니다." : "커밋이 모두 merge되었습니다." }
         if let reviewComments, reviewComments > 0 { return "해결되지 않은 코멘트가 \(reviewComments)건 있습니다." }
         return "리뷰와 merge 진행 상황을 확인해 주세요."
     }
