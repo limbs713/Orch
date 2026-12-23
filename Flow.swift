@@ -76,6 +76,7 @@ struct Feature: Codable {
     var mergedTip: String?
     var vaultSavedAt: Date?   // Obsidian에 저장한 완료 시각
     var vaultError: String?
+    var vaultTitle: String?   // Obsidian에 문서를 쓰기 시작한 이름. 이름을 바꿔도 이 이름의 폴더와 파일을 갱신한다.
     var managed: Bool { workID != nil || endpoint.hasPrefix("POST /demo/features/") || hasAnalysis }
     var ready: Bool { !requirements.isEmpty && (!managed || step == 0 || (designLevel ?? 0) >= min(step,2)) }
     var nonfunctional: [QualityRequirement]?
@@ -118,6 +119,12 @@ struct Feature: Codable {
         let current = step
         restoreProgress()
         guard current == step else { return }
+    }
+    /// 이름만 바꾼다. 쓰기 시작한 이름은 저장할 때 기록하며, 그 기록이 없는 예전에 저장한 스토리만 여기서 지금 이름을 남긴다.
+    @discardableResult mutating func rename(_ text:String) -> Bool {
+        let name = text.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !name.isEmpty, name != title else { return false }
+        title = name; return true
     }
     mutating func revise(_ note: String) {
         revisions[step] = note
@@ -821,6 +828,16 @@ extension Feature {
         assert(savedFolders(folderDefaults.object(forKey:foldersKey)) == [:] && savedFolders("손상된 값") == [:])
         folderDefaults.set(folderState,forKey:foldersKey); assert(savedFolders(folderDefaults.object(forKey:foldersKey)) == folderState)
         // 새로 생기거나 폴더가 바뀐 스토리만 펼칠 대상이고, 삭제로 번호가 밀린 스토리는 대상이 아니다
+        // 이름 수정: 공백 제거, 빈 이름은 거부, Obsidian에 저장한 스토리는 처음 이름을 기억한다
+        var named = draft.feature(project:"테스트",number:20,gates:[false,false,false])!
+        let first = named.title, events = named.history.count
+        assert(named.rename("  새 이름 \n") && named.title == "새 이름" && named.vaultTitle == nil && named.history.count == events && first != "새 이름")
+        assert(!named.rename("") && !named.rename("   ") && !named.rename("새 이름") && named.title == "새 이름")
+        named.vaultSavedAt = Date()
+        assert(named.rename("둘째") && named.rename("셋째") && named.title == "셋째" && named.vaultTitle == "새 이름" && named.history.count == events)
+        var previous = try JSONSerialization.jsonObject(with:JSONEncoder().encode(named)) as! [String:Any]; previous["vaultTitle"] = nil
+        let reread = try JSONDecoder().decode(Feature.self,from:JSONSerialization.data(withJSONObject:previous))
+        assert(reread.vaultTitle == nil && reread.title == "셋째")
         print("Analysis checks passed")
     }
 }

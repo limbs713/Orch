@@ -271,18 +271,21 @@ actor VaultClient {
     // 목록 조회, 표식 확인, 쓰기 사이에 다른 저장이 끼어들면 같은 폴더를 쓰는 스토리의 문서를 덮어쓰므로, 앱 전체에서 한 번에 하나씩 저장합니다.
     @MainActor private static var queue:Task<Date?,Error>?
     // 완료한 스토리의 설계 문서를 저장하고 그 완료 시각을 돌려줍니다. 차례가 되었을 때 next가 nil이면 쓰지 않습니다.
+    @MainActor static func archive(with client:@escaping @MainActor () async throws -> VaultClient = { try await saved() },began:@escaping @MainActor (Feature) -> Void = { _ in },_ next:@escaping @MainActor () -> (story:Feature,folder:String)?) async throws -> Date? {
         let job = Task { @MainActor [before = queue] in
             // 토큰은 기다리기 전에 조회해서, 함께 시작한 저장이 키체인 조회 한 번을 나눠 씁니다.
             let first = await Task { @MainActor in try await client() }.result
             _ = await before?.result   // 앞선 저장이 실패해도 이어서 실행합니다. 조회 오류를 이보다 먼저 던지면 대기열이 끊겨 저장이 다시 겹칩니다.
             guard let (story,folder) = next() else { return nil as Date? }
             _ = try first.get()
+            try await client().store(story,in:folder,began:began)
             return story.completedAt
         }
         queue = job
         return try await job.value
     }
     // 쓰기 전에 기존 파일의 표식을 모두 확인합니다.
+    private func store(_ f:Feature,in folder:String,began:@MainActor (Feature) -> Void) async throws {
         guard let id = f.workID else { throw VaultError(.other,"스토리의 작업 번호가 없어 저장할 수 없습니다.") }
         let all = try await list(root)
         for target in [name,"\(name) (\(id.uuidString.prefix(8).lowercased()))"] {
@@ -299,6 +302,7 @@ actor VaultClient {
             }
             if taken { continue }   // 이름이 같은 다른 스토리의 폴더
             if let foreign { throw VaultError(.conflict,"Orch가 만들지 않은 문서가 있어 덮어쓰지 않았습니다: \(foreign)") }
+            await began(f)
             for item in writes { try await write(item.path,item.text,in:folder) }
             return
         }
@@ -309,6 +313,7 @@ actor VaultClient {
 // MARK: 완료한 스토리 저장
 extension Feature {
     var needsArchive:Bool { managed && workID != nil && completedAt != nil && completedAt != vaultSavedAt }
+    /// 문서를 쓰기 시작한 이름을 기억한다. 이후에 이름을 바꿔도 같은 폴더와 파일을 갱신한다.
 }
 func completions(_ items:[Feature]) -> [UUID:Date] {
     items.reduce(into:[:]) { if let id = $1.workID { $0[id] = $1.completedAt } }
@@ -322,6 +327,9 @@ extension Workspace {
         Task { @MainActor in
             var saved:Date?, failure:String?
             do {
+                saved = try await VaultClient.archive(began:{ story in
+                    if let i = items.firstIndex(where:{ $0.workID == id }) { items[i].wrote(as:story); save() }
+                }) {   // 기다리는 동안 되돌리거나 삭제했으면 쓰지 않습니다.
                     return (story,folder)
                 }
             } catch { failure = error.localizedDescription }
@@ -970,6 +978,32 @@ final class MockVault: @unchecked Sendable {
         // 갱신: 표식이 있는 파일은 바꾸고 사용자의 다른 파일은 그대로 둡니다. 이름의 대소문자만 다른 폴더도 같은 폴더로 봅니다.
         mock.with { m in for key in saved.keys { m.files[key] = docMarker(first.workID!) + "이전" }; m.files[base + "메모.md"] = "사용자" }
         try await save(first); precondition(mock.with { $0.files } == saved.merging([base + "메모.md":"사용자"]) { $1 })
+        // 이름을 바꿔도 저장한 문서를 찾고 같은 경로를 갱신합니다. 저장한 적 없는 스토리는 새 이름의 폴더를 씁니다.
+        let kept0 = mock.with { $0.files }
+        mock.with { $0.files = saved }
+        var renamed = first; renamed.vaultSavedAt = renamed.completedAt; precondition(renamed.rename("복사 개선"))
+        let found = try await writer.documents(of:renamed,in:"docs"); precondition(found.count == count)
+        renamed.vaultSavedAt = nil; try await save(renamed)
+        let updated = mock.with { $0.files }
+        precondition(Set(updated.keys) == Set(saved.keys) && updated.contains { $0.key.hasPrefix(base + "LLD_") && $0.value.contains("복사 개선") })
+        var unsaved = story("저장 전"); precondition(unsaved.rename("저장 후") && unsaved.vaultTitle == nil); try await save(unsaved)
+        precondition(mock.with { $0.files.keys.filter { $0.hasPrefix("docs/Orch/저장 후/") }.count } == count)
+        // 이름은 문서를 쓰기 시작할 때 기억합니다. 그 전에 실패하면 새 이름의 폴더에, 일부만 쓰고 실패하면 원래 폴더에 저장합니다.
+        @MainActor final class Box { var story:Feature, began = 0; nonisolated init(_ story:Feature) { self.story = story } }
+        @discardableResult func attempt(_ box:Box) async -> Date? { try? await VaultClient.archive(with:{ writer },began:{ box.began += 1; box.story.wrote(as:$0) }) { (box.story,"docs") } }
+        func folderCount(_ name:String) -> Int { mock.with { $0.files.keys.filter { $0.hasPrefix("docs/Orch/\(name)/") }.count } }
+        let clash = Box(story("충돌")); mock.with { $0.files = ["docs/Orch/충돌/LLD_충돌.md":"# 내 문서\n"] }
+        var date = await attempt(clash); var calls = clash.began; precondition(date == nil && calls == 0)
+        date = await attempt(clash); precondition(date != nil && folderCount("충돌 해결") == count && folderCount("충돌") == 1)
+        let half = Box(story("부분 저장")), end = "docs/Orch/부분 저장/" + FeatureDocuments(f:half.story).files().keys.sorted().last!
+        mock.with { $0.files = [:]; $0.failing = { name,path in name == "create_vault_file" && path == end ? "디스크 오류" : nil } }
+        date = await attempt(half); calls = half.began; precondition(date == nil && calls == 1 && folderCount("부분 저장") == count - 1)
+        let again2 = await MainActor.run { half.story.rename("부분 저장 뒤") }; precondition(again2)
+        mock.with { $0.failing = { _,_ in nil } }; date = await attempt(half)
+        precondition(date != nil && folderCount("부분 저장") == count && mock.with { $0.files.count } == count)
+        let unlisted = Box(story("목록 실패")); mock.with { $0.files = [:]; $0.failing = { name,_ in name == "list_vault_files" ? "읽을 수 없음" : nil } }
+        date = await attempt(unlisted); calls = unlisted.began; let remembered = unlisted.story.vaultTitle; precondition(date == nil && calls == 0 && remembered == nil)
+        mock.with { $0.failing = { _,_ in nil }; $0.files = kept0 }
         // 이름이 같은 다른 스토리는 작업 번호를 붙인 폴더에 저장하고, 다시 저장해도 같은 폴더를 씁니다.
         let second = story("행사: 복사"), suffix = "docs/Orch/행사- 복사 (\(second.workID!.uuidString.prefix(8).lowercased()))/"
         for _ in 0..<2 { try await save(second); let now = mock.with { $0.files }; precondition(saved.allSatisfy { now[$0.key] == $0.value } && now.filter { $0.key.hasPrefix(suffix) }.count == count && now.count == count * 2 + 1) }

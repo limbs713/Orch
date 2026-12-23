@@ -50,11 +50,16 @@ struct OrchButton: ButtonStyle {
 struct OrchInput: View {
     let hint:String
     @Binding var text:String
+    var axis = Axis.horizontal, lineLimit = 1...1, secure = false, small = false, autofocus = false
     @FocusState private var focused:Bool
     @Environment(\.isEnabled) private var enabled
     var body:some View {
         Group { if secure { SecureField(hint,text:$text) } else { TextField(hint,text:$text,axis:axis).lineLimit(lineLimit) } }
             .textFieldStyle(.plain).focused($focused).focusEffectDisabled()
+            .font(.system(size:small ? 13 : 14)).accessibilityLabel(hint).padding(.horizontal,small ? 8 : 12).padding(.vertical,axis == .vertical ? 10 : 0).frame(minHeight:small ? 28 : 38)
+            .background(.white,in:RoundedRectangle(cornerRadius:small ? 7 : 9))
+            .overlay(RoundedRectangle(cornerRadius:small ? 7 : 9).strokeBorder(focused ? purple : ink.opacity(0.22),lineWidth:focused ? 1.5 : 1)).opacity(enabled ? 1 : 0.45)
+            .task { if autofocus { focused = true } }   // onAppear는 포커스를 가진 다른 입력란이 함께 사라질 때 포커스를 주지 못한다.
     }
 }
 struct OrchToggle: ToggleStyle {
@@ -179,6 +184,16 @@ struct StoryDot: View {
                 }
             } else { Circle().fill(color) }
         }.frame(width:7,height:7)
+    }
+}
+/// 목록의 줄에서 이름을 고치는 입력란. Enter는 저장이고 Esc는 취소(nil)이다.
+struct RenameField: View {
+    let hint:String
+    @State private var text:String
+    let done:(String?) -> Void
+    init(_ hint:String,text:String,done:@escaping (String?) -> Void) { self.hint = hint; _text = State(initialValue:text); self.done = done }
+    var body:some View {
+        OrchInput(hint:hint,text:$text,small:true,autofocus:true).onSubmit { done(text) }.onExitCommand { done(nil) }.help("Enter를 누르면 저장하고 Esc를 누르면 취소합니다.")
     }
 }
 struct OrchMenu<Content:View>: View {
@@ -418,7 +433,19 @@ struct Workspace: View {
     func storyRow(_ i:Int) -> some View {
         let name = a.title
         return HStack(spacing:0) {
+                HStack { StoryDot(state:state); RenameField("스토리 이름",text:a.title) { name in renaming = nil; if let name { rename(i,name) } } }
+                    .padding(.leading,9).padding(.trailing,3).padding(.vertical,3)
+            } else {
+                Button { focus(i) } label: {
+                            .help("이름 수정").accessibilityLabel("\(a.title) 이름 수정")
+                    }
+                }
             }
+    }
+    func rename(_ i:Int,_ name:String) {
+        guard items.indices.contains(i), items[i].rename(name) else { return }
+        save()
+        // 작업 중에 문서를 고치면 에이전트의 변경으로 보일 수 있고 끝나면 어차피 갱신한다. 완료한 스토리의 문서는 이미 merge된 것이라 바꾸지 않는다.
     }
     var footer: some View {
         HStack {

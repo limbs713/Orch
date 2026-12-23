@@ -498,6 +498,7 @@ extension Integration {
     /// GraphQL은 실패해도 HTTP 200을 반환한다. 서버의 문장은 그대로 보여 주지 않고 원인만 분류한다.
     private static func reason(_ reply:JSON?) -> String {
         let types = rows(reply?["errors"]).map { text($0["type"]) + " " + text($0["message"]) }.joined(separator:" ")
+        if ["FORBIDDEN","INSUFFICIENT_SCOPES","not accessible"].contains(where:types.contains) { return "GitHub 토큰의 권한이 부족합니다. Pull requests와 Contents 권한을 확인해 주세요." }
         if types.contains("RATE_LIMITED") { return "GitHub에 보낸 요청이 많아 제한되었습니다. 잠시 후 다시 확인해 주세요." }
         return "GitHub에서 PR을 찾거나 처리하지 못했습니다. 프로젝트 이름과 권한을 확인해 주세요."
     }

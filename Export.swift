@@ -41,6 +41,7 @@ struct ExportButton: View {
 
 struct FeatureDocuments {
     let f: Feature
+    var name: String? = nil   // 파일 이름에 쓸 이름. 없으면 지금 이름
     private var slug: String {
         return name.isEmpty || name.utf8.count > 190 ? "feature" : name
     }
@@ -565,6 +566,15 @@ extension String { var nonEmpty: String? { isEmpty ? nil : self } }
         feature.step = 5; feature.results = ["FR.01.UNIT.001":"통과"]
         feature.invalidate(after:1)
         precondition(feature.designLevel == 1 && feature.plans[0].function.isEmpty && feature.versions?.count == 2 && feature.results == nil)
+        // 이름을 바꾸면 같은 폴더에 새 이름의 문서만 남고 사용자의 문서는 그대로 둔다. 다시 설계해도 새 이름을 유지한다.
+        precondition(feature.rename("빈자리 개선"))
+        try feature.syncDocs(root:root)
+        let renamed = try FileManager.default.contentsOfDirectory(atPath:folder.path).filter { $0.hasSuffix(".md") }
+        precondition(renamed.contains("LLD_빈자리-개선.md") && !renamed.contains { $0.contains("열람실-빈자리-보기") } && renamed.contains("notes.md"))
+        let kept = try String(contentsOf:other,encoding:.utf8); precondition(kept == "직접 작성한 문서")
+        var redesigned = feature; redesigned.invalidate(after:0); redesigned.step = 1; try redesigned.acceptDesign(contract,stage:1)
+        precondition(redesigned.title == "빈자리 개선")
+        try "직접 작성한 문서".write(to:folder.appendingPathComponent("LLD_빈자리-개선.md"),atomically:true,encoding:.utf8)
         do { try feature.syncDocs(root:root); preconditionFailure() } catch {}
         // 상세 설계의 "신규 제안" 표시, 중복 번호, 작성 과정 설명을 정리한다. 실패 항목은 모아서 한 번에 알린다.
         do {

@@ -6,7 +6,12 @@ struct Integration: Codable, Identifiable, Equatable, Sendable {
         case gerrit = "Gerrit", gitlab = "GitLab", github = "GitHub"
         /// 화면과 오류 문구에서 부르는 인증 값의 이름
         var secret: String { self == .gerrit ? "HTTP 비밀번호" : "토큰" }
+        /// 토큰을 만들 때 선택할 권한. 서비스 화면에서 찾아야 하므로 이름을 그대로 적는다. Gerrit의 HTTP 비밀번호에는 권한 선택이 없다.
+        var permissions: [(use:String,scopes:[String])] {
             switch self {
+            case .gerrit: []
+            case .gitlab: [("리뷰 보기",["read_api","read_repository"]),("답글과 승인까지",["api","read_repository"])]
+            case .github: [("리뷰 보기",["Contents · Read-only","Pull requests · Read-only"]),("답글과 승인까지",["Contents · Read-only","Pull requests · Read and write"])]
             }
         }
     }
@@ -729,6 +734,7 @@ struct IntegrationSettings: View {
                 VStack(spacing:12) {
                     Image(systemName:"arrow.triangle.branch").font(.system(size:28,weight:.medium)).foregroundStyle(purple)
                     Text("연결한 저장소 서비스가 없습니다.").font(.system(size:17,weight:.bold))
+                    Text("Gerrit, GitLab, GitHub를 연결하면 리뷰를 앱에서 보고 답글을 보낼 수 있습니다.\nsquash로 merge한 스토리도 merge된 것으로 확인합니다.\n연결하지 않으면 이 Mac의 SSH 키와 Git 인증으로 merge 여부만 확인합니다.").multilineTextAlignment(.center).lineSpacing(4)
                 }.frame(maxWidth:.infinity).frame(height:240).background(mist,in:RoundedRectangle(cornerRadius:14))
             } else { ScrollView { VStack(spacing:12) { ForEach(items) { card($0) } }.padding(2) } }
             if locked { HStack {
@@ -782,6 +788,23 @@ struct IntegrationSettings: View {
     }
 }
 
+struct PermissionGuide: View {
+    let kind:Integration.Kind
+    var body: some View {
+        VStack(alignment:.leading,spacing:8) {
+            Text(kind == .gerrit ? "HTTP 비밀번호에는 선택할 권한이 없습니다.\nGerrit에서 이 계정에 허용한 변경과 점수만 사용할 수 있습니다." : kind == .github ? "Fine-grained 토큰을 만들 때 사용할 기능에 맞는 권한을 선택해 주세요." : "토큰을 만들 때 사용할 기능에 맞는 권한을 선택해 주세요.").fixedSize(horizontal:false,vertical:true)
+            ForEach(kind.permissions,id:\.use) { item in
+                HStack(spacing:6) {
+                    Text(item.use).fontWeight(.semibold).frame(width:104,alignment:.leading)
+                    ForEach(item.scopes,id:\.self) { pill($0,purple).fixedSize() }
+                }
+            }
+            if kind == .github { Text("파이프라인 상태도 보려면 Commit statuses를 Read-only로 선택해 주세요.\n코멘트를 해결 처리하려면 Contents도 Read and write로 선택해 주세요.").fixedSize(horizontal:false,vertical:true) }
+            Text("리뷰 화면에서 버튼을 누르기 전에는 \(kind.rawValue)의 내용을 바꾸지 않습니다.\n\(kind == .gerrit ? "비밀번호는" : "토큰은") 이 Mac의 키체인에만 저장합니다.").fixedSize(horizontal:false,vertical:true)
+        }.font(.callout)
+    }
+}
+
 private struct IntegrationEditor: View {
     let original: Integration, existing: Bool, names: [String], close: () -> Void
     /// nil이면 삭제한다.
@@ -811,9 +834,11 @@ private struct IntegrationEditor: View {
                     Text("인증").bold()
                     OrchSegment(selection:$draft.ssh,options:[(false,draft.kind == .gerrit ? "HTTP 비밀번호" : "액세스 토큰"),(true,"SSH만 사용")]).accessibilityLabel("인증").onChange(of:draft.ssh) { _,_ in changed() }
                     if draft.ssh {
+                        Text("이 Mac의 SSH 키로 merge 여부만 확인합니다. 리뷰를 보거나 답글과 \(draft.kind == .gerrit ? "점수를 보내려면 HTTP 비밀번호를" : "승인을 보내려면 액세스 토큰을") 사용해 주세요. 연결 상태는 프로젝트 설정의 저장소 탭에서 확인할 수 있습니다.").font(.callout).fixedSize(horizontal:false,vertical:true)
                     } else {
                         if draft.kind == .gerrit { OrchInput(hint:"사용자 이름",text:$draft.username).onChange(of:draft.username) { _,_ in changed() } }
                         OrchInput(hint:reuse ? "비워 두면 저장된 값을 사용합니다." : draft.kind == .gerrit ? "Gerrit 설정에서 만든 HTTP 비밀번호" : "액세스 토큰",text:$secret,secure:true).onChange(of:secret) { _,_ in changed() }
+                        PermissionGuide(kind:draft.kind)
                         HStack(spacing:12) {
                             Button(busy ? "확인 중…" : "연결 확인") { verify() }.disabled(!valid)
                             if !draft.account.isEmpty { Text("연결됨 · \(draft.account)").foregroundStyle(green) }
