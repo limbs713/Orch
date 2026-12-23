@@ -40,6 +40,8 @@ struct AnalysisJob: Codable, Identifiable {
     }
     var directory:URL { rules == nil ? Self.folder(id) : Self.jobs.appendingPathComponent("orch-\(id)") }
     /// 이어받지 않을 작업을 정리한다. 끝났거나 이전에 취소를 남긴 작업의 폴더는 지우고, 나머지에는 취소를 남긴다. 워커와 hook은 폴더가 없어져도 스스로 멈춘다.
+    /// wait은 취소를 남긴 뒤 워커가 스스로 에이전트를 끝낼 때까지 기다리는 시간(초)이고, 명령 실행을 허용한 작업의 `stop()`과 같다.
+    static func clean(keeping ids:Set<UUID>,wait:Double = 15) {
         let fm = FileManager.default
         for url in (try? fm.contentsOfDirectory(at:jobs,includingPropertiesForKeys:nil)) ?? [] {
             guard let folder = try? Command.folder(url.path), let id = UUID(uuidString:String(folder.lastPathComponent.dropFirst(5))), !ids.contains(id) else { continue }
@@ -47,6 +49,11 @@ struct AnalysisJob: Codable, Identifiable {
                 if running(in:folder) == nil { try? fm.removeItem(at:folder); continue }
                 // 워커가 먼저 죽었으면 에이전트만 남아 있다. 폴더를 지우면 찾을 수 없으므로 끝낸 뒤에 지운다. 앱의 시작이 늦어지지 않도록 기다리지 않는다.
                 Task.detached(priority:.utility) { endAgent(in:folder,tries:50); if running(in:folder) == nil { try? FileManager.default.removeItem(at:folder) } }
+            } else {
+                try? Data().write(to:folder.appendingPathComponent("cancel"))
+                // 워커가 이미 죽었으면 취소를 확인할 수 없어 에이전트가 다음 앱 실행까지 남는다. 폴더는 다음에 지운다.
+                Task.detached(priority:.utility) { try? await Task.sleep(for:.seconds(wait)); endAgent(in:folder,tries:50) }
+            }
         }
     }
     /// 작업 폴더에 기록한 에이전트가 아직 실행 중이면 그 번호. 끝난 에이전트의 번호를 다른 프로세스가 다시 쓸 수 있으므로 시작 시각까지 같아야 한다.
@@ -330,11 +337,16 @@ extension AnalysisJob {
         try? Data(message.utf8).write(to:job.file("done"),options:.atomic)
     }
     /// 도구를 실행하던 중에 끝났으면 그때의 상태를 기록한다. 앱이 나중에 기록하면 그 사이에 사용자가 고친 파일까지 에이전트의 변경이 된다.
+    private func closeChange() { if let id = openChange() { try? Command.finish(id,in:directory) } }
+    /// 마지막 기록이 아직 결과가 나오지 않은 호출이면 그 번호.
     /// 거부된 명령처럼 결과가 이미 나온 호출은 그 뒤에 사용자가 파일을 고쳤을 수 있어 채우지 않는다. 그러면 그 구간에 바뀐 파일은 되돌리지 않는다.
+    private func openChange() -> String? {
+        guard let last = Command.changes(in:directory).last, last.after == nil else { return nil }
         let answered = String(decoding:(try? Data(contentsOf:file("stdout"))) ?? Data(),as:UTF8.self).split(separator:"\n").contains { line in
             guard let o = Self.object(String(line)), o["type"] as? String == "user", let content = (o["message"] as? [String:Any])?["content"] as? [[String:Any]] else { return false }
             return content.contains { $0["tool_use_id"] as? String == last.id }
         }
+        return answered ? nil : last.id
     }
     func execute() throws {
         print("Orch  /  \(stages[stage])\n\(agent.label)"); fflush(stdout)
@@ -377,10 +389,13 @@ extension AnalysisJob {
         log("작업 내용을 전달했습니다. 응답을 기다리고 있습니다.")
         // 명령 실행을 허용한 작업은 Claude Code가 실행 중인 명령의 프로세스까지 정리하도록 더 기다린다.
         func end() {
+            // Claude Code는 SIGTERM을 받으면 실행하던 명령의 결과를 쓰고 끝나므로, 끝난 뒤에는 결과가 이미 나온 호출과 구분할 수 없다.
+            let open = openChange()
             task.terminate()
             for _ in 0..<(rules == nil ? 10 : 50) where task.isRunning { Thread.sleep(forTimeInterval:0.1) }
             if task.isRunning { kill(task.processIdentifier,SIGKILL) }
             task.waitUntilExit()
+            if let open { try? Command.finish(open,in:directory) }
         }
         /// 다시 시작해야 하면 그 이유. SessionStart hook은 init보다 먼저 실행되므로 init이나 대화가 나왔는데 ready가 없으면 hook이 동작하지 않는 것이다.
         func problem() -> String? {
@@ -545,6 +560,18 @@ extension AnalysisJob {
         r = try run("touch cancel; exit 1"); precondition(r.calls == [all] && r.reason == nil && r.error == "작업을 취소했습니다.","\(r)")
         r = try run("exec sleep 30",limit:2); precondition(!r.calls.contains(fallback) && r.reason == nil && r.error?.contains("응답을 받지 못했습니다") == true,"\(r)")
 
+        // 명령을 실행하는 중에 중단하거나 시간이 초과되면, 신호를 받은 에이전트가 그 명령의 결과를 쓰고 끝나도 끝난 뒤의 상태를 기록한다. 신호를 보내기 전에 결과가 나온 호출은 채우지 않는다.
+        for (answered,limit) in [(false,1200),(false,8),(true,1200)] {
+            let place = try Worktree.prepare(path:source.path,id:UUID()), before = try Worktree.snapshot(place), answer = #"echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"This command was cut off"}]}}'"#
+            r = try run("trap 'kill $!; sleep 0.3; echo 끝 >> \"\(place.path)/a.txt\"; cat cut; exit 143' TERM; touch ready; \(start); echo 시작 > '\(place.path)/a.txt'; \(answered ? answer : ":"); \(limit == 8 ? "" : "(sleep 0.6; touch cancel) &") sleep 30 & wait",limit:limit) { job in
+                try Command.save(.init(root:place.path),in:job.directory); try JSONEncoder().encode(Command.Change(n:1,id:"t1",path:nil,before:before)).write(to:job.file("change-t1"))
+                try Data((answer.dropFirst(6).dropLast() + "\n").utf8).write(to:job.file("cut"))
+            }
+            let ended = try Worktree.snapshot(place), error = r.error; worker(r.job.id.uuidString)   // 워커가 done을 쓰기 전에 다시 확인해도 결과가 같다.
+            let found = Command.changes(in:r.job.directory).map(\.after), last = try String(contentsOf:place.appendingPathComponent("a.txt"),encoding:.utf8)
+            precondition(r.calls == [all] && error?.contains(limit == 8 ? "응답을 받지 못했습니다" : "취소") == true && last == "시작\n끝\n" && found == [answered ? nil : ended],"\(answered) \(limit): \(found) \(last) \(r)")
+        }
+
         // 답을 기다리는 동안에는 제한 시간(1초)을 세지 않고, 답한 뒤에 다시 센다.
         let clock = Date()
         r = try run("touch ready; \(start); exec sleep 30",limit:4) { job in
@@ -589,6 +616,11 @@ extension AnalysisJob {
         let began = Date(); clean(keeping:[]); let spent = Date().timeIntervalSince(began); precondition(spent < 2 && exists(alone.directory) && !exists(reused.directory),"\(spent)")
         stray.waitUntilExit(); for _ in 0..<500 where exists(alone.directory) { Thread.sleep(forTimeInterval:0.01) }
         precondition(stray.terminationStatus == SIGKILL && !exists(alone.directory) && other.isRunning && Command.born(pid) == born,"\(stray.terminationStatus)")
+        // 취소를 남기지 않은 작업은 워커가 스스로 끝낼 시간을 준 뒤에 에이전트를 끝내고, 폴더는 다음에 지운다.
+        let (orphan,code,birth) = try sleeper(), fresh = try recorded("\(code) \(birth)"), since = Date(); clean(keeping:[],wait:2)
+        let quick = Date().timeIntervalSince(since); Thread.sleep(forTimeInterval:1); let alive = orphan.isRunning, noted = exists(fresh.file("cancel"))
+        for _ in 0..<1000 where orphan.isRunning { Thread.sleep(forTimeInterval:0.01) }
+        precondition(quick < 1 && alive && noted && !orphan.isRunning && orphan.terminationStatus == SIGTERM && exists(fresh.directory) && other.isRunning,"\(quick) \(alive) \(noted) \(orphan.isRunning)")
     }
 }
 #endif

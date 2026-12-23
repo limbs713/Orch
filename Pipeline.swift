@@ -197,6 +197,10 @@ extension Workspace {
         }
         func revert() async {
             // 명령을 실행한 작업은 기록으로 사용자가 고친 파일을 구분해서 되돌린다.
+            let touched = current.touched(), began = current.recorded ?? current.started, changes = Command.changes(in:current.directory)
+            do {
+                let found = try await Task.detached { changes.isEmpty ? try Worktree.revert(root,to:snapshot,touched:touched) : try Worktree.revert(root,to:snapshot,since:began,touched:touched,changes:changes) }.value
+            } catch {
             }
         }
         let raw:String
@@ -234,6 +238,7 @@ extension Workspace {
                     try await Task.detached { try original.rejectManual(others,stage:stage,root:root) }.value
                     if !others.isEmpty { items[id].history.append("\(stages[stage]) · 명령이 바꾼 그 밖의 파일: " + Worktree.list(others)) }
                     if !commanded.notice.isEmpty { items[id].history.append("\(stages[stage]) · " + commanded.notice) }
+                    items[id].noteCommandChanges(commanded.existing + hidden,stage:stage,since:snapshot)
                 }
             } catch { await revert(); throw error }
             await report("에이전트가 수정한 파일 \(files.count)개를 확인했습니다.")
@@ -250,6 +255,7 @@ extension Workspace {
             items[id].registerTests(files.keys.sorted(),stage:stage)
             return
         }
+        if let broken { throw PaneError(broken + " 에이전트가 고친 파일은 작업 공간에 그대로 남아 있습니다.") }
         let evidence = try await Automation.run(feature:items[id],root:root,stage:stage,report:report)
         try Task.checkCancellation()
         var logs = items[id].executionLogs ?? [:]; logs[stage] = String(evidence.log.suffix(24000)); items[id].executionLogs = logs
@@ -290,6 +296,7 @@ private func jobFeatureID(_ feature:Feature) throws -> UUID {
 }
 
 extension AnalysisJob {
+    }
         let common = "\n\n여기까지가 요청과 자료입니다. 다음은 작업 방법입니다.\n모든 답변과 설명은 한국어로 작성하세요. 코드, 식별자, 경로, API 이름, JSON 키와 정해진 값은 원문을 유지하고, 자료에서 인용하는 구절은 번역하지 말고 그대로 옮기세요."
         guard files || todo else { return common }
         let start = common + (files ? "\n작업 공간의 파일을 직접 검색하고 읽을 수 있습니다. 필요한 파일을 확인한 뒤 작업하세요." : "")

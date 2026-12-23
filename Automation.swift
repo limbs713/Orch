@@ -169,6 +169,8 @@ extension Feature {
     /// 잠금 파일과 실행 결과. 이런 파일만 바뀌었으면 구현하거나 테스트를 작성한 것이 아니다.
     private static func isOutput(_ path:String) -> Bool { path.lowercased().range(of:#"(-lock\.(json|ya?ml)|\.(lock|lockb|sum|out|log))$"#,options:.regularExpression) != nil }
     /// 명령이 바꾼 기존 파일 가운데 이 단계에서 고치면 안 되는 파일을 저장하고 이력에 적는다. 3단계에서는 테스트, 4~6단계에서는 구현이다. 실패로 처리하지 않는다.
+    /// `git diff <번호> -- <경로>`는 아직 커밋하지 않은 파일을 지워진 것으로 보여 주므로, 작업 전의 파일(<번호>:<경로>)과 지금의 파일을 비교하게 한다.
+    mutating func noteCommandChanges(_ paths:[String],stage:Int,since snapshot:String) {
         let found = paths.filter { path in
             let test = Self.isTestPath(path.lowercased().components(separatedBy:"/")), other = Self.isDocument(path) || path.lowercased().hasSuffix(".md") || Self.isOutput(path)
         }
@@ -505,6 +507,7 @@ enum Automation {
             try Data((["{\"type\":\"system\",\"subtype\":\"init\"}"] + lines).joined(separator:"\n").utf8).write(to:job.file("stdout"))
         }
         func written() throws -> [String:String] { try Worktree.written(root,since:job.snapshot!,touched:job.touched()) }
+        func revert() throws { let found = try Worktree.revert(root,to:job.snapshot!,touched:job.touched()); if found.failed { throw PaneError(found.text) } }
         try agent([("Edit","app.py"),("Write","helper.py"),("Write","tests/test_extra.py"),("Read","test_new.py"),("TaskUpdate","test_new.py")])
         precondition(job.touched().count == 3)
         try write("app.py","def add(a,b): return a+b  # agent\n"); try write("helper.py","def helper(): pass\n"); try write("tests/test_extra.py","def test_x(): assert True\n")
@@ -586,12 +589,18 @@ enum Automation {
         try write("app.py","# command\n"); try write("README.md","command\n"); try write("yarn.lock","command\n"); try write(service,"command\n"); try write("test_kept.py",one + "# command\n"); try fm.removeItem(at:path("test_new.py")); try write("test_fresh.py",one)
         let after = [Command.Change(n:1,id:"c1",path:nil,before:settled,after:try Worktree.snapshot(root))], unseen = try Worktree.unrecorded(root,since:ready), existing = try Worktree.commanded(root,since:settled,touched:[path("test_new.py").path],changes:after).existing + unseen
         precondition(unseen == [service] && Set(existing) == [service,"README.md","app.py","test_kept.py","test_new.py","yarn.lock"],"\(existing)")
+        var noted = kept; noted.step = 4; let log = noted.history.count; noted.noteCommandChanges(existing,stage:4,since:settled); noted.noteCommandChanges(["README.md","docs/orch-api.json","yarn.lock","tests/a.py"],stage:5,since:settled)
+        // 이력에 적은 명령으로 바뀐 내용을 볼 수 있다. test_kept.py는 커밋하지 않은 파일이다.
+        let shell = noted.history.last!.components(separatedBy:"`")[1].split(separator:" ").dropFirst().map(String.init)
+        for name in ["app.py","test_kept.py"] { let seen = try Worktree.git(root,shell.map { $0.replacingOccurrences(of:"<경로>",with:name) }); precondition(seen.contains("\n+# command\n") && !seen.contains("deleted file"),"\(shell) \(seen)") }
         // 3단계에서 명령이 기존 테스트를 바꿨으면 사용자가 확인하기 전에는 자동으로 넘어가지 않는다.
         noted = kept; noted.step = 3; noted.commandChanges = nil
         func finish(_ changed:[String],passed:Bool = true) {
+            noted.noteCommandChanges(changed,stage:3,since:settled); noted.failed = !passed
             if passed { noted.completedTasks = Set(noted.requirements.indices); noted.implementationNote = "app.py"; noted.repairReason = nil } else { noted.reopen(3,reason:"검증 실패") }
         }
         finish(["app.py"]); precondition(noted.continues && noted.commandChanges == nil)
+        finish(existing,passed:false); let first = [service,"test_kept.py","test_new.py"]; precondition(noted.history.contains { $0.hasPrefix("\(stages[3]) · 명령으로 바뀐 기존 테스트: test_kept.py, test_new.py, \(service). ") } && !noted.continues && noted.commandChanges == [3:first],"\(noted.commandChanges ?? [:])")
         for _ in 0..<3 { finish(["test_kept.py"],passed:false) }; finish([]); precondition(noted.blocker == nil && !noted.continues && noted.commandChanges == [3:first])   // 자동으로 세 번 다시 시도한 뒤 사용자가 다시 실행함
         noted.goBack(); noted.invalidate(after:2); noted.designLevel = 2; noted.edits = kept.edits; noted.gates[2] = false; noted.step = 3; finish(["test_app.py"]); precondition(!noted.continues && noted.commandChanges == [3:[service,"test_app.py","test_kept.py","test_new.py"]])   // 넘어가기 전에 설계를 바꿈
         let loaded = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(noted)); precondition(loaded.commandChanges == noted.commandChanges)
@@ -654,6 +663,7 @@ enum Automation {
         }
         // .git, 무시 목록, 민감한 이름
         do { _ = try Worktree.written(root,since:job.snapshot!,touched:[path(".git").path]); fatalError("git file") } catch {}
+        let refused = try Worktree.revert(root,to:job.snapshot!,touched:[path(".git").path]); precondition(refused.failed && refused.count == 0,"\(refused)")
         precondition(fm.fileExists(atPath:path(".git").path))
         try write(".gitignore","out/\n"); job.snapshot = try Worktree.snapshot(root)
         do { _ = try Worktree.written(root,since:job.snapshot!,touched:[path("out/gen.js").path]); fatalError("ignored path") } catch {}

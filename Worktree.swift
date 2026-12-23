@@ -740,7 +740,9 @@ enum Worktree {
         return stride(from:0,to:fields.count - 1,by:2).map { let info = fields[$0].split(separator:" ").map(String.init); return (status:info[4],path:fields[$0+1],old:info[2],new:info[3]) }
     }
     /// 작업 전후 스냅샷의 실제 변경(Git이 본 경로) 중 에이전트가 건드린 파일에 해당하는 항목. 대응되지 않는 변경(작업 중 사용자가 고친 파일)은 제외한다.
+    private static func changes(_ root:URL,since snapshot:String,now:String,touched:[String]) throws -> [Difference] {
         let keys = Set(touched.map { key($0,root) })
+        return try compare(root,snapshot,now).filter { keys.contains(key($0.path,root)) }
     }
     /// 작업 전 스냅샷, 도구 호출마다의 실행 전후, 지금의 tree를 순서대로 비교해 누가 바꾼 파일인지 구분한다. 양쪽에 모두 있으면 함께 고친 파일이다.
     /// 사용자가 고쳤다가 되돌려 놓은 파일도 사용자의 변경에 남지만, 되돌리지 않는 쪽이므로 안전하다.
@@ -797,20 +799,37 @@ enum Worktree {
             guard try allowed(relative) && !ignored(relative,root) else { throw Problem("허용하지 않는 경로이거나 민감한 파일입니다: \(relative.prefix(150))") }
         }
         var files = [String:String]()
+        for change in try changes(root,since:snapshot,now:self.snapshot(root),touched:touched) where change.status != "D" && !except.contains(change.path) {
             guard let text = try? String(contentsOf:target(change.path,root),encoding:.utf8) else { throw Problem("허용하지 않는 경로이거나 텍스트가 아닌 파일입니다: \(change.path.prefix(150))") }
             files[change.path] = text
         }
         guard files.count <= 100, files.values.reduce(0, { $0 + $1.utf8.count }) <= 4_000_000 else { throw Problem("적용할 파일이 없거나 변경 범위가 너무 큽니다.") }
         return files
     }
+    /// 이력에 적을, 되돌리기 전과 작업 전의 파일을 보는 방법. now는 되돌리기 전의 tree이고 기록하지 못했으면 nil이다.
+    static func views(_ snapshot:String,now:String? = nil) -> String {
+        (now.map { "되돌리기 전의 파일은 약 2주 동안 작업 폴더에서 `git show \($0):<경로>`로, 작업 전의 파일은 " } ?? "작업 전의 파일은 약 2주 동안 작업 폴더에서 ") + "`git show \(snapshot):<경로>`로 볼 수 있습니다."
+    }
+    /// 에이전트의 변경만 스냅샷 상태로 되돌리고, 명령을 실행한 작업의 되돌리기와 같은 값을 돌려준다. 수정·삭제된 파일은 복원하고, 작업 전 tree에 없던 추가 파일만 지운다.
         try validate(root)
+        let mine = Set(touched.map { key($0,root) })
+        var done = [String](), kept = [String](), notes = [String](), now:String?
         do {
+            let tree = try self.snapshot(root); now = tree
+            try restore(root,to:snapshot,changes(root,since:snapshot,now:tree,touched:touched),done:&done) { path in
                 // Edit와 Write는 파일을 폴더로 바꾸거나 폴더를 파일로 바꾸지 않으므로 사용자가 바꾼 것이다. 복원하면 그 자리에 있는 사용자의 파일이 지워진다.
+                // 사용자가 지운 폴더의 자리에 에이전트가 만든 파일은 사용자의 파일이 아니다. 링크는 에이전트가 만들 수 없고, key가 링크의 대상과 같으므로 언제나 사용자의 것으로 본다.
+                func type(_ path:String) -> FileAttributeType? { (try? fm.attributesOfItem(atPath:root.appendingPathComponent(path).path))?[.type] as? FileAttributeType }
+                guard type(path) == .typeDirectory || parents(path).dropFirst().contains(where:{ up in let kind = type(up); return kind != nil && kind != .typeDirectory && !(kind == .typeRegular && mine.contains(key(up,root))) }) else { return false }
                 kept.append(path); return true
             }
         } catch { notes.append(error.localizedDescription) }
         if !kept.isEmpty { notes.append("같은 자리에 사용자가 만든 폴더나 파일이 있어 되돌리지 않은 파일이 있습니다: " + kept.sorted().joined(separator:", ") + ".") }
         let lost = try unknown(touched,root).subtracting(kept)
+        if !lost.isEmpty { notes.append("작업 전 상태를 알 수 없어 되돌리지 못한 파일이 있습니다: " + lost.sorted().joined(separator:", ") + ".") }
+        let files = list(done.sorted())
+        var text = notes.isEmpty ? "에이전트가 수정한 파일을 작업 전 상태로 되돌렸습니다" + (done.isEmpty ? "." : ": \(files).") : "되돌리기 실패 · " + notes.joined(separator:" ") + (done.isEmpty ? "" : " 되돌린 파일: \(files).")
+        if !done.isEmpty || !notes.isEmpty { text += " " + views(snapshot,now:now) }
     }
     /// 스냅샷에 기록되지 않아 작업 전 상태를 알 수 없는 파일.
     private static func unknown(_ touched:[String],_ root:URL) throws -> Set<String> {
@@ -859,6 +878,7 @@ enum Worktree {
             }
         } catch { failure = error.localizedDescription }
         var text = failure.map { "되돌리기 실패 · " + $0 + (done.isEmpty ? "" : " 그 전에 되돌린 파일: \(files).") } ?? (done.isEmpty ? "되돌린 파일이 없습니다." : "에이전트가 수정한 파일을 작업 전 상태로 되돌렸습니다: \(files).")
+        text += " " + views(snapshot,now:now)
         if !earlier.isEmpty { text += " " + earlier }
         if changes.contains(where:{ $0.path == nil }) { text += " Git이 무시하는 파일과 민감한 파일은 확인할 수 없어, 명령이 바꿨다면 그대로 남아 있습니다." }
     }
@@ -1143,11 +1163,14 @@ enum Worktree {
             return history[range.upperBound...].components(separatedBy:". 되돌리기 전의")[0].components(separatedBy:", ")
         }
         func expect(_ kept:[String],_ files:[String:String?],_ name:String) throws {
+            let found = try undo(); precondition(found == kept && left == kept.count,"\(name): \(left) \(history)")
             for (path,value) in files { precondition(text(path) == value,"\(name), \(path): \(text(path) ?? "없음")\n\(history)") }
         }
 
         try start(); try agent { try user(["a.txt":"command\n"]) }; try user(["a.txt":"user\n"]); try agent { try user(["b.txt":"command\n"]) }
         try expect(["a.txt"],["a.txt":"user\n","b.txt":"b\n"],"명령 사이에 사용자가 고침")
+        // 되돌리기 전과 작업 전의 내용은 이력에 적은 번호로 볼 수 있다.
+        let shown = try history.components(separatedBy:"git show ").dropFirst().map { try Worktree.git(root,["show",$0.prefix(40) + ":b.txt"]) }; precondition(shown == ["command\n","b\n"] && history.contains("Git이 무시하는 파일과 민감한 파일은 확인할 수 없어"))
         try start(); try user(["a.txt":"user\n"]); try agent { try user(["a.txt":"user formatted\n","b.txt":"formatted\n"]) }
         try expect(["a.txt"],["a.txt":"user formatted\n","b.txt":"b\n"],"사용자가 고친 파일을 포맷터가 다시 씀")
         try start(); try agent { try user(["a.txt":"command\n","b.txt":"command\n"]) }; try user(["a.txt":"user\n","mine.txt":"user\n"])
@@ -1166,6 +1189,7 @@ enum Worktree {
         try start(); try agent(ended:false) { try user(["a.txt":"command\n"]) }; try agent { try user(["b.txt":"command\n"]) }
         try expect(["a.txt"],["a.txt":"command\n","b.txt":"b\n"],"중간 명령에 after가 없음")
         try start(); try agent { try user(["b.txt":"command\n"]) }; try agent(ended:false) { try user(["a.txt":"command\n"]) }; try user(["c.txt":"user\n"])
+        try expect(["a.txt","c.txt"],["a.txt":"command\n","b.txt":"b\n","c.txt":"user\n"],"마지막 명령에 after가 없음"); precondition(history.contains("누가 바꿨는지 알 수 없거나"),history)
         try start(); try agent("a.txt",ended:false) { try user(["a.txt":"edit\n","b.txt":"user\n"]) }
         try expect(["a.txt"],["a.txt":"edit\n","b.txt":"user\n"],"Edit에 after가 없음")
 
@@ -1207,14 +1231,24 @@ enum Worktree {
         try start(); for path in ["a.txt","b.txt","c.txt","dir/x.txt",korean,"new.txt","locked/new.txt","token.txt"] { try agent(path) { if path != "token.txt" { try user([path:"edit\n"]) } } }
         for path in ["a.txt","c.txt","dir","한글 폴더"] { try fm.removeItem(at:url(path)) }; try fm.createDirectory(at:url("c.txt"),withIntermediateDirectories:false)
         try user(["a.txt/mine.txt":"user\n","a.txt/(1).log":"user\n","dir":"user\n","mine/x.txt":"user\n"]); try fm.createSymbolicLink(atPath:url("한글 폴더").path,withDestinationPath:"mine"); try mode("locked",0o555)
+        let stuck = try Worktree.revert(root,to:base,touched:touched), problem = stuck.text; try mode("locked",0o755)
         let own = ["a.txt/mine.txt","a.txt/(1).log","dir","mine/x.txt"].map(text), link = try? fm.destinationOfSymbolicLink(atPath:url("한글 폴더").path)
         precondition(own == Array(repeating:"user\n",count:4) && link == "mine" && text("b.txt") == "b\n" && text("new.txt") == nil,"사용자가 만든 파일을 지우거나 나머지를 되돌리지 않음: \(own) \(link ?? "없음") \(problem)")
+        precondition(stuck.failed && stuck.count == 2 && problem.hasPrefix("되돌리기 실패 · 지우지 못한 파일이 있습니다: locked/new.txt. 같은 자리에 사용자가 만든 폴더나 파일이 있어 되돌리지 않은 파일이 있습니다: a.txt, c.txt, dir/x.txt, \(korean). 작업 전 상태를 알 수 없어 되돌리지 못한 파일이 있습니다: token.txt. 되돌린 파일: b.txt, new.txt. 되돌리기 전의 파일은"),"\(stuck)")
+        // 사용자가 지운 폴더의 자리에 에이전트가 파일을 만들었으면 폴더를 복원한다. 에이전트가 고친 파일을 가리키는 링크는 사용자가 만든 것이다.
+        for link in [false,true] {
+            try start(); try agent("b.txt") { try user(["b.txt":"edit\n"]) }; try agent("dir/x.txt") { try user(["dir/x.txt":"edit\n"]) }; try fm.removeItem(at:url("dir"))
+            if link { try fm.createSymbolicLink(atPath:url("dir").path,withDestinationPath:"b.txt") } else { try agent("dir") { try user(["dir":"edit\n"]) } }
+            let found = try Worktree.revert(root,to:base,touched:touched), target = try? fm.destinationOfSymbolicLink(atPath:url("dir").path)
+            precondition(found.failed == link && found.count == (link ? 1 : 2) && text("dir/x.txt") == (link ? nil : "x\n") && target == (link ? "b.txt" : nil) && text("b.txt") == "b\n","폴더 자리의 링크 \(link): \(found) \(target ?? "없음")")
+        }
 
         // 사용자가 Git을 실행하는 중이라 index가 잠겨 있어도 되돌린다. 저장소의 index와 잠금, git status의 결과는 바뀌지 않는다.
         for recorded in [false,true] {
             try start(); let place = URL(fileURLWithPath:try Worktree.git(root,["rev-parse","--path-format=absolute","--git-path","index"]).trimmingCharacters(in:.newlines)), hold = URL(fileURLWithPath:place.path + ".lock")
             func status() throws -> String { try Worktree.git(root,["--no-optional-locks","status","--porcelain","-z"]) }
             try user(["c.txt":"user\n"]); try mark(); let before = try (Data(contentsOf:place),status()); try agent("a.txt") { try user(["a.txt":"edit\n"]) }; try agent("new.txt") { try user(["new.txt":"edit\n"]) }; try Data("lock".utf8).write(to:hold)
+            let problem = try recorded ? Worktree.revert(root,to:base,since:began,touched:touched,changes:changes).text : Worktree.revert(root,to:base,touched:touched).text
             let after = try (Data(contentsOf:place),status()), held = try String(contentsOf:hold,encoding:.utf8); try fm.removeItem(at:hold)
             precondition(text("a.txt") == "a\n" && text("new.txt") == nil && text("c.txt") == "user\n" && before == after && held == "lock","index가 잠긴 저장소, 명령 기록 \(recorded): \(problem)\n\(before.1)\n\(after.1)")
         }
@@ -1241,6 +1275,7 @@ enum Worktree {
 
         // 이름은 20개까지 적는다.
         try start(); let many = (10..<35).map { "n\($0).txt" }; try agent { try user(Dictionary(uniqueKeysWithValues:many.map { ($0,"command\n") })) }; try user(Dictionary(uniqueKeysWithValues:many.map { ($0,"user\n") }))
+        let listed = try undo(); precondition(listed == Array(many.prefix(19)) + ["n29.txt 외 5개"] && left == 25 && many.allSatisfy { text($0) == "user\n" },history)
 
         // 민감한 파일의 내용은 폴더의 이름, 대소문자, 추적 여부와 관계없이 저장하지 않고, 되돌리지도 않는다.
         try start(); let secrets = [".env","secrets/x.txt","conf/My-Secret.d/y.txt","server.PEM","token.txt"], marks = Dictionary(uniqueKeysWithValues:secrets.map { ($0,"\($0) \(UUID())\n") })
@@ -1262,6 +1297,8 @@ enum Worktree {
         let same = try Data(contentsOf:real) == bytes, still = try unmerged(), saved = try stored(clash["token.txt"]!!), listing = try Worktree.git(root,["ls-tree","--name-only",base]).split(separator:"\n")
         precondition(conflicted && clash.values.allSatisfy { $0!.contains("<<<<<<<") } && same && still && !saved && listing.contains("a.txt") && !listing.contains("token.txt"),"\(conflicted) \(same) \(still) \(saved) \(listing)")
         try agent("token.txt") {}; try agent { try user(["b.txt":"command\n"]) }
+        let unknown = try Worktree.revert(root,to:base,touched:touched); precondition(unknown.failed && unknown.count == 0 && unknown.text.contains("되돌리지 못한 파일이 있습니다: token.txt. 되돌리기 전의"),"\(unknown)")
+        try expect(["token.txt"],clash.merging(["b.txt":"b\n"]) { $1 },"충돌이 있는 상태에서 시작함"); let stays = try unmerged(); precondition(stays)
         // 명령이 충돌을 만들어 tree에서 사라진 파일도 디스크에 있으면 그대로 둔다.
         changes = [.init(n:1,id:"t1",path:nil,before:clean,after:base)]; base = clean; touched = []
         try expect(["token.txt"],["a.txt":"ours\n","token.txt":clash["token.txt"]!],"명령이 충돌을 만듦")
@@ -1274,6 +1311,10 @@ enum Worktree {
             try expect([],["a.txt":"a\n","notes.txt":"notes\n","mine.txt":nil],"허용한 명령"); let found = try [recorded("mine.txt"),recorded("notes.txt")]
             precondition(found == ["user\n","user\n"] && count == 3 && history.hasPrefix("에이전트가 수정한 파일을 작업 전 상태로 되돌렸습니다: a.txt, mine.txt, notes.txt. 되돌리기 전의 파일은 약 2주 동안"),history)
         }
+        // 명령 기록이 없으면 사용자가 이어서 고친 파일도 되돌리므로 그 내용을 찾는 방법을 적는다. 되돌린 파일이 없으면 적지 않는다.
+        try start(); for path in ["a.txt","new.txt"] { try agent(path) { try user([path:"edit\n"]) }; try user([path:"user\n"]) }
+        history = try Worktree.revert(root,to:base,touched:touched).text; let lost = try [recorded("a.txt"),recorded("new.txt")]
+        precondition(lost == ["user\n","user\n"] && text("a.txt") == "a\n" && text("new.txt") == nil && history.contains("작업 전의 파일은 `git show \(base):<경로>`"),history)
         try start(); try agent(registered:true) { try user(["a.txt":"build\n"]) }; try agent { try user(["b.txt":"command\n"]) }
         try expect(["a.txt"],["a.txt":"build\n","b.txt":"b\n"],"등록한 명령 다음에 허용한 명령")
 
@@ -1363,6 +1404,7 @@ enum Worktree {
         // 일부만 되돌리고 실패하면 실패한 것과 그 전에 되돌린 파일을 함께 알린다.
         try start(); try agent { try user(["a.txt":"command\n","locked/new.txt":"command\n"]) }; try mode("locked",0o555)
         let partial = try Worktree.revert(root,to:base,since:began,touched:touched,changes:changes); try mode("locked",0o755)
+        precondition(partial.failed && partial.count == 1 && partial.kept == 0 && partial.text.hasPrefix("되돌리기 실패 · 지우지 못한 파일이 있습니다: locked/new.txt. 그 전에 되돌린 파일: a.txt.") && text("a.txt") == "a\n","\(partial)")
 
         // 지우기 전의 확인을 하나씩 직접 부른다. Git이 실패하면 없는 것으로 보지 않는다.
         try start(); try user(["new.txt":"command\n","folder/mine.txt":"user\n","real/x.txt":"user\n"]); try fm.createSymbolicLink(atPath:url("link").path,withDestinationPath:"real")

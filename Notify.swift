@@ -360,6 +360,7 @@ func noticeCheck() throws {
     made = change([ready],[failed])
     assert(made.post.map(\.id) == [problem] && made.clear == [approval] && made.post[0].title == "요구사항 단계를 확인해 주세요" && made.post[0].body == "검증을 통과하지 못했습니다. 실행 기록을 확인해 주세요.")
     assert(change([failed],[failed],busy:true).clear == [problem] && change([failed],[failed],was:true).post.map(\.id) == [problem])
+    assert(undone == ["",
         let stopped = edited(ready) { $0.analysisError = "작업을 중단했습니다." + text }
         assert(change([ready],[stopped],was:true) == ([],[]) && NoticeStory(stopped,busy:false)?.todo == [])
     }
