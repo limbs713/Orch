@@ -38,6 +38,7 @@ struct Diagram: View {
     static let summaryHeight: CGFloat = 43
     static let growth: CGFloat = 172 + summaryHeight // 확장하면 늘어나는 높이
     // 모델에서 구하는 표시 값은 Diagram 하나당 한 번만 계산한다. 전환과 회전 중에는 Orbit.body가 프레임마다 다시 실행된다.
+    private final class Memo { var scenarioCount: Int?; var running: Bool?; var requirements: String?; var tones: [Color]?; var states: [String]?; var details: [String]?; var links: [String]?; var summary: String?; var skipped: Bool? }
     private let memo = Memo()
     private func once<T>(_ slot:ReferenceWritableKeyPath<Memo,T?>,_ make:() -> T) -> T {
         if let value = memo[keyPath:slot] { return value }
@@ -45,12 +46,14 @@ struct Diagram: View {
     }
     private var current: Int { f.step }
     private func done(_ i:Int) -> Bool { i < current || f.completedAt != nil } // 완료된 뒤에도 step은 7이다
+    private var skipped: Bool { once(\.skipped) { f.withoutAPI } } // 통합 테스트를 건너뛰는 설계
     private var scenarioCount: Int { once(\.scenarioCount) { f.scenarioCount } }
     private var requirements: String { once(\.requirements) { let n = f.requirements.count; return n == 0 ? "요구사항 미작성" : "요구사항 \(n)개" } }
     private var scenarios: String { scenarioCount == 0 ? "시나리오 미작성" : "시나리오 \(scenarioCount)개" }
     private func tone(_ i:Int) -> Color {
         once(\.tones) { (0..<8).map { i in
             if i == agentStage { return liveBlue }
+            if i == 6 && scenarioCount == 0 || i == 5 && skipped { return slate }
             if done(i) { return green }
             if i > current { return slate }
             return f.failed ? .red : f.waiting ? amber : purple
@@ -64,6 +67,7 @@ struct Diagram: View {
     private var summary: String { once(\.summary) {
         if f.failed { return "\(stages[current]) · \(f.progress(current)). 실패 원인을 확인해 주세요." }
         if let issue = f.blocker { return issue }
+        return ["\(requirements) · \(scenarios)  |  분석 결과를 검토해 주세요.",f.apiSummary,"함수별 처리 순서와 충돌 시 대응 방법을 확인해 주세요.","구현 내역을 검토하고 단위 테스트로 이동하세요.","단위 테스트 결과를 확인해 주세요.","통합 테스트 결과를 확인해 주세요.","사용자 시나리오 결과를 확인해 주세요.",reviewSummary][current]
     } }
     private var reviewSummary: String {
         if let reviewComments, reviewComments > 0 { return "해결되지 않은 코멘트가 \(reviewComments)건 있습니다." }
@@ -174,6 +178,7 @@ struct Diagram: View {
     }
     private func link(_ i:Int) -> some View {
         let test = 6-i
+        let label = once(\.links) { (0..<3).map { i in current < i ? "설계 전" : current >= 6-i ? f.progress(6-i) : i == 0 ? scenarios : i == 1 ? (skipped || !f.awaitedAPIs.isEmpty && f.checks(5).isEmpty ? f.progress(5) : "통합 \(f.checks(5).count)건") : "단위 \(f.checks(4).count)건" } }[i]
         return Button { compare(i) } label: {
             HStack(spacing:5) { Text(label); if current >= i { Image(systemName:"chevron.right").font(.caption2) } }
                 .font(.system(size:12,weight:.medium)).foregroundStyle(tone(test)).padding(.horizontal,11).padding(.vertical,6)
@@ -182,6 +187,8 @@ struct Diagram: View {
     }
     private func detail(_ i:Int) -> String {
         once(\.details) {
+            let plans = f.plans.count, count = f.apiCount
+            return ["\(requirements) · \(scenarios)",(skipped ? "API 없음" : (count.hasPrefix("API") ? "" : "API ") + count) + " · 구성 요소와 연결 관계","호출 흐름 · 함수 · 위험과 대응","구현 \(f.completedTasks?.count ?? 0) / \(plans)개",f.progress(4),f.progress(5),f.progress(6),reviewDetail]
         }[i]
     }
     private var reviewDetail: String {
@@ -192,6 +199,7 @@ struct Diagram: View {
         return counts.isEmpty ? f.mergeCheck?.summary ?? "확인한 커밋 없음" : counts.joined(separator:" · ")
     }
     private func node(_ i:Int,width:CGFloat,focus:Double = 0,scale:CGFloat = 1,wide:Bool = true) -> some View {
+        let unwritten = i == 6 && scenarioCount == 0 || i == 5 && skipped
         let active = i == current && !done(i) && !unwritten, chosen = wide ? i == selected : focus > 0.5, done = self.done(i) && !unwritten
         let color = tone(i)
         let live = agentStage == i

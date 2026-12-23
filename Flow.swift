@@ -109,9 +109,11 @@ struct Feature: Codable {
     }
     var status: String {
         if managed && (4...6).contains(step) {
+            if step == 5 && !awaitedAPIs.isEmpty { return "API 미정" }
             if failed { return "테스트 실패" }
             if testError != nil || analysisError != nil { return "확인 필요" }
             if blocker == nil { return "테스트 통과" }
+            if awaitingRecord { return "직접 확인 대기" }
         }
         if failed { return step == 3 ? "빌드 실패" : "테스트 실패" }
         if analysisError != nil { return analysisState ?? "확인 필요" }
@@ -125,6 +127,8 @@ struct Feature: Codable {
         let current = step
         restoreProgress()
         guard current == step else { return }
+        if nextStep > step + 1 { history.append("\(stages[5]) · 모든 요구사항에 API가 없어 건너뛰었습니다.") }
+        step = nextStep
     }
     /// 이름만 바꾼다. 쓰기 시작한 이름은 저장할 때 기록하며, 그 기록이 없는 예전에 저장한 스토리만 여기서 지금 이름을 남긴다.
     @discardableResult mutating func rename(_ text:String) -> Bool {

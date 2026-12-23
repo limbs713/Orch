@@ -46,8 +46,10 @@ extension Workspace {
     func checkList(_ level:Int,editable:Bool,failedOnly:Bool = false) -> some View {
         let checks = f.checks(level).filter { !failedOnly || f.result($0.id) == "실패" }
         let names = f.requirements.map(\.name)
+        let none = level == 5 && !failedOnly ? zip(f.requirementIndices,f.plans).filter { $1.withoutAPI }.map { f.requirementID(at:$0.0) } : [], awaited = level == 5 && !failedOnly ? f.awaitedAPIs : []
         return VStack(alignment:.leading,spacing:13) {
             HStack {
+                Text(["단위 테스트","통합 테스트 · Postman",f.headless ? "시스템 테스트 · 직접 확인" : "시스템 테스트 · Playwright"][level-4]).font(.headline)
                 Spacer(); badge(f.progress(level),purple)
             }
             if !failedOnly, let files = f.testFiles?[level], !files.isEmpty {
@@ -59,6 +61,11 @@ extension Workspace {
                     DisclosureGroup("실행 기록") { Text(verbatim:log).font(.callout).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading) }.disclosureGroupStyle(OrchDisclosure())
                 }
             }
+            if !none.isEmpty { Text((f.withoutAPI ? "모든 요구사항에 API가 없습니다. " : "API가 없는 요구사항(\(none.joined(separator:", ")))은 ") + "단위 테스트와 시스템 테스트로 확인합니다.").foregroundStyle(.secondary) }
+            if !awaited.isEmpty { Text("API가 정해지지 않은 요구사항은 설계를 다시 한 뒤 통합 테스트로 확인합니다.\n" + awaited.map { "\($0.id) · \($0.api)" }.joined(separator:"\n")).foregroundStyle(amber) }
+            if checks.isEmpty && none.isEmpty && awaited.isEmpty { Text(failedOnly ? "실패한 항목이 없습니다." : "아직 작성한 테스트가 없습니다.").foregroundStyle(.secondary) }
+            if editable && !f.failed && checks.contains(where:\.manual) {
+                Text("배치와 내부 처리는 자동으로 실행하지 않습니다. 연결되는 데이터베이스와 외부 저장소를 확인하고 직접 실행한 뒤 결과를 기록해 주세요.").font(.callout)
             }
             if level == 4 && !failedOnly { row("품질 검사",f.unitEvidence ?? "측정 기록 없음") }
             ForEach(checks.indices,id:\.self) { i in
@@ -70,6 +77,7 @@ extension Workspace {
                     VStack(alignment:.leading,spacing:8) {
                         row("시작 조건",check.setup); row("수행 절차",check.action); row("확인할 내용",check.expected)
                         if let observation = f.observations?[check.id] { row("실제 결과",observation) }
+                        if editable && !f.failed && check.manual {
                             ResultEntry { passed,text in
                             }
                         }
@@ -77,6 +85,7 @@ extension Workspace {
                 } label: {
                     HStack {
                         Text(check.id).font(.caption); badge(check.priority,purple)
+                        Text(check.title); Spacer(); if check.manual { badge("직접 확인",amber) }; resultBadge(check.id)
                     }
                 }.disclosureGroupStyle(OrchDisclosure())
             }
@@ -91,8 +100,17 @@ extension Workspace {
             ProgressView().progressViewStyle(OrchSpinner())
             Text(outputs[f.workID] ?? "테스트 실행 중").lineLimit(1)
             Spacer(); Button("중단") { tasks[f.workID]?.cancel() }.buttonStyle(OrchButton())
+        } else if f.step == 5 && !f.awaitedAPIs.isEmpty {
+            Text(f.blocker ?? "").lineLimit(2)
+            Spacer()
+        } else if f.step == 6 && f.headless {
+            Text(f.awaitingRecord ? "직접 실행한 결과를 검증 항목에 기록해 주세요." : f.blocker ?? "모든 항목을 통과했습니다.").lineLimit(2)
+            Spacer()
+            if f.failed { Button("원인 분류") { cause = 0; show("실패 원인") }.buttonStyle(OrchButton()) }
+            Button("\(stages[f.nextStep])로 이동 →") { advance(index) }.buttonStyle(OrchButton(.primary)).disabled(f.blocker != nil)
         } else if f.testRoot == nil {
             Spacer()
+            if f.failed { Button("원인 분류") { cause = f.failedOnlyByRecord ? 0 : 1; show("실패 원인") }.buttonStyle(OrchButton()) }
             if Analyst.current(f.step) == nil { Button("에이전트 설정") { show("설정") }.buttonStyle(OrchButton()) }
         } else {
             let passed = f.blocker == nil && f.testError == nil
@@ -100,6 +118,7 @@ extension Workspace {
             let needsSetup = notice != nil || (f.step == 4 ? config.unit.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty : RequirementDraft.ticketURL(config.baseURL) == nil)
             Text(message).lineLimit(2).help(message)
             Spacer()
+            if f.failed { Button("원인 분류") { cause = f.failedOnlyByRecord ? 0 : 1; show("실패 원인") }.buttonStyle(OrchButton()) }
             Button("실행 설정") { settingsProject = f.project; show("프로젝트 설정") }.buttonStyle(OrchButton())
             if passed {
             } else {
@@ -128,6 +147,7 @@ extension Workspace {
             } else {
                 if let blocker = f.blocker { Text(blocker).lineLimit(2).help(blocker) }
                 Spacer()
+                Button("\(stages[f.nextStep])로 이동 →") { advance(index) }.buttonStyle(OrchButton(.primary)).disabled(f.blocker != nil)
             }
         }
     }
@@ -276,6 +296,19 @@ struct PlanEditor: View {
             Text("수정한 내용은 연결된 테스트 항목과 내보낼 문서에도 반영됩니다.")
             ScrollView {
                 VStack(alignment:.leading,spacing:10) {
+                    if stage == 1, let none = Binding($plan.noAPI) {
+                        let waiting: Binding<String>? = Binding(none.waiting)
+                        Text((waiting == nil ? "API가 필요한 요구사항이면" : "API가 정해졌으면") + " 여기에서 고치지 말고 ‘수정 요청’으로 다시 설계해 주세요.").foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                        if let waiting { field("기다리는 API",waiting) }
+                        field(waiting == nil ? "API가 없는 이유" : "API를 정하지 못한 이유",none.reason)
+                        ForEach(none.wrappedValue.targets.indices,id:\.self) { i in
+                            VStack(alignment:.leading,spacing:10) {
+                                Text("고칠 대상 \(i+1)").bold()
+                                OrchSelect("종류",selection:none.targets[i].kind,options:NoAPI.kinds.map { ($0,$0) })
+                                field("이름",none.targets[i].name); field("바뀌는 동작",none.targets[i].change)
+                            }.padding(10).background(mist,in:RoundedRectangle(cornerRadius:8))
+                        }
+                    } else if stage == 1 {
                         field("메서드와 경로",$plan.endpoint)
                         field("설명",Binding(get:{ plan.summary ?? "" },set:{ plan.summary = $0 })); field("주의",Binding(get:{ plan.caution ?? "" },set:{ plan.caution = $0 }))
                         field("인증·권한",$plan.auth)
@@ -284,6 +317,7 @@ struct PlanEditor: View {
                     } else {
                         field("함수 이름 · 매개변수 · 반환 타입",$plan.function)
                         field("처리 순서와 분기 조건 · 번호 없이 한 줄에 한 단계씩 입력하세요",$detail.calls)
+                        field((plan.noAPI == nil ? "DB 처리와 트랜잭션" : "데이터 저장과 트랜잭션") + " · 범위는 처리 순서의 번호로 적으세요 (예: 3~5)",$detail.storage)
                         field("정상 처리 결과",$detail.result)
                         field("예외 조건",$plan.risk); field("예외 처리",$plan.mitigation)
                     }
@@ -293,6 +327,7 @@ struct PlanEditor: View {
         }.padding(24).frame(width:610)
     }
     var valid:Bool {
+        let values = stage == 1 ? plan.noAPI.map { [$0.waiting ?? $0.reason,$0.reason] + $0.targets.flatMap { [$0.name,$0.change] } } ?? [plan.endpoint,plan.auth,plan.input,plan.model] : [detail.calls,detail.storage,detail.result,plan.function,plan.risk,plan.mitigation]
         if stage == 1 && !responses.allSatisfy({ $0.noBody || APIResponse.pretty($0.body) != nil }) { return false }
         return values.allSatisfy { !$0.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }
     }

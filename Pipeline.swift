@@ -12,6 +12,7 @@ extension Workspace {
         save()
         // 테스트가 끝나기 전에 merge된 스토리는 7단계에 도달하면 바로 완료로 옮긴다.
         if items[i].step == 7, let id = items[i].workID { checkMerges(only:[id]) }
+        guard items[i].managed, items[i].step > old else { return }
         if items[i].step >= 4 { items[i].recoverTestFiles(); items[i].restoreProgress(); save() }
         syncDocuments(i)
         if items[i].step <= 3 && (rerun || items[i].blocker != nil) { startAnalysis(i) }
@@ -33,6 +34,7 @@ extension Workspace {
                 try Task.checkCancellation()
                 items[id].executionLogs = (items[id].executionLogs ?? [:]).merging([stage:evidence.log]) { _,new in new }
                 if stage == 6 && evidence.passed {
+                    let missing = try await Task.detached { try Worktree.verifyFunctions(feature.plans,root:root,base:feature.baseCommit) }.value
                     try Task.checkCancellation()
                     if !missing.isEmpty { throw PaneError("설계한 함수를 찾지 못했습니다: " + missing.joined(separator:", ")) }
                     items[id].history.append("설계 대조 · 변경된 소스에서 함수 이름 \(feature.plans.count)건 확인")
@@ -213,6 +215,7 @@ extension Workspace {
         try Task.checkCancellation()
         var logs = items[id].executionLogs ?? [:]; logs[stage] = String(evidence.log.suffix(24000)); items[id].executionLogs = logs
         if evidence.passed {
+            let missing = try await Task.detached { try Worktree.verifyFunctions(original.plans,root:root,base:base) }.value
             try Task.checkCancellation()
             items[id].history.append("설계 대조 · 변경된 소스에서 함수 이름 \(original.plans.count)건 확인")
         } else {

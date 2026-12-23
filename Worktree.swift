@@ -779,13 +779,31 @@ enum Worktree {
         }
         return (result,originals)
     }
+    /// API가 없는 요구사항은 문구(JSON)나 모양(CSS)만 바꿀 수 있으므로, 이름이 바뀐 파일의 경로에 있거나 설계에 적은 파일을 바꿨으면 찾은 것으로 본다.
+    static func verifyFunctions(_ plans:[Plan],root:URL,base:String? = nil) throws -> [String] {
+        let api = plans.filter { !$0.withoutAPI }.map(\.function), none = plans.filter(\.withoutAPI)
+        let missing = none.isEmpty || !api.isEmpty ? try verifyFunctions(api,root:root,base:base) : []
+        return Set(try none.reduce(missing) { try $0 + verifyFunctions([$1.function],root:root,base:base,design:([$1.detail.calls] + ($1.noAPI?.lines ?? [])).joined(separator:"\n")) }).sorted()
+    }
+    /// design: API가 없는 요구사항에서 고칠 파일을 적은 설계. 있으면 JSON과 파일 이름에서도 찾는다.
+    static func verifyFunctions(_ signatures:[String],root:URL,base:String? = nil,design:String? = nil) throws -> [String] {
         try validate(root)
+        // .refresh-button이 button과 같은 이름으로 보이지 않도록, 모양만 바꿀 수 있는 설계에서는 하이픈도 이름의 글자로 본다.
+        func words(_ text:Substring) -> [String] { text.split { !$0.isLetter && !$0.isNumber && $0 != "_" && (design == nil || $0 != "-") }.map(String.init) }
         var missing = Set(signatures.compactMap { signature in
+            words(unmarked(signature).prefix { $0 != "(" }).last
         })
         guard !missing.isEmpty else { throw Problem("상세 설계에서 구현할 함수 이름을 확인해 주세요.") }
         for path in try names(root,["ls-files","--others","--exclude-standard","-z"]) + touched(root,base) where !missing.isEmpty {
+            guard !path.hasPrefix("docs/"), !path.lowercased().contains("test"), !path.hasSuffix(".spec.ts"), !path.hasSuffix(".json") || design != nil && !path.hasSuffix("postman_collection.json"),
                   let url = try? target(path,root), let size = try? url.resourceValues(forKeys:[.fileSizeKey]).fileSize, size <= 4_000_000,
                   let source = try? String(contentsOf:url,encoding:.utf8) else { continue }
+            missing.subtract(words(source[...]))
+            if let design {
+                missing.subtract(words(path[...]))
+                // List.tsx가 OrderList.tsx에 적힌 것으로 보이지 않도록 이름 전체를 비교한다.
+                if design.range(of:#"(?<![A-Za-z0-9_.-])"# + NSRegularExpression.escapedPattern(for:(path as NSString).lastPathComponent) + "(?![A-Za-z0-9_-])",options:.regularExpression) != nil { return [] }
+            }
         }
         return missing.sorted()
     }

@@ -204,6 +204,7 @@ extension Workspace {
         }
     }
     var scenarios: some View {
+        let rows = f.allRequirements, manual = Set(f.checks(6).filter(\.manual).map(\.id))
         return VStack(alignment:.leading,spacing:12) {
             if rows.isEmpty { Text("아직 작성한 사용자 시나리오가 없습니다.") }
             ForEach(rows.indices,id:\.self) { i in
@@ -216,6 +217,7 @@ extension Workspace {
                         VStack(alignment:.leading) { row("시작 조건",s.setup); row("사용자 행동",s.action); row("확인할 내용",s.check) }.padding(10).background(mist)
                     } label: {
                         HStack {
+                            Text(caseID(i,j)).font(.caption); badge(manual.contains(caseID(i,j)) ? "P2" : j == 0 ? "P0" : "P1",purple); Text(s.action); Spacer()
                             if f.spunOff?.contains(f.requirementID(at:i)) == true { badge("별도 진행",green) } else if held { badge("보류",amber) } else { resultBadge(caseID(i,j)) }
                         }
                     }.disclosureGroupStyle(OrchDisclosure())

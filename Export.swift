@@ -107,6 +107,7 @@ struct FeatureDocuments {
             let results = ["통과", "실패", "미실행"].map { r in String(all.filter { f.result($0.id) == r }.count) }
             return [name, String(it.count), String(st.count)] + counts + results
         }
+        func known(_ p: Plan, _ value: String) -> String { p.noAPI?.label ?? value }
         var totals = [[String]](), trace = [[String]](), risks = [[String]]()
         var list = """
         # \(cell(f.documentTitle)) Functional Requirements — TC 전체 목록
@@ -126,6 +127,7 @@ struct FeatureDocuments {
         for (i, req) in reqs.enumerated() {
             let fr = "FR-" + number(indices[i])
             let plan = plans.indices.contains(i) ? plans[i] : nil
+            let endpoint = plan.map { known($0,$0.endpoint) } ?? "미작성"
             let ut = units.filter { $0.fr == i }
             let it = integration.filter { $0.fr == i }, st = system.filter { $0.fr == i }
             let ids = (ut + it + st).map(\.id).joined(separator: "\n")
@@ -136,6 +138,7 @@ struct FeatureDocuments {
             list += "\n\n## [\(fr): \(cell(req.name))](\(file))\n\n> **테스트 목표**: \(cell(req.detail))\n\n### Unit Test\n\n"
             list += section(2,table("ID|테스트 목적|검증 내용|결과",ut.map { [$0.id,$0.title,$0.expected,f.result($0.id)] }))
             list += "\n\n### Integration Test\n\n"
+            list += section(1, plan?.noAPI.map { $0.label + ($0.waiting == nil ? " · 단위 테스트와 시스템 테스트로 확인합니다." : " · 상대 API가 정해진 뒤 통합 테스트로 확인합니다.") } ?? table("ID|테스트 목적|검증 내용|방법|등급|실행 근거|결과", it.map {
                 [$0.id, $0.title, $0.expected, endpoint, $0.priority, f.observations?[$0.id] ?? "미기록", f.result($0.id)]
             }))
             list += "\n\n### System Test\n\n" + table("ID|테스트 목적|검증 내용|등급|실행 근거|결과", st.map {
@@ -168,9 +171,18 @@ struct FeatureDocuments {
                 return "##### HTTP \(r.status) · \(cell(r.condition))\n\n\(body)" + (p.templated && success && !r.noBody ? explanation(r) : "")
             }.joined(separator: "\n\n")
         }
+        let apis = plans.filter { $0.noAPI == nil }, rows = plans.enumerated().map { i, p in (p, f.requirementID(at:indices[i])) }
+        let absent = plans.isEmpty || !apis.isEmpty ? nil : f.withoutAPI ? "API 없음" : "API 미정"
+        let without = rows.compactMap { p, id in p.withoutAPI ? p.noAPI.map { [id, p.name, $0.reason, $0.lines.joined(separator:"\n")] } : nil }
+        let undecided = rows.compactMap { p, id in p.noAPI.flatMap { none in none.waiting.map { [id, p.name, $0, none.reason, none.lines.joined(separator:"\n")] } } }
+        let endpoints = (absent ?? table("엔드포인트|설명|인증·권한|관련 FR", rows.filter { $0.0.noAPI == nil }.map { p, id in [p.endpoint, p.name, p.auth, id] }))
+            + (without.isEmpty ? "" : "\n\n### API가 없는 요구사항\n\n" + table("관련 FR|요구사항|이유|고칠 대상", without))
+            + (undecided.isEmpty ? "" : "\n\n### API가 정해지지 않은 요구사항\n\n" + table("관련 FR|요구사항|기다리는 API|이유|고칠 대상", undecided))
         let history = table("순서|변경 내용", f.sharedHistory.enumerated().map { [String($0.offset+1), $0.element] })
+        let architecture = f.architectureData.map { ($0.links.isEmpty ? "" : table("호출 주체|대상|작업|관련 API",$0.links.map { [$0.from,$0.to,$0.action,($0.endpoints ?? []).joined(separator:", ").nonEmpty ?? "-"] }) + "\n\n") + table("구성 요소|종류|역할|참조",$0.components.map { [$0.name,$0.kind?.nonEmpty ?? "-",$0.role,$0.source?.nonEmpty ?? "-"] }) } ?? "요청 처리 → 권한·입력 검증 → 업무 규칙 적용 → 데이터 조회·저장"
         let components = f.architectureData?.components ?? []
         let outside = components.filter { $0.kind == "외부 시스템" }
+        let external = !outside.isEmpty ? table("외부 시스템|역할|참조|호출 관계", outside.map { c in [c.name,c.role,c.source?.nonEmpty ?? "-",f.architectureData!.links.filter { $0.from == c.name || $0.to == c.name }.map { "\($0.from) → \($0.to) · \($0.action)" }.joined(separator:"\n").nonEmpty ?? "-"] }) : !components.isEmpty && components.allSatisfy { $0.kind != nil } ? "설계에서 확인된 외부 시스템이 없습니다." : "미확인"
         let held = f.allRequirements.indices.filter { !indices.contains($0) }
         let common = [f.apiCommon?.headers.map { "공통 헤더: \(cell($0))." }, f.apiCommon?.version.map { "버전: \(cell($0))." }].compactMap { $0 }.joined(separator:" ").nonEmpty ?? "공통 헤더와 버전은 미정입니다."
         let quality = table("ID|품질 항목|기준|원문 근거",(f.nonfunctional ?? []).enumerated().map { i,q in ["QA-"+number(i),q.name,q.detail,q.references.joined(separator:"\n")] })
@@ -212,6 +224,7 @@ struct FeatureDocuments {
         })))
 
         ## 4. 호출 흐름 (Call Flows)
+        \(section(2, table("API|서비스 함수|저장소·제약|충돌 처리", plans.map { [known($0,$0.endpoint), $0.function, known($0,$0.model), $0.mitigation] })))
 
         ## 5. API 목록
         \(section(1, endpoints))
@@ -231,6 +244,7 @@ struct FeatureDocuments {
         \(section(1, external))
 
         ## 9. 에러 코드 체계
+        \(section(2, absent ?? table("HTTP 상태|오류 코드|조건|관련 API", plans.flatMap { p in
             p.responses.filter { !$0.success }.map { [String($0.status), $0.code, $0.condition, p.endpoint] }
         })))
 
@@ -260,7 +274,11 @@ struct FeatureDocuments {
 
         """
         var api = "# \(cell(f.documentTitle)) API · \(status(1))\n\n\(notice)\n\n"
+        if available(1) && absent != nil { api += "## 변경 이력\n\n\(history)\n\n## API summary\n\n\(endpoints)\n" }
+        else if available(1) {
+            api += "## 변경 이력\n\n\(history)\n\n## Table of contents\n\n" + apis.map { "- `\($0.endpoint)`" }.joined(separator: "\n")
             api += "\n\n## API summary\n\n\(endpoints)\n\n## Overview of the API\n\n인증과 권한은 각 API에 표시합니다. \(common)\n\n## Internal Notes\n\n입력과 응답은 설계 예시입니다.\n\n## Methods\n"
+            for p in apis {
                 let intro = [p.summary.map(cell), p.caution.map { "> **주의**: " + cell($0) }].compactMap { $0 }.map { $0 + "\n\n" }.joined()
                 let params = p.templated ? (p.parameters.isEmpty ? nil : fieldTable(p.parameters, request: true)) : p.params.map { table("이름|위치|타입|필수|설명", $0.map { [$0.name, $0.location ?? "", $0.type ?? "", $0.required.map { $0 ? "필수" : "선택" } ?? "", $0.description ?? ""] }) }
                 let examples = (p.templated ? p.unwrapped : p).requestBlocks.map { title, value in
@@ -430,9 +448,133 @@ extension String { var nonEmpty: String? { isEmpty ? nil : self } }
             precondition(abs(tag - word) <= 1.5,"FR-\(number) 태그 가운데 \(tag), \(method) 가운데 \(word)")
         }
     }
+    // API가 없는 요구사항: 섞인 설계는 API가 있는 항목만 통합 테스트를 하고, 모두 없으면 통합 테스트를 건너뛴다.
+    private static func checkNoAPI() throws {
+        func story(_ level:Int = 0) -> Feature {
+            var x = Feature.samples[0]; x.workID = UUID(); x.designLevel = level
+            x.drafted = (1...2).map { Requirement("기능 \($0)","내용 \($0)",Scenario("준비 \($0)","동작","결과")) }; return x
+        }
+        let two = #"{"architecture":{"components":[{"name":"화면","role":"표시"},{"name":"서버","role":"저장"}],"links":[{"from":"화면","to":"서버","action":"조회","endpoints":["GET /items"]}]},"contracts":["#
+        let one = #"{"architecture":{"components":[{"name":"화면","role":"표시"}],"links":[]},"contracts":["#
+        let api = #"{"fr":"FR-01-01","endpoint":"GET /items","input":"{}","auth":"관리자","model":"목록","noAPI":null,"responses":[{"status":200,"condition":"조회","body":"{}"},{"status":400,"condition":"누락","body":"{}"}]}"#
+        let fold = #"{"fr":"FR-02-01","noAPI":{"reason":" 받은 목록만 접습니다. ","targets":[{"kind":"컴포넌트","name":" src/List.tsx:ItemList","change":"목록을 접습니다."}]}}"#, first = fold.replacingOccurrences(of:"FR-02",with:"FR-01")
+        let details = #"{"details":["# + ["FR-01-01","FR-02-01"].map { #"{"fr":""# + $0 + #"","function":"ItemList(props)","calls":["src/List.tsx:ItemList · 접습니다."],"storage":"저장하지 않습니다.","result":"접힌 목록","risk":"빈 목록","mitigation":"안내 문구"}"# }.joined(separator:",") + "]}"
+        func designed(_ text:String,part:StoryPart? = nil) throws -> Feature { var x = story(); x.part = part; try x.acceptDesign(text,stage:1); x.step = 2; try x.acceptDesign(details,stage:2); return x }
+        func built(_ x:Feature) -> Feature { var x = x; x.completedTasks = [0,1]; x.implementationNote = "src/List.tsx"; x.step = 4; x.unitEvidence = "TOTAL 90%"; x.qualityConfirmed = true; return x }
+        func pass(_ x:inout Feature) { for test in x.checks(x.step) { x.record(test.id,passed:true,note:"확인") } }
+
+        var mixed = try designed(two + api + "," + fold + "]}")
+        let plan = mixed.plans[1], fields = mixed.designFields, saved = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(mixed))
+        precondition(plan.endpoint.isEmpty && plan.responses.isEmpty && plan.errors.isEmpty && plan.function == "ItemList(props)" && mixed.plans[0].noAPI == nil && !mixed.withoutAPI && mixed.apiCount == "1개 · API 없음 1개" && mixed.apiSummary == "API 1개의 명세와 구성 요소, API가 없는 요구사항 1개를 검토해 주세요.")
+        precondition(fields["FR-02-01 · API"] == "API 없음\n받은 목록만 접습니다.\n컴포넌트 · src/List.tsx:ItemList: 목록을 접습니다." && fields["FR-02-01 · 응답"] == nil && fields["FR-01-01 · 응답"] != nil && saved.designFields == fields)
+        precondition(mixed.designPrompt(2).contains("API가 없는 요구사항입니다: FR-02-01.") && Set(mixed.checks(5).map(\.fr)) == [0] && [4,6].allSatisfy { Set(mixed.checks($0).map(\.fr)) == [0,1] } && mixed.checks(4).filter { $0.title == "정상 처리" }.map(\.setup) == ["관리자","준비 2"])
+        mixed = built(mixed); pass(&mixed); mixed.advance(); precondition(mixed.step == 5 && mixed.blocker != nil)
+        let docs = FeatureDocuments(f:mixed).files(), rows = docs.values.flatMap { $0.components(separatedBy:"\n") }.filter { line in line.hasPrefix("|") && ["기능 2","FR-02","FR.02"].contains(where:line.contains) }
+        precondition(rows.count > 10 && !rows.contains { $0.contains("||") || $0.contains("미작성") },"\(rows)")
+        let lld = docs["LLD_열람실-빈자리-보기.md"]!, spec = docs["API_열람실-빈자리-보기.md"]!, list = docs["testcase/열람실-빈자리-보기_testcase.md"]!
+        for part in ["|FR-02-01|기능 2|내용 2|API 없음|","|API 없음|ItemList(props)|API 없음|안내 문구|","|기능 2|API 없음|","|FR-02-01|기능 2|받은 목록만 접습니다.|컴포넌트 · src/List.tsx:ItemList: 목록을 접습니다.|"] { precondition(lld.contains(part),part) }
+        precondition(spec.contains("## Table of contents\n\n- `GET /items`\n\n## API summary") && spec.contains("### API가 없는 요구사항") && spec.components(separatedBy:"#### 요청").count == 2 && list.contains("### Integration Test\n\nAPI 없음 · 단위 테스트와 시스템 테스트로 확인합니다."))
+
+        var none = built(try designed(one + first + "," + fold + "]}"))
+        precondition(none.withoutAPI && !none.headless && !story().withoutAPI && none.checks(5).isEmpty && none.progress(5) == "해당 없음" && none.nextStep == 6)
+        none.advance(); precondition(none.step == 4)
+        let ids = none.checks(4).map(\.id); for id in ids.dropLast() { none.record(id,passed:true,note:"확인") }; none.advance(); precondition(none.step == 4)
+        none.record(ids.last!,passed:false,note:"오류"); none.advance(); precondition(none.step == 4 && none.failed)
+        none.failed = false; none.testFiles = [4:["List.test.tsx"]]; pass(&none)
+        precondition(NoticeStory(none,busy:false)?.todo.map(\.title) == ["시스템 테스트 단계로 이동해 주세요"])
+        none.advance(); precondition(none.step == 6 && none.history.last == "통합 테스트 · 모든 요구사항에 API가 없어 건너뛰었습니다.")
+        none.advance(); none.restoreProgress(); precondition(none.step == 6 && none.blocker != nil)
+        let plain = FeatureDocuments(f:none).files(), without = plain["API_열람실-빈자리-보기.md"]!, design = plain["LLD_열람실-빈자리-보기.md"]!
+        precondition(["Table of contents","Overview of the API","## Methods","미작성"].allSatisfy { !without.contains($0) } && without.contains("## API summary\n\nAPI 없음\n\n### API가 없는 요구사항"))
+        precondition(design.contains("## 9. 에러 코드 체계\nAPI 없음\n") && design.contains("## 2. 아키텍처 (Architecture)\n|구성 요소|") && design.contains("|통합 테스트|해당 없음|"))
+        pass(&none); none.advance(); none.restoreProgress(); precondition(none.step == 7)
+
+        // 통합 테스트를 건너뛴 뒤 API가 있는 설계로 바꾸면 통합 테스트를 해야 한다.
+        none.reopen(1,reason:"API가 필요합니다."); none.invalidate(after:1); try none.acceptDesign(two + api + "," + fold + "]}",stage:1); none.step = 2; try none.acceptDesign(details,stage:2)
+        none = built(none); none.testFiles = [4:["List.test.tsx"]]; pass(&none); precondition(none.nextStep == 5 && NoticeStory(none,busy:false)?.todo.map(\.title) == ["통합 테스트 단계로 이동해 주세요"])
+        none.advance(); none.advance(); precondition(none.step == 5 && none.blocker != nil && !none.checks(5).isEmpty); pass(&none); none.advance(); precondition(none.step == 6)
+
+        // 배치와 내부 처리는 자동으로 실행하지 않고, 사용자가 통과로 기록해야 이동한다.
+        let batch = #"{"fr":"FR-01-01","noAPI":{"reason":"배치만 바꿉니다.","targets":[{"kind":"배치","name":"batch/cleanup.py:run","change":"기록을 남깁니다."}]}}"#
+        func titles(_ x:Feature) -> [String]? { NoticeStory(x,busy:false)?.todo.map(\.title) }
+        var alone = built(try designed(one + batch + "," + batch.replacingOccurrences(of:"FR-01",with:"FR-02") + "]}")); pass(&alone); alone.advance()
+        let manual = alone.checks(6).map(\.id)
+        precondition(alone.headless && alone.step == 6 && alone.automated(6).isEmpty && alone.checks(6).allSatisfy { $0.manual && $0.priority == "P2" } && !alone.checks(4).contains(where:\.manual) && alone.status == "직접 확인 대기" && titles(alone) == ["시스템 테스트 결과를 기록해 주세요"])
+        alone.record(manual[0],passed:true,note:"확인"); alone.advance(); precondition(alone.step == 6 && alone.awaitingRecord)
+        var broken = alone; broken.record(manual[1],passed:false,note:"오류"); broken.advance(); precondition(broken.step == 6 && broken.failed && !broken.awaitingRecord && broken.status == "테스트 실패")
+        broken.reopen(6,reason:"다시 확인"); precondition(broken.result(manual[0]) == "통과" && broken.observations?[manual[0]] == "확인" && broken.result(manual[1]) == "미실행" && broken.awaitingRecord)
+        broken.reopen(3,reason:"다시 구현"); precondition(manual.allSatisfy { broken.result($0) == "미실행" })
+        pass(&alone); precondition(alone.testFiles?[6] == nil && alone.status == "테스트 통과" && titles(alone) == ["리뷰 단계로 이동해 주세요"] && FeatureDocuments(f:alone).files()["testcase/열람실-빈자리-보기_testcase.md"]!.contains("|합계|0|2|0|0|2|2|0|0|"))
+        alone.advance(); alone.restoreProgress(); precondition(alone.step == 7)
+
+        // 섞인 설계: 자동 테스트를 통과해도 직접 확인이 남고, 다시 실행해도 기록을 지우지 않는다.
+        var both = built(try designed(one + batch + "," + fold + "]}")); let unit = both.codePrompt(4,failure:nil), prompt = both.codePrompt(6,failure:nil)
+        precondition(unit.contains("연결하지 마세요: FR.01.UNIT.001, FR.01.UNIT.002.") && prompt.contains("실행하지 마세요: FR.01.STC.001.") && prompt.contains("[[\"FR.02.STC.001\"") && !prompt.contains("[\"FR.01.STC.001\"") && [4,6].allSatisfy { !mixed.codePrompt($0,failure:nil).contains("가짜 저장소") && !mixed.codePrompt($0,failure:nil).contains("직접 확인") })
+        func script(_ id:String) -> String { "{\"files\":{\"orch.spec.ts\":\"import { test, expect } from '@playwright/test'\\ntest('\(id)', async ({ page }) => { await page.goto(process.env.ORCH_BASE_URL); await expect(page).toHaveTitle('a') })\"}}" }
+        precondition((try? both.generatedFiles(script("FR.02.STC.001"),stage:6)) != nil && (try? both.generatedFiles(script("FR.01.STC.001"),stage:6)) == nil && (try? alone.generatedFiles(script("FR.01.STC.001"),stage:6)) == nil)
+        func rejection(_ added:String) -> String? { do { _ = try both.generatedFiles(script("FR.02.STC.001").replacingOccurrences(of:"\\ntest(",with:"\\n\(added)\\ntest("),stage:6); return nil } catch { return error.localizedDescription } }
+        precondition(rejection("test('FR_01_STC_001 배치', async () => {})") == "FR.01.STC.001 항목은 사용자가 직접 확인하므로 테스트에서 제외해 주세요." && rejection("  // FR.01.STC.001은 직접 확인하므로 test()를 만들지 않습니다.") == nil && rejection("/* test()에서 제외: FR.01.STC.001 */") == nil)
+        let batchTwo = batch.replacingOccurrences(of:"FR-01",with:"FR-02")
+        let joined = built(try designed(one + batch.replacingOccurrences(of:"\"targets\":[",with:#""targets":[{"kind":"화면","name":"정리 화면","change":"결과를 표시합니다."},"#) + "," + batchTwo + "]}"))
+        precondition(joined.codePrompt(4,failure:nil).contains("연결하지 마세요: FR.01.UNIT.001, FR.01.UNIT.002, FR.02.UNIT.001, FR.02.UNIT.002.") && joined.codePrompt(6,failure:nil).contains("화면만 확인하고 배치나 내부 처리를 직접 실행하지 마세요: FR.01.STC.001.") && joined.codePrompt(6,failure:nil).contains("테스트를 만들거나 배치를 실행하지 마세요: FR.02.STC.001."))
+        precondition(!unit.contains("화면만 확인하고") && !prompt.contains("화면만 확인하고") && (3...6).allSatisfy { !mixed.codePrompt($0,failure:nil).contains("화면만 확인하고") })
+        func run(_ x:inout Feature,_ passed:Bool = true) { x.resetTestRun(6); x.applyEvidence(Automation.assess(feature:x,stage:6,code:passed ? 0 : 1,output:(passed ? "✓" : "✘") + " FR.02.STC.001"),stage:6); if !passed { x.testError = "테스트가 실패했습니다." } }
+        pass(&both); both.advance(); both.testFiles = [6:["orch.spec.ts"]]; precondition(!both.headless && both.step == 6 && both.status == "실행 대기" && titles(both) == ["시스템 테스트를 실행해 주세요"])
+        run(&both); both.advance(); precondition(both.step == 6 && both.result("FR.02.STC.001") == "통과" && both.status == "직접 확인 대기" && titles(both) == ["시스템 테스트 결과를 기록해 주세요"])
+        var refused = both; refused.record("FR.01.STC.001",passed:false,note:"오류"); run(&refused); refused.advance()
+        precondition(refused.step == 6 && refused.failed && refused.result("FR.02.STC.001") == "통과" && refused.result("FR.01.STC.001") == "실패" && refused.status == "테스트 실패" && refused.blocker == "실패 원인을 확인해 주세요.")
+        refused.testFiles = nil; refused.registerTests(["orch.spec.ts"],stage:6); precondition(refused.failed && refused.status == "테스트 실패" && refused.result("FR.02.STC.001") == "미실행")
+        // 직접 확인만 실패했으면 테스트 결함으로 분류해도 등록한 테스트와 통과한 기록을 남기고, 자동 테스트가 실패했으면 등록을 풀고 수정을 요구한다.
+        var sorted = both; sorted.drafted![0] = Requirement("기능 1","내용 1",Scenario("준비 1","동작","결과"),Scenario("준비 1","다시 동작","결과"))
+            var back = x; back.classify(3,cause:"구현 결함",note:"배치 오류"); precondition(back.step == 3 && back.repairReason == "배치 오류" && back.testFiles?[6] == ["orch.spec.ts"] && back.checks(6).allSatisfy { back.result($0.id) == "미실행" })
+            x.classify(6,cause:"테스트 결함",note:"다시 확인"); precondition(!x.failed && x.step == 6 && x.testFiles?[6] == (own ? ["orch.spec.ts"] : []) && x.repairReason == (own ? nil : "다시 확인") && x.analysisError == nil && x.repairCount == 0 && x.history.last!.hasSuffix(" · 테스트 결함 · 다시 확인"))
+            precondition(x.result("FR.01.STC.001") == "미실행" && x.result("FR.02.STC.001") == "미실행" && x.result("FR.01.STC.002") == "통과" && x.observations?["FR.01.STC.002"] == "두 번째 확인")
+        }
+        both.record("FR.01.STC.001",passed:true,note:"배치 로그 확인"); run(&both); precondition(both.result("FR.01.STC.001") == "통과" && both.observations?["FR.01.STC.001"] == "배치 로그 확인")
+        both.advance(); precondition(both.step == 7)
+
+        // API 미정: 태스크에서만 받고, API가 있는 요구사항처럼 통합 테스트를 건너뛰지 않고 5단계에서 기다린다.
+        let part = StoryPart(story:UUID(),storyTitle:"주문",quotes:[])
+        func wait(_ text:String,_ value:String = "\" backend의 주문 조회 API \"") -> String { text.replacingOccurrences(of:"\"noAPI\":{",with:"\"noAPI\":{\"waiting\":\(value),") }
+        for (text,part) in [(wait(fold),nil),(wait(fold,"\" \""),part),(wait(fold,"\"\""),part),(wait(fold,"\"\""),nil),(wait(fold,"1"),part),(wait(fold).replacingOccurrences(of:" 받은 목록만 접습니다. ",with:" "),part)] as [(String,StoryPart?)] {
+            var x = story(); x.part = part; do { try x.acceptDesign(two + api + "," + text + "]}",stage:1); preconditionFailure(text) } catch {}; precondition(x.plans.isEmpty)
+        }
+        let settled = try designed(two + api + "," + wait(fold,"null") + "]}"); precondition(settled.designFields == fields && settled.awaitedAPIs.isEmpty && [settled,none,both].allSatisfy { !String(decoding:try! JSONEncoder().encode($0),as:UTF8.self).contains("\"waiting\"") })
+        for (text,count,summary) in [(two + api + "," + wait(fold),"1개 · API 미정 1개","API 1개의 명세와 구성 요소, API가 정해지지 않은 요구사항 1개를 검토해 주세요."),(one + batch + "," + wait(batchTwo),"API 없음 1개 · API 미정 1개","구성 요소, API가 없는 요구사항 1개, API가 정해지지 않은 요구사항 1개를 검토해 주세요."),(one + wait(first) + "," + wait(batchTwo),"API 미정 2개","구성 요소, API가 정해지지 않은 요구사항 2개를 검토해 주세요.")] {
+            var x = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(designed(text + "]}",part:part)))
+            precondition(x.plans[1].noAPI?.waiting == "backend의 주문 조회 API" && x.designFields["FR-02-01 · API"]!.hasPrefix("API 미정\nbackend의 주문 조회 API\n") && x.apiCount == count && x.apiSummary == summary,x.apiCount)
+            precondition(!x.withoutAPI && !x.headless && !x.checks(6).contains { $0.fr == 1 && $0.manual } && x.designPrompt(2).contains("정해지지 않았습니다: \(x.awaitedAPIs.map(\.id).joined(separator:", ")). endpoint나") && !x.designPrompt(2).contains("요구사항입니다: FR-02") && (3...6).allSatisfy { x.codePrompt($0,failure:nil).contains("구현에는 나중에 연결할 위치만") })
+            x = built(x); pass(&x); precondition(x.nextStep == 5); x.advance(); pass(&x); x.advance(); x.restoreProgress()
+            precondition(x.step == 5 && x.blocker == "상대 API가 정해진 뒤 설계를 다시 해 주세요." && x.status == "API 미정" && titles(x) == ["상대 API가 정해진 뒤 설계를 다시 해 주세요"])
+            let docs = FeatureDocuments(f:x).files(), all = docs.values.joined(separator:"\n"), rows = all.components(separatedBy:"\n").filter { $0.hasPrefix("|") && !$0.hasPrefix("|400|") }, spec = docs.first { $0.key.hasPrefix("API_") }!.value
+            precondition(!rows.contains { $0.contains("||") || $0.contains("미작성") } && all.contains("|FR-02-01|기능 2|내용 2|API 미정|") && spec.contains("### API가 정해지지 않은 요구사항\n\n|관련 FR|요구사항|기다리는 API|이유|고칠 대상|") && spec.contains("|FR-02-01|기능 2|backend의 주문 조회 API|") && all.contains("### Integration Test\n\nAPI 미정 · 상대 API가"),"\(rows)")
+            if x.checks(5).isEmpty { precondition(x.progress(5) == "API 미정" && ["Table of contents","## Methods","미작성"].allSatisfy { !spec.contains($0) } && spec.contains("## API summary\n\nAPI 미정\n\n###")) }
+            x.reopen(1,reason:"API가 정해졌습니다."); x.invalidate(after:1); try x.acceptDesign(two + api + "," + api.replacingOccurrences(of:"FR-01",with:"FR-02").replacingOccurrences(of:"GET /items",with:"GET /orders") + "]}",stage:1); x.step = 2; try x.acceptDesign(details,stage:2)
+            x = built(x); pass(&x); x.advance(); precondition(x.step == 5 && x.awaitedAPIs.isEmpty && Set(x.checks(5).map(\.fr)) == [0,1]); pass(&x); x.advance(); precondition(x.step == 6)
+        }
+
+        // API가 없는 요구사항이 있으면 서로 호출하지 않는 구성 요소를 받고, 모든 요구사항에 API가 있으면 모두 연결해야 한다.
+        let apart = two.replacingOccurrences(of:#"{"from":"화면","to":"서버","action":"조회","endpoints":["GET /items"]}"#,with:""), apiTwo = api.replacingOccurrences(of:"FR-01",with:"FR-02").replacingOccurrences(of:"GET /items",with:"GET /orders")
+        let loose = two.replacingOccurrences(of:#"{"name":"서버","role":"저장"}"#,with:#"{"name":"서버","role":"저장"},{"name":"창고","role":"보관","kind":"외부 시스템"}"#)
+        for text in [apart + first + "," + fold,loose + first + "," + api.replacingOccurrences(of:"FR-01",with:"FR-02"),loose + api + "," + fold] {
+            let x = built(try designed(text + "]}")), docs = FeatureDocuments(f:x).files(), lld = docs.first { $0.key.hasPrefix("LLD_") }!.value
+            precondition(!lld.components(separatedBy:"\n").contains { $0.hasPrefix("|") && !$0.hasPrefix("|400|") && $0.contains("||") } && lld.contains("|서버|-|저장|-|") && (x.architectureData!.components.count < 3 || lld.contains("|창고|보관|-|-|")),lld)
+        }
+        precondition(VaultReferences.topic(mixed,2) == [mixed.title,"GET /items","기능 1","기능 2","내용 1","내용 2"])
+        let bad = [fold.replacingOccurrences(of:" 받은 목록만 접습니다. ",with:" "),fold.replacingOccurrences(of:"\"reason\":\" 받은 목록만 접습니다. \",",with:""),#"{"fr":"FR-02-01","noAPI":{"reason":"이유","targets":[]}}"#,fold.replacingOccurrences(of:"컴포넌트",with:"기타"),
+                   fold.replacingOccurrences(of:"목록을 접습니다.",with:" "),fold.replacingOccurrences(of:"\"noAPI\"",with:"\"endpoint\":\"GET /b\",\"noAPI\""),fold.replacingOccurrences(of:"FR-02",with:"FR-03")].map { two + api + "," + $0 + "]}" }
+            + [one + api + "," + fold + "]}",two.replacingOccurrences(of:"\"GET /items\"",with:"\"\"") + first + "," + fold + "]}",one.replacingOccurrences(of:#"{"name":"화면","role":"표시"}"#,with:"") + first + "," + fold + "]}",apart + api + "," + fold + "]}",apart + api + "," + apiTwo + "]}",loose + api + "," + apiTwo + "]}"]
+        _ = try designed(two + api + "," + apiTwo + "]}")
+        for text in bad { var x = story(); do { try x.acceptDesign(text,stage:1); preconditionFailure(text) } catch {}; precondition(x.plans.isEmpty) }
+
+        let old = try JSONDecoder().decode(Plan.self,from:Data(#"{"name":"n","endpoint":"GET /a","input":"{}","output":"","auth":"a","model":"m","function":"","risk":"","mitigation":"","errors":[]}"#.utf8))
+        var only = story(1); only.edits = [0:mixed.plans[0],1:old]; let text = String(decoding:try JSONEncoder().encode(only),as:UTF8.self)
+        precondition(old.noAPI == nil && only.plans.count == 2 && !text.contains("noAPI") && !only.designPrompt(2).contains("API가 없는") && only.apiCount == "2개")
+    }
     @MainActor static func main() throws {
         checkAlignment()
         checkFailures()
+        try checkNoAPI()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
         defer { try? FileManager.default.removeItem(at:root) }

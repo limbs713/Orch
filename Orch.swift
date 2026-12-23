@@ -542,6 +542,7 @@ struct Workspace: View {
     func apply() {
         switch modal {
         case "실패 원인":
+            if target < 4 { startAnalysis(index) }
             startAnalysis(index)
         case "요구사항 추가":
             // Keep the request only when the analysis job can start; startAnalysis drops it if no agent is set.

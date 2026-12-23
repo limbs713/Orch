@@ -8,6 +8,15 @@ struct APIParam: Codable {
     enum CodingKeys: String, CodingKey { case name, location = "in", type, description, required, constraint, requiredWhen, values }
 }
 struct APIObject: Codable { var name: String; var description: String?; var fields: [APIParam] }
+/// 서버와 주고받는 내용이 달라지지 않거나, 상대 태스크의 API가 아직 정해지지 않은(waiting) 요구사항. 이유와 고칠 대상만 있고 endpoint는 빈 문자열, 응답은 빈 배열이다.
+struct NoAPI: Codable {
+    struct Target: Codable { var kind, name, change: String; var screen: Bool { kind == "화면" || kind == "컴포넌트" } }
+    var reason: String; var targets: [Target]
+    var waiting: String?   // 어느 태스크의 어떤 API를 기다리는지. 있으면 API가 있는 요구사항처럼 통합 테스트가 필요하다.
+    var label: String { waiting == nil ? "API 없음" : "API 미정" }
+    static let kinds = ["화면","컴포넌트","배치","내부 처리"]
+    var lines: [String] { targets.map { "\($0.kind) · \($0.name): \($0.change)" } }
+}
 struct Plan: Codable {
     var name, endpoint, input, output, auth, model, function, risk, mitigation: String
     var errors: [String]
@@ -16,6 +25,10 @@ struct Plan: Codable {
     var fmea: FMEA?
     var params: [APIParam]?
     var summary, caution: String?
+    var noAPI: NoAPI?
+    /// 화면이 없는 배치와 내부 처리. 실행하면 실제 데이터를 바꿀 수 있으므로 시스템 테스트를 자동으로 실행하지 않고 사용자가 직접 확인한다.
+    var manual: Bool { withoutAPI && noAPI?.targets.contains(where:\.screen) == false }
+    var withoutAPI: Bool { noAPI != nil && noAPI?.waiting == nil }
 
     init(_ name:String, _ endpoint:String, _ input:String, _ output:String, _ auth:String,
          _ model:String, _ function:String, invalid:String, missing:String, risk:String, mitigation:String) {
@@ -512,7 +525,9 @@ extension Workspace {
                             }
                         }
                     }
+                    Text(f.withoutAPI ? "API가 없는 요구사항 · \(plans.count)개" : "요구사항별 API · \(f.apiCount)").font(.headline)
                 } else {
+                    Text(plans.contains { $0.noAPI != nil } ? "함수와 컴포넌트별 처리 순서" : "서비스 함수별 호출 순서").font(.headline)
                 }
             }
             let rows = ForEach(plans.indices,id:\.self) { i in
@@ -534,16 +549,20 @@ extension Workspace {
                             // 태그와 메서드를 같은 열에 두어야 가운데가 맞고, 제목과 경로의 시작 위치도 같아진다.
                             Grid(alignment:.leading,horizontalSpacing:10,verticalSpacing:12) {
                                 GridRow { tag.fixedSize().gridColumnAlignment(.center); title }
+                                if let none = p.noAPI { GridRow(alignment:.firstTextBaseline) { pill(none.label,none.waiting == nil ? .gray : amber).fixedSize(); VStack(alignment:.leading,spacing:5) { if let api = none.waiting { Text("기다리는 API · " + api).bold().fixedSize(horizontal:false,vertical:true) }; specText(none.reason) } } } else {
                                 GridRow(alignment:.firstTextBaseline) {
                                     if let method = endpoint.method {
                                         if spec { Text(method).font(.system(size:15,weight:.bold)).foregroundStyle(endpoint.color).fixedSize() } else { pill(method,endpoint.color).fixedSize() }
                                     } else { Color.clear.frame(width:0,height:0) }
                                     Text(endpoint.path).font(spec ? .system(size:15,weight:.semibold) : .body).foregroundStyle(spec ? ink : purple).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
                                 }
+                                }
                             }.fixedSize(horizontal:false,vertical:true)
+                            if let none = p.noAPI { targetList(none.targets).padding(.bottom,spec ? 24 : 0) } else if spec { apiOverview(p) }
                         }
                     }.frame(maxWidth:.infinity,alignment:.leading)
                 }
+                if stage == 1 && page == 1 && p.noAPI == nil { apiSpec(p,narrow:!lazy) }
             }
             // API 명세의 글자는 천 개가 넘어 한 번에 만들면 1초 넘게 걸린다. 보이는 행만 만들고, 스크롤 높이 추정이 크게 어긋나지 않도록 행의 크기를 고르게 나눈다.
             // 폭이 좁은 비교 시트는 행 높이의 차이가 커서 추정이 맞지 않으므로 lazy를 끈다.
@@ -555,6 +574,7 @@ extension Workspace {
     private var architecture: some View {
         VStack(alignment:.leading,spacing:18) {
             HStack { Text("컴포넌트 다이어그램").font(.headline); Spacer(); badge("C4 · Level 3",purple) }
+            if let graph = f.architectureData { ArchitectureMap(graph:graph,requirements:Dictionary(zip(f.requirementIndices,f.plans).filter { $1.noAPI == nil }.map { ($1.endpoint,[f.requirementID(at:$0)]) },uniquingKeysWith:+)) }
         }
     }
     private func functionDesign(_ p:Plan,_ page:Int) -> some View {
@@ -580,6 +600,7 @@ extension Workspace {
                     }
                 }
                 VStack(alignment:.leading,spacing:10) {
+                    designField(p.noAPI == nil ? "DB 처리와 트랜잭션" : "데이터 저장과 트랜잭션",detail.storage,list:true)
                     HStack(alignment:.top) { badge("정상",green); Text(detail.result) }
                     HStack(alignment:.top) { badge("예외",amber); Text(p.risk + " " + p.mitigation) }
                 }.frame(maxWidth:.infinity,alignment:.leading).padding(12).background(mist,in:RoundedRectangle(cornerRadius:9))
@@ -590,6 +611,19 @@ extension Workspace {
         }
     }
 
+    private func targetList(_ targets:[NoAPI.Target]) -> some View {
+        VStack(alignment:.leading,spacing:12) {
+            Text("고칠 대상").font(.callout.bold()).foregroundStyle(purple)
+            Grid(alignment:.leading,horizontalSpacing:10,verticalSpacing:14) {
+                ForEach(targets.indices,id:\.self) { i in
+                    GridRow(alignment:.firstTextBaseline) {
+                        pill(targets[i].kind,purple).fixedSize()
+                        VStack(alignment:.leading,spacing:5) { Text(codeText(targets[i].name)).bold().fixedSize(horizontal:false,vertical:true); specText(targets[i].change) }.frame(maxWidth:.infinity,alignment:.leading)
+                    }
+                }
+            }
+        }.padding(.top,12)
+    }
     private func apiOverview(_ p:Plan) -> some View {
         let notes = p.unwrapped.requestBlocks.filter { $0.0 == "참고" }
         return VStack(alignment:.leading,spacing:32) {

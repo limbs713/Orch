@@ -4,6 +4,7 @@ struct WorkCheck {
     let id, title, setup, action, expected: String
     let fr: Int
     let priority: String
+    let manual: Bool   // 자동으로 실행하지 않고 사용자가 직접 실행한 결과를 기록하는 항목
 }
 
 // 프로젝트마다 고정으로 두는 폴더. 펼침 상태를 case 이름으로 저장하므로 case 이름을 바꾸지 않습니다.
@@ -14,6 +15,32 @@ enum StoryFolder: String, CaseIterable {
 }
 
 extension Feature {
+    /// 모든 요구사항에 API가 없는 설계. 통합 테스트로 확인할 것이 없다.
+    var withoutAPI: Bool { let list = plans; return !list.isEmpty && list.allSatisfy(\.withoutAPI) }
+    /// 상대 태스크의 API가 정해지기를 기다리는 요구사항. 설계를 다시 해야 통합 테스트를 할 수 있다.
+    var awaitedAPIs: [(id:String,api:String)] { zip(requirementIndices,plans).compactMap { i,p in p.noAPI?.waiting.map { (requirementID(at:i),$0) } } }
+    /// 화면도 없이 배치와 내부 처리만 고치는 설계. 시스템 테스트에 자동으로 실행할 항목이 없다.
+    var headless: Bool { let list = plans; return !list.isEmpty && list.allSatisfy(\.manual) }
+    /// 시스템 테스트에서 자동 항목은 모두 통과했거나 없고, 직접 확인할 항목의 결과만 남은 상태.
+    var awaitingRecord: Bool {
+        guard step == 6, !failed else { return false }
+        let left = checks(6).filter { result($0.id) != "통과" }
+        return !left.isEmpty && left.allSatisfy(\.manual)
+    }
+    /// 직접 확인한 결과를 실패로 기록한 상태. 자동 테스트를 다시 실행하거나 생성해도 원인을 분류할 때까지 실패로 둔다.
+    var recordedFailure: Bool { checks(step).contains { $0.manual && result($0.id) == "실패" } }
+    var nextStep: Int { step == 4 && withoutAPI ? 6 : step + 1 }
+    /// API가 하나도 없으면 "0개"를 적지 않는다.
+    private func countAPIs(_ api:String,_ none:String,_ waiting:String) -> [String] {
+        let list = plans, a = list.filter { $0.noAPI == nil }.count, n = list.filter(\.withoutAPI).count, w = list.count-a-n
+        return [a > 0 || list.isEmpty ? "\(a)개" + api : nil,n > 0 ? none + " \(n)개" : nil,w > 0 ? waiting + " \(w)개" : nil].compactMap { $0 }
+    }
+    var apiCount: String { countAPIs("","API 없음","API 미정").joined(separator:" · ") }
+    var apiSummary: String {
+        if withoutAPI { return "고칠 대상과 구성 요소를 검토해 주세요." }
+        let list = countAPIs("의 명세와 구성 요소","API가 없는 요구사항","API가 정해지지 않은 요구사항")
+        return (list[0].hasPrefix("API") ? "구성 요소, " : "API ") + list.joined(separator:", ") + "를 검토해 주세요."
+    }
     mutating func restoreProgress() {
         let saved = step
         for stage in 0..<saved where managed || stage == 0 || stage >= 3 {
@@ -33,9 +60,12 @@ extension Feature {
         if managed && stage == 4 && (designLevel ?? 0) < 2 { return [] }
         let kind = ["UNIT","ITC","STC"][stage-4]
         var list = [WorkCheck]()
+        let contracts = plans, indices = requirementIndices
         for (i,r) in requirements.enumerated() {
             // IDs use the original requirement number; fr stays the position in plans.
             func add(_ title:String,_ setup:String,_ action:String,_ expected:String,_ number:Int) {
+                let manual = stage == 6 && contracts.indices.contains(i) && contracts[i].manual
+                list.append(WorkCheck(id:String(format:"FR.%02d.",indices[i]+1)+kind+String(format:".%03d",number),title:title,setup:setup,action:action,expected:expected,fr:i,priority:manual ? "P2" : number == 1 ? "P0" : "P1",manual:manual))
             }
             if stage == 6 {
                 for (j,s) in r.cases.enumerated() { add(s.action,s.setup,s.action,s.check,j+1) }
@@ -43,6 +73,7 @@ extension Feature {
                 let p = contracts[i]
                 if stage == 4 {
                     let p = p.tidy
+                    add("정상 처리",p.noAPI == nil ? p.auth : r.cases.first?.setup ?? "",p.function+"\n"+p.detail.calls,p.detail.result,1)
                     add("예외 처리",p.risk,p.function,p.mitigation,2)
                 } else {
                     for (j,response) in p.responses.enumerated() {
@@ -54,18 +85,22 @@ extension Feature {
         }
         return list
     }
+    /// 자동 테스트로 만들고 실행할 항목.
+    func automated(_ stage:Int) -> [WorkCheck] { checks(stage).filter { !$0.manual } }
     func result(_ id:String) -> String {
         if let value = results?[id] { return value }
         return "미실행"
     }
     func progress(_ level:Int) -> String {
         let list = checks(level)
+        if list.isEmpty { return level == 5 && withoutAPI ? "해당 없음" : level == 5 && !awaitedAPIs.isEmpty ? "API 미정" : "미작성" }
         let passed = list.filter { result($0.id) == "통과" }.count
         let failures = list.filter { result($0.id) == "실패" }.count
         if failures > 0 { return "실패 \(failures)건 · 전체 \(list.count)건" }
         return passed == 0 ? "\(list.count)건 미실행" : "\(passed)/\(list.count)건 통과"
     }
     var blocker: String? {
+        if step == 5 && !awaitedAPIs.isEmpty { return "상대 API가 정해진 뒤 설계를 다시 해 주세요." }
         if failed { return "실패 원인을 확인해 주세요." }
         if held { return "다른 태스크의 API 설계가 승인되면 시작합니다." }
         if requirements.isEmpty { return "요구사항을 먼저 작성해 주세요." }
@@ -75,6 +110,7 @@ extension Feature {
             if !requirements.indices.allSatisfy({ completedTasks?.contains($0) == true }) { return "구현한 항목을 모두 체크해 주세요." }
             if implementationNote?.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty != false { return "변경한 파일이나 커밋을 기록해 주세요." }
         }
+        if step == 5 && withoutAPI { return nil }
         if (4...6).contains(step) {
             let list = checks(step)
             if list.isEmpty || list.contains(where:{ result($0.id) != "통과" }) { return "모든 항목의 통과 여부를 확인해 주세요." }
@@ -127,7 +163,17 @@ extension Feature {
         if target <= 4 { unitEvidence = nil; qualityConfirmed = nil }
         if target < 3 { gates[target] = true }
         for level in max(4,target)...6 {
+            // 직접 확인을 통과한 결과까지 지우면 실제 배치를 다시 실행해야 하므로, 시스템 테스트만 다시 할 때는 남긴다.
+            for test in checks(level) where !(target == 6 && test.manual && result(test.id) == "통과") { results?[test.id] = nil; observations?[test.id] = nil }
         }
         testError = nil; failed = false; step = target
+    }
+    /// 실패 원인을 분류해서 돌아간다. 직접 확인만 실패했으면 고칠 테스트가 없으므로, 테스트를 등록한 상태로 두고 수정도 요구하지 않는다.
+    mutating func classify(_ target:Int, cause:String, note:String) {
+        let keep = target == 6 && failedOnlyByRecord
+        reopen(target,reason:cause+" · "+note)
+        guard managed else { return }
+        if target < 3 { invalidate(after:target) }
+        if target >= 4 { if !keep { testFiles?[target] = [] }; analysisError = nil }
     }
 }

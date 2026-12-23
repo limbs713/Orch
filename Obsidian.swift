@@ -377,6 +377,7 @@ struct VaultReferences: Codable, Equatable {
     static func topic(_ f:Feature,_ stage:Int) -> [String] {
         let title = f.part?.storyTitle ?? f.title   // 태스크의 이름은 폴더 이름이라 찾을 내용이 아니다.
         if stage == 0 { return [title,f.amendments?.last ?? "",f.spec] }
+        return [title] + f.plans.filter { $0.noAPI == nil }.map(\.endpoint) + f.activeRequirements.map(\.name) + f.activeRequirements.map(\.detail)
     }
     // 단어 검색에 쓸 단어. 제목(첫 항목)의 단어를 먼저, 그다음 API 경로의 단어 3개까지, 나머지는 자주 나오는 순서로 고릅니다. 뒤에 붙은 조사와 어미를 떼면 활용형이 달라도 찾습니다.
     // ponytail: 형태소 분석 없이 자주 쓰는 조사와 어미만 뗍니다. 더 떼더라도 찾는 범위가 넓어질 뿐입니다. 정확도가 부족하면 형태소 분석기로 바꿉니다.
