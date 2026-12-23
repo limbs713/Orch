@@ -79,6 +79,7 @@ struct AgentSettings: View {
     let featuresLocked: Bool
     @State var category = "단계별 설정"
     let applyGates: ([Bool]) -> Void
+    private let categories = [("단계별 설정","person.2"),("계정 연결","key"),("승인 설정","slider.horizontal.3"),("알림","bell"),("환경 변수","wrench.and.screwdriver"),("저장소 연동","arrow.triangle.branch"),("Obsidian","doc.text")]
     @State private var gates = savedGates(UserDefaults.standard.array(forKey:gatesKey))
     @State private var sourceStart = UserDefaults.standard.string(forKey:sourceStartKey) ?? ""
     @State private var agentMinutes = UserDefaults.standard.integer(forKey:AnalysisJob.minutesKey)
