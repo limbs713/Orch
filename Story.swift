@@ -632,6 +632,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         try checkEditing(); print("확인 창과 자동 승인, 다시 나누기와 태스크 추가의 조건, 질문 목록, 상대 태스크에 요청하는 API 확인 완료")
         checkRemoval(); print("삭제할 수 있는 조건과 삭제한 뒤의 화면, 확인 문구 확인 완료")
         try checkUnits(); print("태스크를 부르는 말과 승인 단계 설정 확인 완료")
+        checkComplete(); print("직접 완료의 확인 창과 스토리의 완료 폴더 확인 완료")
     }
 
     static func checkStorage() throws {
@@ -1609,6 +1610,19 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         // 작업 폴더가 없으면 막고 이유를 알린다.
             var item = item; item.workPath = path
         }
+    }
+    @MainActor static func checkComplete() {
+        var item = Feature.samples[3]; item.workID = UUID(); item.mergeCheck = MergeCheck(state:.unmerged,target:"main",total:2)
+        let summary = item.mergeCheck!.summary, w = live([item]); w.asking = .complete(0)
+        precondition(w.question?.confirm == "완료로 이동" && w.question!.message.contains("확인 결과: " + summary))
+        w.confirmed(); precondition(w.items[0].completedAt != nil && w.items[0].history.last == "테스트 완료 → 완료 · 직접 완료로 옮김 · " + summary)
+        // 창을 연 동안 완료되면 그 사실을 알리고 아무것도 바꾸지 않는다.
+        let late = live([item]); late.asking = .complete(0); late.items[0].complete(); let done = late.items[0]
+        precondition(late.question?.message == "그동안 merge가 확인되어 완료로 옮겼습니다.")
+        late.confirmed(); precondition(late.items[0].completedAt == done.completedAt && late.items[0].history == done.history)
+        let s = story(); var pair = [piece(s.id,"backend"),piece(s.id,"frontend")]; for i in pair.indices { pair[i].step = 7 }
+        let both = live(pair,[s])
+        for (i,folder) in [(0,StoryFolder.active),(1,.done)] { both.asking = .complete(i); both.confirmed(); precondition(storyLines(both.items,both.stories).map(\.folder) == [folder]) }
     }
     @MainActor static func checkRemoval() {
         // 앞, 선택한 위치, 뒤를 지웠을 때와 여러 개를 한 번에 지웠을 때, 모두 지웠을 때

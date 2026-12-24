@@ -90,6 +90,7 @@ extension Workspace {
         case .remove(let i)?: items.indices.contains(i) ? ("‘\(items[i].title)’ \(items[i].unit)를 삭제할까요?",items[i].part != nil && removable([i]) == nil ? busyNotice(items[i].unit) : items.removalNotice(i),"삭제",.danger) : nil
         case .removeStory(let id)?: stories[id].map { ("‘\($0.title)’ 스토리를 삭제할까요?",removable(story:id) == nil ? busyNotice("스토리") : items.removalNotice(story:id),"삭제",.danger) }
         case .resplit(let id)?: stories[id].map { ("‘\($0.title)’ 스토리의 태스크를 다시 나눌까요?",resplitBlock($0) ?? $0.resplitNotice(in:items) ?? "","다시 나누기",.primary) }
+        case .complete(let i)?: items.indices.contains(i) ? ("‘\(items[i].title)’ \(items[i].unit)를 완료로 옮길까요?",items[i].completeNotice,"완료로 이동",.primary) : nil
         case nil: nil
         }
     }
@@ -98,6 +99,8 @@ extension Workspace {
         case .remove(let i)?: if items.indices.contains(i) { remove([i]) }
         case .removeStory(let id)?: remove(story:id)
         case .resplit(let id)?: resplit(id,confirmed:true)
+        // complete는 이미 완료했거나 리뷰 단계가 아닌 스토리를 바꾸지 않는다.
+        case .complete(let i)?: if items.indices.contains(i) { items[i].complete("직접 완료로 옮김 · " + (items[i].mergeCheck?.summary ?? "merge를 확인하지 않음")); save() }
         case nil: break
         }
     }

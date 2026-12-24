@@ -1109,6 +1109,7 @@ final class MockVault: @unchecked Sendable {
         precondition(later == refusals[0].completedAt && keychain.count == 2 && mock.with { $0.files.count } == count * 3); VaultClient.login = nil
         mock.with { $0.delay = { _,_ in 0 } }
         // merge 확인 한 번으로 완료한 스토리를 모두 저장하고, 저장을 기다리는 동안 새 변경이 생겨 진행 중으로 돌아간 스토리는 저장하지 않습니다.
+        let checked = Lab((0..<4).map { var f = story("확인 \($0)"); f.reactivate(); return f }), outcome = { (state:MergeCheck.State) in Repository.Outcome(check:MergeCheck(state:state,target:"main",tip:"tip"),base:nil) }
         mock.with { $0.files = [:]; $0.delay = { tool,_ in tool == "list_vault_files" ? 0.2 : 0 } }
         let earlier = await MainActor.run { completions(checked.items) }
         await MainActor.run { for i in 0..<3 { checked.items[i].accept(outcome(.merged)) }; checked.items[3].accept(outcome(.failed)) }

@@ -210,16 +210,28 @@ struct MergeCheck: Codable, Equatable, Sendable {
 }
 
 extension Feature {
+    /// 진행 중일 때는 코드 변경이 없거나 저장소가 연결되지 않아 확인 창 없이 완료로 옮길 수 있는지, 완료한 뒤에는 되돌릴 수 있는지
     func movable(connected:Bool) -> Bool {
         // merge가 확인되어 자동으로 완료된 스토리는 저장소 연결을 지워도 되돌리지 않는다. 완료한 뒤 대상 브랜치가 바뀌었을 때만 사용자가 되돌릴 수 있다.
         completedAt != nil ? mergedTip == nil || mergeCheck?.changed != nil : !connected || workPath == nil || mergeCheck?.state == .empty
     }
     /// merge가 확인되어 완료된 스토리의 완료할 때 대상 브랜치. 진행 중이거나 사용자가 직접 완료로 옮겼으면 nil이다.
     var mergedTarget: String? { completedAt == nil || mergedTip == nil ? nil : mergeCheck?.target.nonEmpty }
+    /// 완료로 옮기기 전에 확인 창에서 알리는 내용
+    var completeNotice:String {
+        if completedAt != nil { return "그동안 merge가 확인되어 완료로 옮겼습니다." }
+        let result = mergeCheck.map { "\($0.summary) (\($0.checkedAt))" } ?? "아직 확인하지 않음"
+        return "커밋이 모두 merge되었는지 Orch가 확인하지 못했습니다.\n확인 결과: \(result)\n\n완료로 옮기면 merge가 확인되기 전에는 확인 결과가 바뀌어도 진행 중으로 되돌아오지 않습니다. 필요하면 ‘진행 중으로 되돌리기’를 눌러 주세요."
+    }
+    /// 확인 결과를 반영한다. 확인에 실패하면 완료 여부를 바꾸지 않는다. 사용자가 직접 완료한 스토리(`mergedTip`이 없음)는 되돌리지 않는다.
     mutating func accept(_ outcome:Repository.Outcome) {
         mergeCheck = outcome.check
         if baseCommit == nil { baseCommit = outcome.base }
         switch outcome.check.state {
+        case .merged where step == 7:
+            if completedAt != nil && mergedTip == nil { history.append("merge 확인 · " + outcome.check.summary) }
+            complete(outcome.check.summary); mergedTip = outcome.check.tip
+        case .dirty, .unmerged, .partial: if mergedTip != nil { reactivate(outcome.check.summary) }
         default: break
         }
     }
@@ -556,12 +568,15 @@ enum Repository {
     private static func refs(_ remote:String?,_ target:String) -> [String] { remote.map { [tracking($0,target),"refs/remotes/\($0)/\(target)"] } ?? ["refs/heads/" + target] }
 
     /// 스토리마다 merge 상태를 확인한다. 같은 저장소의 같은 브랜치는 한 번만 fetch하고, 완료된 스토리는 fetch하지 않는다.
+    /// `manual`은 사용자가 요청한 확인이다. 이때는 직접 완료한 스토리를 진행 중일 때처럼 서버까지 확인한다.
+    static func check(_ stories:[Feature],configs:[UUID:ProjectConfig],integrations:[Integration],timeout:Double = 60,manual:Bool = false,secret:Secret) async -> [UUID:Outcome] {
         var results = [UUID:Outcome](), fetched = [String:Result<String,Error>]()
         for story in stories {
             guard let id = story.workID, story.workPath != nil, let config = configs[id], !config.path.isEmpty else { continue }
             let source = URL(fileURLWithPath:config.path)
             var base = story.baseCommit
             do {
+                let done = story.completedAt != nil && (!manual || story.mergedTip != nil)
                 // 완료한 뒤 작업 폴더를 지운 스토리는 완료 상태를 유지한다.
                 if done, !FileManager.default.fileExists(atPath:story.workPath!) { continue }
                 guard let local = try inspect(story,id,source:source) else {
@@ -687,6 +702,7 @@ extension Workspace {
                 let waiting = mergeRun.waiting; mergeRun.active = false; mergeRun.waiting = []
                 if !waiting.isEmpty { checkMerges(only:waiting) }
             }
+            let results = await Repository.check(stories,configs:configs,integrations:integrations,manual:ids != nil) { try await RepositorySecrets.read($0) }
             guard !locked, !results.isEmpty else { return }
             for story in stories {
                 // 확인하는 동안 삭제되거나, 순서가 바뀌거나, 작업이 시작되고 끝나거나, 프로젝트의 저장소 설정이 바뀌었을 수 있다.
@@ -726,6 +742,13 @@ extension Workspace {
     }
     /// 사용자가 직접 완료로 옮기거나 진행 중으로 되돌리는 버튼
     @ViewBuilder var moveActions: some View {
+        if f.reviewing {
+            if f.movable(connected:connected) { Button("완료로 이동") { items[index].complete(); save() }.buttonStyle(OrchButton(.primary)).disabled(locked).fixedSize() }
+            // merge를 기다리는 것이 보통의 절차이므로 강조하지 않고, 확인을 받은 뒤 옮긴다.
+            else { Button("완료로 이동") { asking = .complete(index) }.buttonStyle(OrchButton()).disabled(locked).fixedSize() }
+        } else if f.completedAt != nil && f.movable(connected:connected) {
+            let note = f.mergeCheck?.changeNote
+            Button("진행 중으로 되돌리기") { items[index].reactivate(); save(); if note != nil { checkMerges(only:f.workID.map { [$0] } ?? []) } }.buttonStyle(OrchButton()).disabled(locked).help(note ?? "").fixedSize()
         }
     }
 }
@@ -1065,8 +1088,11 @@ struct Lab {
     func push() { Self.git(remote,["fetch","-q",source.path,"+refs/heads/orch/\(story.workID!):refs/heads/story"]) }
     func squash() { Self.git(remote,["merge","-q","--squash","story"]); Self.git(remote,["commit","-qm","squash"]) }
     func pull(_ mode:String = "--no-rebase") { Self.git(folder,["pull","-q",mode,"--no-edit","origin","main"].filter { mode != "--rebase" || $0 != "--no-edit" }) }
+    func run(_ integrations:[Integration],_ timeout:Double,_ secret:Repository.Secret,manual:Bool = false) async -> Repository.Outcome? {
+        await Repository.check([story],configs:[story.workID!:config],integrations:integrations,timeout:timeout,manual:manual,secret:secret)[story.workID!]
     }
     func check(_ integrations:[Integration] = [],timeout:Double = 20,secret:Repository.Secret = { _ in nil }) async -> MergeCheck? { await run(integrations,timeout,secret)?.check }
+    mutating func apply(manual:Bool = false) async { if let outcome = await run([],20,{ _ in nil },manual:manual) { story.accept(outcome) } }
 }
 
 #if REPOSITORY_CHECK
@@ -1247,12 +1273,15 @@ struct Lab {
         // 직접 완료로 옮긴 스토리
         lab = try Lab(); await lab.apply(); precondition(lab.story.movable(connected:true)); lab.story.complete(); await lab.apply()
         precondition(lab.story.folder == .done && lab.story.movable(connected:true) && lab.story.mergedTip == nil)
+        lab.commit(lab.folder,"a.txt","a\n"); await lab.apply(); precondition(lab.story.folder == .done && lab.story.mergeCheck?.state == .unmerged)
+        lab.push(); Lab.git(lab.remote,["merge","-q","story"]); await lab.apply(manual:true); precondition(lab.story.folder == .done && lab.story.mergeCheck?.state == .merged && lab.story.mergedTip != nil)
         lab.story.reopen(3,reason:"수정"); precondition(lab.story.folder == .active && lab.story.mergedTip == nil)
         // 확인에 실패하면 완료 여부를 바꾸지 않는다
         let failure = Repository.Outcome(check:MergeCheck(state:.failed,note:"이유"),base:nil)
         var story = done; story.accept(failure); precondition(story.folder == .done && story.mergeCheck?.state == .failed && story.history == done.history && story.mergedTip == done.mergedTip)
         story.reactivate(); let log = story.history; story.accept(failure); precondition(story.folder == .active && story.history == log)
         precondition(!done.movable(connected:false) && story.movable(connected:false) && !story.movable(connected:true)); story.workPath = nil; precondition(story.movable(connected:true))
+        print("완료 이동, 7단계 전 merge, 새 변경의 되돌림, 직접 완료의 유지, 작업 폴더 삭제, 확인 실패 통과")
     }
 
     static func fetching() async throws {
@@ -1605,6 +1634,34 @@ struct Lab {
             var done = review; done.complete(); var testing = review; testing.step = 6
             let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
             }
+        }),
+        ("16a 직접 완료한 뒤 확인 결과가 와도 유지하고, 지금 확인으로 merge를 찾음",{
+            for state in [MergeCheck.State.dirty,.unmerged,.partial,.failed] {
+                var lab = try Lab(); lab.commit(lab.folder,"a.txt","a\n")
+                if state == .dirty { lab.write(lab.folder,"n.txt","n\n") }
+                if state == .partial { lab.push(); Lab.git(lab.remote,["merge","-q","--ff-only","story"]); lab.commit(lab.folder,"b.txt","b\n") }
+                if state == .failed { lab.config.repository = RepositoryLink(target:"none-such") }
+                await lab.apply(); expect(lab.story.mergeCheck,state)
+                lab.story.complete("직접 완료로 옮김"); let done = lab.story; precondition(done.completedAt != nil)
+                for manual in [false,false,true] {
+                    await lab.apply(manual:manual); expect(lab.story.mergeCheck,state)
+                    precondition(lab.story.completedAt == done.completedAt && lab.story.mergedTip == nil && lab.story.movable(connected:true) && lab.story.history == done.history,"\(state) \(lab.story.history)")
+                }
+                if state == .dirty { Lab.git(lab.folder,["add","."]); Lab.git(lab.folder,["commit","-qm","n"]) }
+                lab.config.repository = nil; lab.push(); Lab.git(lab.remote,["merge","-q","--ff-only","story"])
+                let ref = Repository.tracking("origin","main"), seen = Lab.git(lab.source,["for-each-ref",ref])
+                await lab.apply(); precondition(Lab.git(lab.source,["for-each-ref",ref]) == seen && lab.story.mergeCheck?.state != .merged && lab.story.folder == .done && lab.story.history == done.history,"\(state) \(lab.story.mergeCheck!)")
+                await lab.apply(manual:true); expect(lab.story.mergeCheck,.merged)
+                precondition(lab.story.completedAt == done.completedAt && lab.story.mergedTip == Lab.git(lab.folder,["rev-parse","HEAD"]) && !lab.story.movable(connected:true) && lab.story.history == done.history + ["merge 확인 · main에 merge됨"],"\(state) \(lab.story.history)")
+                precondition(completions([lab.story]) == completions([done]))
+                // merge가 확인된 뒤에는 자동으로 완료된 스토리와 같이, 새 변경이 생기면 진행 중으로 돌아간다.
+                lab.write(lab.folder,"later.txt","l\n"); await lab.apply(); expect(lab.story.mergeCheck,.dirty)
+                precondition(lab.story.folder == .active && lab.story.mergedTip == nil && lab.story.history.last == "완료 → 진행 중 · 커밋하지 않은 변경 있음 · later.txt","\(state) \(lab.story.history)")
+            }
+        }),
+        ("16b 저장소 없이 직접 완료",{
+            var story = Feature.samples[3]; story.workID = UUID(); story.workPath = nil; story.complete(); let done = story
+            for state in [MergeCheck.State.dirty,.unmerged,.partial] { story.accept(Repository.Outcome(check:MergeCheck(state:state),base:nil)); precondition(story.completedAt == done.completedAt && story.history == done.history,"\(state)") }
         }),
     ]
     @MainActor static func unanswered() async throws {
