@@ -128,6 +128,8 @@ extension Workspace {
     /// 태스크의 "결정할 사항"을 연다.
     func showDecisions(_ i:Int) { focus(i); selected = 0; tab = 6 }
 }
+/// 저장소 분석이 시작되거나 끝나면 다시 그린다. 태스크를 다시 나눌 수 있는지와 실행 중인 에이전트의 목록은 분석하는 저장소에 따라 달라지는데, 화면 전체를 다시 그리지 않도록 Workspace는 대기열을 지켜보지 않는다.
+struct QueueWatch<Content:View>: View {
     @ObservedObject private var queue = AnalysisQueue.shared
     @ViewBuilder let content:() -> Content
     var body: some View { content() }

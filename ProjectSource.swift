@@ -392,7 +392,11 @@ extension Workspace {
     var changesView: some View { ChangeSheet(path:f.workPath,base:f.baseCommit,commanded:f.commandGroups) { modal = "" } }
 }
 
+/// 저장소를 함께 분석해서 빌드와 테스트 명령을 찾고 저장소를 설명하는 문서를 만든다. 설정 화면을 닫아도 계속하고, 결과는 그 저장소를 연결한 프로젝트의 설정에 바로 저장한다.
 @MainActor final class AnalysisQueue: ObservableObject {
+    static let shared = AnalysisQueue(publish:{ try await VaultClient.saved(quiet:true).store($0,repository:$1,in:$2) }) { path,others,started in
+        try await ProjectDefaults.analyze(path,others:others) { job,prompt in started(job); return try await AgentPanes.shared.run(job,prompt:prompt) { _ in } }
+    }
     enum State: Equatable {
         case idle, waiting, running, failed(String), stopped, noAgent
         /// 기다리면 분석 결과가 생길 수 있는 상태
@@ -416,18 +420,28 @@ extension Workspace {
             }
         }
     }
+    /// 분석하고 있는 저장소. 시작한 순서이다.
+    @Published private(set) var running = [String]()
     @Published private(set) var waiting = [String]()
+    /// 저장소를 분석하는 에이전트의 작업. 저장소의 사본을 만드는 동안에는 없다.
+    @Published private(set) var jobs = [String:AnalysisJob]()
     /// 결과 없이 끝난 저장소. 이번 실행에서만 기억한다.
     @Published private var ended = [String:State]()
     /// 저장한 결과. 열려 있는 설정 화면이 고치고 있는 값에도 반영한다.
     let results = PassthroughSubject<(path:String,value:RepositoryAnalysis,renew:Bool),Never>()
     /// 문서를 Obsidian에 저장하지 못한 이유
     @Published private(set) var vaultErrors = [String:String]()
+    /// 끝나지 않은 분석. 중지한 분석도 에이전트가 끝날 때까지 남아 있다.
+    private var tasks = [String:Task<Void,Never>]()
     /// 사용자가 다시 분석하게 해서 명령도 새로 반영할 저장소
     private var renewing = Set<String>()
     /// 함께 연결한 저장소와 이번 실행에서 확인한 기술. 프로젝트를 저장하기 전에도 다른 저장소를 알려 줄 때 쓴다.
     private var groups = [String:[ProjectConfig]](), summaries = [String:String]()
+    /// 저장소 하나를 분석하는 함수. 세 번째 인자로 시작한 작업을 대기열에 알린다.
+    typealias Analyze = (String,[ProjectDefaults.Neighbor],@escaping @MainActor (AnalysisJob) -> Void) async throws -> RepositoryAnalysis
+    /// limit은 함께 분석하는 저장소의 수이다. 저장소가 수십 개인 상위 폴더도 연결할 수 있어서 제한한다.
 
+    func state(_ path:String) -> State { running.contains(path) ? .running : waiting.contains(path) ? .waiting : ended[path] ?? .idle }
     /// group은 같은 프로젝트에 연결한 저장소이다. renew는 사용자가 직접 분석하게 했는지이고, 자동으로 분석할 때는 이미 찾은 명령을 바꾸지 않는다.
     func add(_ paths:[String],with group:[ProjectConfig] = [],renew:Bool = false) {
         for path in paths where !state(path).isPending {
@@ -439,17 +453,35 @@ extension Workspace {
     func stop(_ path:String) { ended[path] = .stopped; remove([path]) }
     private func remove(_ paths:[String]) {
         waiting.removeAll(where:paths.contains)
+        for path in running where paths.contains(path) { jobs[path] = nil; tasks[path]?.cancel() }
+        running.removeAll(where:paths.contains)
     }
     /// 저장하지 않고 닫은 저장소처럼 저장된 어느 프로젝트에도 연결되지 않은 저장소를 뺀다. paths를 지정하면 그 가운데에서만 뺀다.
     func prune(_ paths:[String]? = nil) {
         let saved = Set(ProjectConfig.names.flatMap { ProjectConfig.load($0).folders.map(\.path) })
+        remove((paths ?? waiting + running).filter { !saved.contains($0) })
     }
     /// 분석 문서가 없는 저장소. 앱을 종료해서 끝나지 않은 분석도 이어서 한다. 이번 실행에서 실패했거나 사용자가 중지한 저장소는 제외한다.
     func pending(_ config:ProjectConfig) -> [String] {
         config.folders.filter { $0.document == nil && [.idle,.noAgent].contains(state($0.path)) && Worktree.problem($0.path) == nil }.map(\.path)
     }
 
+    /// 중지한 분석도 끝날 때까지 자리를 차지한다. 중지한 저장소를 바로 다시 분석하면 이전 분석이 끝난 뒤에 시작한다.
     private func start() {
+        while tasks.count < limit, let i = waiting.firstIndex(where:{ tasks[$0] == nil }) {
+            let path = waiting.remove(at:i), others = others(path), renew = renewing.remove(path) != nil; running.append(path)
+            tasks[path] = Task {
+                do {
+                    // 중지한 뒤에 늦게 온 작업은 무시한다.
+                    let value = try await analyze(path,others) { if self.running.contains(path) { self.jobs[path] = $0 } }
+                    // 여기부터는 await가 없으므로 함께 끝난 다른 분석의 결과를 덮어쓰지 않는다.
+                    if !Task.isCancelled {
+                        save(path,value,renew)
+                        if value.document == nil { ended[path] = .failed("저장소를 설명하는 문서를 받지 못했습니다. 다시 분석해 주세요.") } else { store(path) }
+                    }
+                } catch { if !Task.isCancelled { ended[path] = error is ProjectDefaults.NoAgent ? .noAgent : .failed(error.localizedDescription) } }
+                running.removeAll { $0 == path }; jobs[path] = nil; tasks[path] = nil; start()
+            }
         }
     }
     /// 같은 프로젝트에 연결된 다른 저장소
@@ -487,6 +519,7 @@ extension ProjectDefaults {
     /// 같은 프로젝트에 연결된 다른 저장소의 이름과 사용하는 기술
     typealias Neighbor = (name:String,summary:String)
     /// 저장소 하나의 사본을 만들어 요구사항 에이전트로 분석한다. 사본은 성공, 실패, 취소와 관계없이 지운다.
+    static func analyze(_ path:String,others:[Neighbor],agent:Analyst? = .current(),run:(AnalysisJob,String) async throws -> String) async throws -> RepositoryAnalysis {
         guard let agent else { throw NoAgent() }
         let environment = try Worktree.environmentContext(URL(fileURLWithPath:path))
         var job = AnalysisJob(agent:agent); let id = job.id, directory = job.directory
@@ -699,6 +732,9 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
             if duplicate { Text("이미 같은 이름의 프로젝트가 있습니다.").foregroundStyle(.red) }
             if locked && !original.isEmpty { Text("저장되지 않는 상태에서는 프로젝트의 이름을 바꾸거나 삭제할 수 없습니다.") }
             if let problem { Text(verbatim:problem).foregroundStyle(.red) }
+            let pending = paths.count { queue.state($0).isPending }
+            if pending > 0 {
+                Text((pending == 1 ? "저장소를 분석하고 있습니다." : "저장소 \(pending)개를 분석하고 있습니다.") + " 저장하고 닫아도 결과를 자동으로 반영합니다.")
             }
             HStack(spacing:10) {
                 if !original.isEmpty {

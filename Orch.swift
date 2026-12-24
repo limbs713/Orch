@@ -503,6 +503,7 @@ struct Workspace: View {
             Divider()
             if locked { Button { show(unread.first ?? "") } label: { Label("저장되지 않는 상태  ›",systemImage:"exclamationmark.triangle") }.buttonStyle(.plain).foregroundStyle(amber) }
             Button { showAgents = true } label: {
+                HStack { Label("Agent",systemImage:"terminal").bold(); Spacer(); QueueWatch { let counts = agentCounts(.shared); badge("\(counts.running)",counts == (0,0) ? purple : green) } }
                     .padding(9).background(showAgents ? purple.opacity(0.11) : .clear,in:RoundedRectangle(cornerRadius:7)).contentShape(Rectangle())
             }.buttonStyle(.plain)
         }.padding(16)

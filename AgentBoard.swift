@@ -65,20 +65,64 @@ extension Workspace {
     }
     @ViewBuilder var agentBoard: some View {
     }
+    /// 저장소 분석이 바뀌면 다시 그리는 화면. 보고 있던 분석이 끝나거나 중단되면 목록으로 돌아간다.
+    @ViewBuilder func board(_ queue:AnalysisQueue) -> some View {
+        if let (path,job) = openedAnalysis(queue) { analysisView(queue,path,job) } else { agentList(queue) }
+    }
+    /// 진행 과정을 보고 있는 저장소 분석
+    func openedAnalysis(_ queue:AnalysisQueue) -> (path:String,job:AnalysisJob)? { queue.jobs.first { $0.value.id == session }.map { ($0.key,$0.value) } }
+    /// 저장된 프로젝트의 이름과 저장소의 경로. 카드마다 모든 프로젝트의 설정을 읽지 않도록 화면을 그릴 때 한 번만 읽는다.
+    var savedProjects: [(name:String,paths:[String])] { ProjectConfig.names.map { ($0,ProjectConfig.load($0).folders.map(\.path)) } }
+    /// 분석하는 저장소의 이름과 그 저장소를 연결한 프로젝트. 이름은 함께 분석하는 저장소와 연결한 프로젝트의 저장소에서 구분한다. 저장하지 않은 프로젝트의 저장소이면 프로젝트가 없다.
+    func repositoryInfo(_ queue:AnalysisQueue,_ path:String,in saved:[(name:String,paths:[String])]) -> (name:String,projects:[String]) {
+        let linked = saved.filter { $0.paths.contains(path) }
+        return (folderTitle(path,in:queue.running + queue.waiting + linked.flatMap(\.paths)),linked.map(\.name))
+    }
         let item = items[id], (title,ids) = item.agentWork(stage)
     }
     /// 지금 하는 일 한 줄. 에이전트가 끝났거나 아직 응답이 없으면(current가 nil) 앱이 알린 상태의 마지막 줄을 쓴다.
     func agentStatus(_ id:UUID,_ job:AnalysisJob,_ current:String?) -> String {
         let done = FileManager.default.fileExists(atPath:job.file("done").path)
         let lines = (outputs[id] ?? "").components(separatedBy:.newlines).map { $0.trimmingCharacters(in:.whitespaces) }
+        return (done ? nil : current) ?? lines.last { !$0.isEmpty } ?? current ?? "응답을 기다리고 있습니다."
     }
     /// 태스크의 이름은 뒤에 있는 저장소의 이름이 잘리지 않도록 가운데를 줄인다.
     func elapsedTime(_ job:AnalysisJob,prefix:String = "") -> some View {
         TimelineView(.periodic(from:.now,by:1)) { context in Text(prefix + AnalysisJob.elapsed(Int(context.date.timeIntervalSince(job.started))) + " 경과").monospacedDigit().lineLimit(1) }
     }
+    /// 진행 과정을 보여 주는 화면의 제목 줄. link는 오른쪽 끝의 버튼이다.
+    private func sessionHeader<Link:View>(_ name:String,help:String,cut:Text.TruncationMode = .tail,title:String,job:AnalysisJob,queued:Bool = false,stop:@escaping () -> Void,@ViewBuilder link:() -> Link) -> some View {
+        HStack {
+            Button("‹ 세션 목록") { session = nil }.buttonStyle(OrchButton())
+            VStack(alignment:.leading,spacing:2) {
+                Text(name).font(.title3.bold()).lineLimit(1).truncationMode(cut).help(help)
+                HStack(spacing:8) { Text(title).lineLimit(1).help(title); Text(job.agent.summary).foregroundStyle(.secondary).lineLimit(1).layoutPriority(1) }.font(.callout)
+            }
+            Spacer()
+            if queued { badge("순서 대기",purple).fixedSize() } else { elapsedTime(job) }
+            link().buttonStyle(OrchButton())
+        }.padding(.horizontal,26).frame(height:54)
+    }
+    private func sessionFeed(_ id:UUID,_ job:AnalysisJob,work:[(id:String,name:String)] = []) -> some View {
+    }
+    /// 저장소 분석의 진행 과정. 파일을 고치지 않고 명령도 실행하지 않는 작업이므로 승인 카드와 추가 지시 입력란이 없다.
+    private func analysisView(_ queue:AnalysisQueue,_ path:String,_ job:AnalysisJob) -> some View {
+        let (name,projects) = repositoryInfo(queue,path,in:savedProjects)
+        return VStack(spacing:0) {
+            sessionHeader(name,help:path,title:"저장소 분석",job:job,stop:{ queue.stop(path) }) {
+                if let project = projects.first { Button("프로젝트 설정") { settingsProject = project; show("프로젝트 설정") } }
+            }
+            Divider()
+            sessionFeed(job.id,job)
+        }.background(Color.white)
+    }
     func sessionView(_ id:UUID,_ job:AnalysisJob) -> some View {
         return VStack(spacing:0) {
+            sessionHeader(name,help:name,cut:cut(id),title:title,job:job,queued:queued(id),stop:{ tasks[id]?.cancel() }) {
+                if split { Button("스토리 보기") { focus(index,story:id) } }
             }
+            Divider()
+            sessionFeed(id,job,work:work)
                 Divider()
             }
                 Divider()
@@ -136,6 +180,7 @@ extension Workspace {
             }
         }.padding(16).panel()
     }
+    private static let resultNames = ["summary":"요약","requirements":"기능 요구사항","nonfunctional":"비기능 요구사항","decisions":"결정할 사항","technicalConstraints":"기술 제약","outOfScope":"범위 밖 항목","added":"추가할 요구사항","modified":"수정할 요구사항","resolved":"결정된 사항","architecture":"구성","contracts":"API","objects":"공통 객체","common":"공통 규칙","details":"상세 설계","files":"파일","designDefect":"설계 결함","implementationDefect":"구현 결함","tasks":"태스크","skipped":"변경이 필요 없는 저장소","excluded":"코드와 관계없는 원문","build":"빌드 명령","unit":"단위 테스트 명령","baseURL":"테스트 서버 주소","document":"저장소 설명"]
     /// JSON 응답은 원문 대신 최상위 키별 요약을 보여 준다.
         if let object = AnalysisJob.object(AnalysisJob.answer(text)) {
             VStack(alignment:.leading,spacing:4) {
@@ -146,6 +191,7 @@ extension Workspace {
             }
         } else { Text(text).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading) }
     }
+    func agentList(_ queue:AnalysisQueue) -> some View {
         let recent = items.indices.filter { items[$0].analysisDate != nil && jobs[items[$0].workID] == nil }.sorted { (items[$0].analysisDate ?? .distantPast) > (items[$1].analysisDate ?? .distantPast) }
         return VStack(spacing:0) {
             HStack {
@@ -164,6 +210,13 @@ extension Workspace {
         }.background(Color.white)
     }
         if let job = jobs[id] {
+            }
+        }
+    }
+            if let job { statusLine(job.id,job) }
+        }
+    }
+    private func statusLine(_ id:UUID,_ job:AnalysisJob,work:[(id:String,name:String)] = []) -> some View {
     }
     func recentCard(_ i:Int) -> some View {
         let tokens = item.runTokens ?? last.map { $0.input + $0.output }

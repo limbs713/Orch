@@ -2042,52 +2042,128 @@ enum Worktree {
         detected.confirmCommands(["npm test"]); precondition(detected.rules(root:"/w").registered == ["npm test"])
         print("Always allowed commands and agent command rules passed")
     }
+    /// 분석의 순서와 결과를 저장된 프로젝트에 반영하는지 확인한다. 순서가 정해지도록 한 번에 하나만 분석한다. 실제 에이전트는 실행하지 않는다.
     @MainActor static func queue() async throws {
         let project = UUID().uuidString, place = Worktree.home.appendingPathComponent("queue"), all = ["a","b","c","d"].map { place.path + "/" + $0 }; defer { ProjectConfig.remove(project) }
         for path in all { try FileManager.default.createDirectory(atPath:path + "/.git",withIntermediateDirectories:true) }
         var config = ProjectConfig(); _ = config.connect(place.path); config.set({ var item = config.folder(all[0]); item.unit = "typed"; return item }()); config.save(project)
         var started = [String](), gates = [String:CheckedContinuation<RepositoryAnalysis,Error>](), received = [String](), asked = [String:[String]](), published = [[String]](), refused = false
+        let queue = AnalysisQueue(limit:1,publish:{ if refused { throw PaneError("저장 실패") }; published.append([$0,$1,$2]) }) { path,others,_ in
             try await withCheckedThrowingContinuation { gate in Task { @MainActor in started.append(path); asked[path] = others.map { $0.name + ":" + $0.summary }; gates[path] = gate } }
         }
         func analyzed(_ build:String,_ unit:String = "",_ address:String = "",_ summary:String = "",document:String? = "문서") -> Result<RepositoryAnalysis,Error> { .success(RepositoryAnalysis(defaults:ProjectDefaults(build:build,unit:unit,baseURL:address,summary:summary),document:document,commit:"c1")) }
         let sink = queue.results.sink { received.append($0.path) }; defer { sink.cancel() }
         func wait(_ done:() -> Bool) async { for _ in 0..<2000 where !done() { try? await Task.sleep(for:.milliseconds(1)) }; precondition(done(),"분석 대기열이 멈췄습니다: \(started) \(queue.waiting)") }
         func finish(_ path:String,_ result:Result<RepositoryAnalysis,Error>) { gates.removeValue(forKey:path)!.resume(with:result) }
+        precondition(queue.pending(config) == all && queue.state(all[0]) == .idle && !queue.state(all[0]).isPending)
         queue.add([all[0],all[1],all[0]]); queue.add([all[1],all[2]]); await wait { gates[all[0]] != nil }
+        precondition(started == [all[0]] && queue.running == [all[0]] && queue.waiting == [all[1],all[2]])
         precondition(queue.state(all[0]) == .running && queue.state(all[1]) == .waiting && queue.state(all[0]).isPending && queue.state(all[1]).isPending)
         // 기다리는 동안 저장한 값은 남기고, 비어 있는 값만 채운다
         config.set({ var item = config.folder(all[0]); item.baseURL = "http://localhost:1"; return item }()); config.save(project)
         finish(all[0],analyzed("make","make test","http://localhost:2","Go")); await wait { gates[all[1]] != nil }
+        var saved = ProjectConfig.load(project); precondition(saved.build == "make" && saved.unit == "typed" && saved.baseURL == "http://localhost:1" && saved.detected?.summary == "Go" && saved.parent == place.path && saved.unconfirmedCommands.map(\.command) == ["make"] && saved.document == "문서" && saved.analyzedCommit == "c1" && saved.analyzedAt != nil && published.isEmpty && asked == [all[0]:["b:","c:","d:"],all[1]:["a:Go","c:","d:"]] && received == [all[0]] && queue.running == [all[1]] && queue.waiting == [all[2]],"분석 결과를 잘못 저장했습니다: \(saved)")
         // 실패하면 이유를 남기고 다음으로 넘어간다
         finish(all[1],.failure(PaneError("실패 이유"))); await wait { gates[all[2]] != nil }
+        precondition(queue.state(all[0]) == .idle && queue.state(all[1]) == .failed("실패 이유") && !queue.state(all[1]).isPending && queue.running == [all[2]] && queue.waiting.isEmpty)
         // 중지한 분석이 끝난 뒤에 다음을 시작하고, 중지하거나 실패한 저장소는 자동으로 다시 분석하지 않는다
+        queue.add([all[3]]); queue.stop(all[2]); precondition(queue.running.isEmpty && started.count == 3)
         finish(all[2],analyzed("stopped")); await wait { gates[all[3]] != nil }
         saved = ProjectConfig.load(project); precondition(saved.folder(all[2]).build.isEmpty && queue.pending(saved).isEmpty && queue.state(all[2]) == .stopped && !queue.state(all[2]).isPending)
         // 연결을 해제한 저장소의 결과는 버리고, 어느 프로젝트에도 없는 저장소는 대기열에서 뺀다
+        queue.add([all[1],place.path + "/none"]); queue.prune([all[3]]); precondition(queue.running == [all[3]],"아직 저장하지 않았는데 분석을 중지했습니다")
+        saved.exclude(all[3]); saved.save(project); queue.prune(); precondition(queue.running.isEmpty && queue.waiting == [all[1]] && queue.state(all[3]) == .idle && queue.state(all[1]) == .waiting)
         finish(all[3],analyzed("removed")); await wait { gates[all[1]] != nil }
+        finish(all[1],analyzed("again")); await wait { queue.running.isEmpty }
+        saved = ProjectConfig.load(project); precondition(saved.folders.map(\.build) == ["make","again",""] && received == [all[0],all[1]] && queue.waiting.isEmpty && started == [all[0],all[1],all[2],all[3],all[1]])
         // 에이전트를 선택하지 않았으면 실패와 구분하고, 선택한 뒤 설정 화면을 다시 열면 분석한다
+        let again = saved.connect(all[3]); precondition(again == [all[3]]); queue.add(again); await wait { gates[all[3]] != nil }; finish(all[3],.failure(ProjectDefaults.NoAgent())); await wait { queue.running.isEmpty }
         precondition(queue.state(all[3]) == .noAgent && !queue.state(all[3]).isPending && queue.pending(saved) == [all[3]])
         // 상위 폴더를 지정하지 않은 프로젝트에서도 문서가 없는 저장소만 분석한다
         saved = ProjectConfig.load(project); var plain = ProjectConfig(path:all[0]); let missing = queue.pending(plain); plain.document = "문서"; precondition(missing == [all[0]] && queue.pending(plain).isEmpty && queue.pending(saved).isEmpty)
         // 문서가 없어서 자동으로 분석하면 문서만 저장하고, 이미 찾은 명령과 확인한 상태는 그대로 둔다. 문서는 지정한 Obsidian 폴더에도 저장한다
         saved.set({ var item = saved.folder(all[0]); item.confirmCommands(item.unconfirmedCommands.map(\.command)); item.document = nil; item.analyzedCommit = nil; item.analyzedAt = nil; return item }()); saved.vaultFolder = "docs"; saved.save(project)
+        queue.add(queue.pending(saved)); await wait { gates[all[0]] != nil }; finish(all[0],analyzed("make other","make check","","Rust",document:"새 문서")); await wait { queue.running.isEmpty && !published.isEmpty }
         saved = ProjectConfig.load(project); precondition(saved.document == "새 문서" && saved.analyzedCommit == "c1" && saved.build == "make" && saved.unit == "typed" && saved.detected?.summary == "Go" && saved.unconfirmed == ["make test"],"자동으로 분석해서 이미 찾은 명령을 바꿨습니다: \(saved)")
         precondition(published == [["새 문서","a","docs"]] && queue.vaultErrors.isEmpty,"\(published)")
         // 사용자가 다시 분석하면 명령도 새로 반영한다. 문서가 없는 응답이면 명령만 반영하고 이전 문서를 유지한 채 실패로 표시한다
+        queue.add([all[0]],renew:true); await wait { gates[all[0]] != nil }; finish(all[0],analyzed("make all",document:nil)); await wait { queue.running.isEmpty }
         saved = ProjectConfig.load(project); precondition(saved.build == "make all" && saved.unconfirmedCommands.map(\.command) == ["make all"] && saved.document == "새 문서" && queue.state(all[0]).label(saved)?.text == "분석 실패" && queue.state(all[0]).reason != nil && published.count == 1,"다시 분석한 명령을 반영하지 않았습니다: \(saved)")
+        queue.add([all[2]]); await wait { gates[all[2]] != nil }; finish(all[2],analyzed("make c",document:nil)); await wait { queue.running.isEmpty }
         saved = ProjectConfig.load(project); precondition(saved.folder(all[2]).build == "make c" && saved.folder(all[2]).document == nil && queue.pending(saved).isEmpty,"문서를 받지 못한 저장소를 자동으로 다시 분석합니다")
         // Obsidian에 저장하지 못해도 분석 결과를 유지하고, 나중에 저장할 수 있다
+        refused = true; queue.add([all[0]],renew:true); await wait { gates[all[0]] != nil }; finish(all[0],analyzed("make all",document:"다음 문서")); await wait { queue.running.isEmpty && !queue.vaultErrors.isEmpty }
         saved = ProjectConfig.load(project); precondition(saved.document == "다음 문서" && queue.vaultErrors == [all[0]:"저장 실패"] && queue.state(all[0]) == .idle)
         refused = false; queue.store(all[0]); await wait { queue.vaultErrors.isEmpty }; precondition(published.last == ["다음 문서","a","docs"])
         // 한 프로젝트에 이름이 같은 저장소가 있으면 상위 폴더의 이름을 붙인다
         saved.add(["/other/A"]); saved.save(project); queue.store(all[0]); await wait { published.count == 3 }; precondition(published.last == ["다음 문서","a (queue)","docs"],"\(published)")
         // Obsidian 폴더의 지정을 해제하면 저장하지 못한 이유도 지운다
         // 프로젝트를 저장하기 전에도 함께 연결한 저장소와 이번 실행에서 확인한 기술을 알려 준다
+        let pair = ["/new/x","/new/y"], draft = pair.map { ProjectConfig(path:$0) }; queue.add(pair,with:draft); await wait { gates[pair[0]] != nil }; finish(pair[0],analyzed("","","","Go · Gin")); await wait { gates[pair[1]] != nil }; finish(pair[1],analyzed("")); await wait { queue.running.isEmpty }
         precondition(asked[pair[0]] == ["y:"] && asked[pair[1]] == ["x:Go · Gin"],"\(asked)")
         // 저장소 줄의 상태
         var item = ProjectConfig(path:all[0]); let none = item; item.document = "문서"; item.analyzedAt = Date(timeIntervalSince1970:0); let states:[AnalysisQueue.State] = [.idle,.waiting,.running,.failed("이유"),.noAgent,.stopped], day = "분석 완료 · " + item.analyzedAt!.formatted(date:.numeric,time:.omitted)
         precondition(states.map { $0.label(none)?.text } == [nil,"분석 대기","분석 중","분석 실패","분석 실패","분석 중지"] && states.map { $0.label(item)?.text } == [day,"분석 대기","분석 중","분석 실패","분석 실패",day] && states.map { $0.reason != nil } == [false,false,false,true,true,true])
         print("Analysis queue passed")
+    }
+    /// 저장소를 함께 분석할 때의 시작과 끝, Agent 화면의 개수와 이름을 확인한다. 실제 에이전트는 실행하지 않는다.
+    @MainActor static func parallel() async throws {
+        let project = UUID().uuidString, second = UUID().uuidString, third = UUID().uuidString, root = "/" + UUID().uuidString, all = (0..<9).map { root + "/w/r\($0)" }, twin = root + "/other/R0"; defer { [project,second,third].forEach(ProjectConfig.remove) }
+        var config = ProjectConfig(path:all[0]); config.add(all); config.save(project); ProjectConfig(path:all[0]).save(second); config = ProjectConfig(path:all[7]); config.add([root + "/old/R7"]); config.save(third)
+        var started = [String](), gates = [String:CheckedContinuation<RepositoryAnalysis,Error>](), tells = [String:@MainActor (AnalysisJob) -> Void]()
+        let queue = AnalysisQueue { path,_,tell in
+            try await withCheckedThrowingContinuation { gate in Task { @MainActor in started.append(path); tells[path] = tell; gates[path] = gate } }
+        }
+        let agent = Analyst(account:UUID(),cli:"Codex",model:"test",effort:"High",server:"",api:false), work = UUID(), later = UUID()
+        func wait(_ text:String,_ done:() -> Bool) async { for _ in 0..<2000 where !done() { try? await Task.sleep(for:.milliseconds(1)) }; precondition(done(),"\(text) · 실행 중 \(queue.running), 대기 \(queue.waiting), 시작 \(started)") }
+        func settle() async { try? await Task.sleep(for:.milliseconds(50)) }   // 잘못 시작하는 분석이 있으면 이 사이에 시작한다.
+        func finish(_ path:String,_ build:String) { gates.removeValue(forKey:path)!.resume(returning:RepositoryAnalysis(defaults:ProjectDefaults(build:build),document:"문서",commit:"c1")) }
+        func tell(_ path:String) -> AnalysisJob { let job = AnalysisJob(agent:agent); tells[path]!(job); return job }
+        /// 단계별 작업 하나가 실행 중이고 하나가 순서를 기다리는 화면. session은 열어 둔 작업의 번호이다.
+        func screen(_ session:UUID? = nil,busy:Bool = true) -> Workspace {
+            Workspace(session:session,jobs:busy ? [work:AnalysisJob(agent:agent,stage:3),later:AnalysisJob(agent:agent,stage:3)] : [:],waiting:busy ? [later] : [],items:[],stories:[],unread:[],vaultLink:nil,folders:[:])
+        }
+        func opened(_ job:AnalysisJob) -> String? { screen(job.id).openedAnalysis(queue)?.path }
+        func info(_ path:String) -> (name:String,projects:[String]) { screen().repositoryInfo(queue,path,in:screen().savedProjects) }
+
+        // 8개를 함께 시작하고 아홉 번째는 기다린다. Agent 화면의 개수는 단계별 작업과 저장소 분석을 더한 값이다.
+        queue.add(all); await wait("함께 시작") { gates.count == 8 }; await settle()
+        precondition(queue.running == Array(all[..<8]) && queue.waiting == [all[8]] && Set(started) == Set(all[..<8]) && queue.state(all[7]) == .running && queue.state(all[8]) == .waiting,"함께 시작한 저장소: \(queue.running) \(queue.waiting)")
+        precondition(screen().agentCounts(queue) == (9,2) && screen(busy:false).agentCounts(queue) == (8,1),"에이전트의 수: \(screen().agentCounts(queue)) \(screen(busy:false).agentCounts(queue))")
+        // 카드의 이름과 프로젝트. 이름이 같은 저장소가 있으면 상위 폴더의 이름을 붙인다.
+        precondition(info(all[0]) == ("r0",[project,second]) && info(all[8]) == ("r8",[project]))
+        precondition(info(all[7]) == ("w/r7",[project,third]),"분석하지 않는 저장소와 이름이 같음: \(info(all[7]))")   // 연결한 프로젝트 하나에 이름이 같은 저장소가 있다.
+        queue.add([twin]); precondition(info(all[0]).name == "w/r0" && info(twin) == ("other/R0",[]) && screen().agentCounts(queue) == (9,3))
+        // 기다리는 저장소를 중지하면 순서에서 빠지고 나머지는 그대로이다.
+        queue.stop(twin); precondition(queue.waiting == [all[8]] && queue.state(twin) == .stopped && queue.running.count == 8 && screen().agentCounts(queue) == (9,2))
+
+        // 에이전트를 시작하면 진행 과정을 열 수 있다.
+        precondition(queue.jobs.isEmpty && screen().openedAnalysis(queue) == nil); let first = tell(all[0]), other = tell(all[1])
+        precondition(queue.jobs.mapValues(\.id) == [all[0]:first.id,all[1]:other.id] && opened(first) == all[0] && opened(other) == all[1] && screen().openedAnalysis(queue) == nil && screen(work).openedAnalysis(queue) == nil,"시작한 작업을 전달하지 않았습니다: \(queue.jobs.keys)")
+        // 하나가 실패해도 나머지는 계속하고, 빈자리에서 기다리던 저장소를 시작한다.
+        gates.removeValue(forKey:all[1])!.resume(throwing:PaneError("실패 이유")); await wait("실패한 자리에서 시작") { gates[all[8]] != nil }
+        precondition(queue.running == [all[0]] + all[2...8] && queue.waiting.isEmpty && queue.state(all[1]) == .failed("실패 이유") && opened(other) == nil && opened(first) == all[0] && queue.jobs.count == 1)
+
+        // 중지하면 바로 빠지고 늦게 온 작업은 무시한다. 에이전트가 끝날 때까지는 자리를 차지한다.
+        queue.stop(all[0]); precondition(queue.running == Array(all[2...8]) && queue.jobs.isEmpty && opened(first) == nil && queue.state(all[0]) == .stopped)
+        let late = tell(all[0]); precondition(queue.jobs.isEmpty && opened(late) == nil,"중지한 뒤에 온 작업을 표시했습니다")
+        queue.add([all[1]]); await settle(); precondition(queue.waiting == [all[1]] && queue.running.count == 7,"중지한 분석이 끝나기 전에 시작했습니다: \(queue.running)")
+        finish(all[0],"stopped"); await wait("중지한 자리에서 시작") { gates[all[1]] != nil }
+        precondition(queue.running == all[2...8] + [all[1]] && ProjectConfig.load(project).folder(all[0]).build.isEmpty && queue.state(all[0]) == .stopped)
+
+        // 자리가 있어도 중지한 저장소는 이전 분석이 끝난 뒤에 다시 시작한다. 그동안 다른 저장소는 시작한다.
+        finish(all[3],"make 3"); await wait("빈자리") { !queue.running.contains(all[3]) }
+        started = []; queue.stop(all[2]); queue.add([all[2],all[0]]); await wait("다른 저장소를 시작") { gates[all[0]] != nil }; await settle()
+        precondition(started == [all[0]] && queue.waiting == [all[2]] && !queue.running.contains(all[2]) && queue.running.contains(all[0]),"이전 분석이 끝나기 전에 다시 시작했습니다: \(started)")
+        _ = tell(all[2]); precondition(queue.jobs.isEmpty); finish(all[2],"stopped"); await wait("다시 시작") { gates[all[2]] != nil }
+        let next = tell(all[2]); precondition(started == [all[0],all[2]] && queue.waiting.isEmpty && opened(next) == all[2] && ProjectConfig.load(project).folder(all[2]).build.isEmpty)
+
+        // 두 분석이 이어서 끝나도 서로의 결과를 덮어쓰지 않는다.
+        finish(all[4],"make 4"); finish(all[5],"make 5"); await wait("둘이 끝남") { !queue.running.contains(all[4]) && !queue.running.contains(all[5]) }
+        precondition(ProjectConfig.load(project).folders.map(\.build) == ["","","","make 3","make 4","make 5","","",""],"함께 끝난 결과를 저장하지 못했습니다: \(ProjectConfig.load(project).folders.map(\.build))")
+        for i in [0,1,2,6,7,8] { finish(all[i],"make \(i)") }; await wait("모두 끝남") { queue.running.isEmpty }
+        precondition(ProjectConfig.load(project).folders.map(\.build) == (0..<9).map { "make \($0)" } && ProjectConfig.load(second).build == "make 0" && queue.jobs.isEmpty && queue.waiting.isEmpty && screen().agentCounts(queue) == (1,1) && screen(busy:false).agentCounts(queue) == (0,0) && opened(next) == nil)
+        print("Parallel analysis and agent list passed")
     }
     /// 저장소 분석의 프롬프트와 결과 해석, 사본 정리를 확인한다. 실제 에이전트는 실행하지 않는다.
     static func analysis() async throws {
