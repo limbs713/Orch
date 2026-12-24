@@ -107,6 +107,9 @@ actor VaultClient {
     @MainActor private static var loading:Task<Login?,Error>?
     @MainActor private static var refused = false   // 마지막 키체인 조회가 실패했는지
     @MainActor static var ready:Bool { login != nil && login?.username == VaultLink.saved?.server }   // 키체인을 조회하지 않고 요청할 수 있는지
+    /// 단계에서 문서를 찾을 때의 제한 시간. 플러그인이 의미 검색 모델을 처음 불러올 때 오래 걸릴 수 있다.
+    static let patience = 45.0
+    @MainActor static func saved(quiet:Bool = false,timeout:TimeInterval = 15,load:@escaping @Sendable () async throws -> Login? = { try await Login.loadDetached(origin:VaultLink.origin) }) async throws -> VaultClient {
         guard let link = VaultLink.saved else { throw VaultError(.other,"앱 설정의 Obsidian에서 먼저 연결해 주세요.") }
         if login?.username != link.server {
             let denied = VaultError(.token,"키체인에서 토큰을 읽지 못했습니다. 사이드바의 관련 문서를 펼쳐 다시 시도해 주세요.")
@@ -119,6 +122,7 @@ actor VaultClient {
             login = found
         }
         guard let login, login.username == link.server else { throw VaultError(.token,"앱 설정의 Obsidian에서 토큰을 다시 입력해 주세요.") }
+        return try VaultClient(server:link.server,token:login.password,timeout:timeout)
     }
     private let url:URL, token:String, http:URLSession
     private var session:String?, version:String?, ready = false, count = 0
@@ -439,8 +443,10 @@ extension Workspace {
 // 단계를 마지막으로 실행할 때 참조한 문서. 문서 내용은 저장하지 않습니다. 일부 검색이나 읽기만 실패하면 문서와 error가 함께 있습니다.
 struct VaultReferences: Codable, Equatable {
     var documents = [VaultDocument](), error:String?
+    var partial:String?   // 의미 검색을 하지 못해 단어로만 찾았을 때의 안내
     var notice:String? {
         if let error { return (documents.isEmpty ? "관련 문서를 참조하지 못했습니다. " : "관련 문서 일부를 찾거나 읽지 못했습니다. ") + error }
+        return documents.isEmpty ? ["관련 문서를 찾지 못했습니다.",partial].compactMap { $0 }.joined(separator:" ") : partial
     }
     /// 이력에 남기는 내용
     var record:String {
@@ -528,12 +534,35 @@ extension VaultClient {
         }
         // 플러그인의 단어 검색은 입력한 글자가 본문에 그대로 있는 문서만 찾으므로 단어마다 검색하고, 문서 이름은 목록에서 직접 비교합니다.
         // 많은 문서에 나오는 단어일수록 점수를 낮추고, 제목의 단어는 점수를 2배로 합니다. 흔한 단어만 있는 문서도, 드문 단어가 하나 있을 뿐인 문서도 관련 문서를 밀어내지 않습니다.
+        let listed = try await attempt(until:half()) { try await http.documents(folder) }
+        let named = listed?.rows ?? []
+        // 저장소 분석 문서와 이 스토리의 설계 폴더는 세지 않는다. 남는 문서가 모두 참조할 수 있는 개수이면 검색하지 않고 읽는다.
+        // 세지 않는 문서도 읽어서 첫 줄의 표식으로 거르므로, 사용자가 그 폴더에 직접 넣은 문서는 빠지지 않는다.
+        let most = 5, story = VaultPath.name(f.vaultName)
+        var exact = [String](), similar = [String]()
+        else {
+            let title = VaultReferences.words([topic[0]])
+            var scores = [String:Double](), stop = half()
+            for word in VaultReferences.words(topic) {
+                let found = try await attempt(until:stop) { try await http.search(word,smart:false,in:folder,limit:1000) } ?? []
+                let paths = Set(found + named.filter { $0.name.lowercased().contains(word) }.map(\.path))
+                for path in paths { scores[path,default:0] += (title.contains(word) ? 2 : 1) / Double(paths.count).squareRoot() }
+            }
+            stop = half()
+            // 의미 검색만 실패하면 단어로 찾은 문서를 쓰고 안내만 남긴다.
+            do { similar = try await within(stop.timeIntervalSinceNow) { try await http.search(String(topic.joined(separator:"\n").prefix(1000)),smart:true,in:folder,limit:30) } }
+            catch {
+                try Task.checkCancellation()
+                if failure == nil { found.partial = error as? VaultError == .late ? "의미 검색은 시간 안에 끝나지 않아 단어로만 찾았습니다." : "의미 검색에 실패해 단어로만 찾았습니다. " + error.localizedDescription }
+            }
+            exact = scores.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }.map(\.key)
         }
         // 의미 검색 모델은 한국어 정확도가 낮을 수 있어 두 결과에서 번갈아 고릅니다. 쓸 수 없는 문서는 건너뛰고 같은 결과에서 다음 문서를 고릅니다.
         var lists = [exact,similar].map { $0.filter { $0.lowercased().hasSuffix(".md") } }, turn = 0, tried = Set<String>(), reads = 40
         // ponytail: 긴 문서는 앞부분만 사용합니다. 뒷부분이 필요하면 검색이 돌려주는 위치 주변을 읽도록 바꿉니다.
         var text = "", left = 24_000, omitted = false, unread:Error?
         let mark = UUID().uuidString.prefix(8)   // 문서가 구분 표시를 흉내 낼 수 없도록 실행할 때마다 바꿉니다.
+        while found.documents.count < most && left > 0 && reads > 0 {
             if lists[turn].isEmpty { turn = 1 - turn }
             guard !lists[turn].isEmpty else { break }
             let path = lists[turn].removeFirst()
@@ -569,6 +598,7 @@ extension VaultClient {
 extension Feature {
     // 내보내거나 Obsidian에 저장하는 문서의 이력. 개인 노트의 이름이 저장소에 남지 않도록 참조한 문서는 개수만 남깁니다. 실패한 이유에도 경로가 있을 수 있어 뺍니다. 에이전트의 설명에도 개인 노트의 이름이 있을 수 있어 설명을 남겼다는 사실만 남깁니다.
     var sharedHistory:[String] {
+        // refer가 남긴 줄과 에이전트의 설명을 남긴 줄만 바꿉니다. "관련 문서를 찾지 못했습니다." 뒤의 의미 검색 안내에도 경로가 있을 수 있습니다.
         return history.map { $0.replacingOccurrences(of:pattern,with:"$1",options:.regularExpression) }
     }
 }
@@ -589,6 +619,7 @@ extension Workspace {
             else {
                 await report("Obsidian에서 관련 문서를 찾고 있습니다.")
                     guard VaultLink.saved == link else { throw VaultError.moved }
+                    return try await VaultClient.saved(quiet:true,timeout:VaultClient.patience)
                 }
             }
         }
@@ -1696,6 +1727,7 @@ final class MockVault: @unchecked Sendable {
         precondition(marks.count == 2)
         // 한쪽 검색만 실패하면 나머지 결과를 쓰고, 모두 실패한 경우와 찾지 못한 경우를 구분합니다.
         mock.with { $0.files = related; $0.similar = ["docs/가.md"]; $0.failing = { tool,_ in tool == "search_vault_smart" ? "index_building" : nil } }
+        let exact = try await consult().references; precondition(exact.documents.map(\.name) == ["정책.md","Orch/다른.md","예보.md"] && exact.error == nil && exact.partial?.hasPrefix("의미 검색에 실패해 단어로만 찾았습니다. ") == true && exact.partial?.contains("index_building") == true && exact.notice == exact.partial,"\(exact)")
         mock.with { $0.failing = { tool,_ in tool == "search_vault_simple" ? "검색 오류" : nil } }
         let similar = try await consult().references; precondition(similar.documents.map(\.name) == ["예보.md","가.md"] && similar.error?.contains("검색 오류") == true)
         mock.with { $0.failing = { tool,_ in tool == "list_vault_files" ? "목록 오류" : nil } }
@@ -1706,10 +1738,13 @@ final class MockVault: @unchecked Sendable {
         let unread = try await consult().references; precondition(unread.documents.isEmpty && unread.error?.contains("읽기 오류") == true)
         mock.with { $0.failing = { tool,path in tool == "get_vault_file" && path == "docs/정책.md" ? "File not found" : nil } }   // 검색 뒤에 삭제된 문서만 건너뛰고, 읽지 못했다고 알립니다.
         let moved = try await consult().references; precondition(moved.documents.map(\.name) == ["Orch/다른.md","가.md","예보.md"] && moved.error?.contains("File not found") == true && moved.notice?.hasPrefix("관련 문서 일부를 찾거나 읽지 못했습니다. ") == true,"\(moved)")
+        mock.with { m in m.failing = { _,_ in nil }; m.files = ["docs/이전.md":docMarker(topic.workID!) + "예보"]; for i in 0..<6 { m.files["docs/무관 \(i).md"] = "본문" }; m.similar = []; m.log = [] }
+        let none = try await consult(); precondition(none.references == VaultReferences() && none.references.notice == "관련 문서를 찾지 못했습니다." && none.text.isEmpty && !mock.calls("search_vault_smart").isEmpty)
         let offline = try await VaultClient.consult(topic,stage:1,in:"docs") { [token = mock.token] in try VaultClient(server:dead,token:token) }.references; precondition(offline.documents.isEmpty && offline.error?.contains("Obsidian에 연결할 수 없습니다") == true)
         // 시간 제한: 느린 검색을 기다리지 않고, 먼저 찾은 문서는 사용합니다. 취소하면 바로 멈추고 요청도 더 보내지 않습니다.
         mock.with { $0.files = related; $0.similar = ["docs/가.md"]; $0.delay = { tool,_ in tool == "search_vault_smart" ? 5 : 0 } }
         var began = Date(); let partial = try await consult(2).references, spent = Date().timeIntervalSince(began)
+        precondition(spent < 2 && partial.documents.count == 3 && partial.error == nil && partial.partial == "의미 검색은 시간 안에 끝나지 않아 단어로만 찾았습니다.","\(spent) \(partial)")
         mock.with { $0.delay = { _,_ in 5 } }
         began = Date(); let late = try await consult(1).references; precondition(Date().timeIntervalSince(began) < 1.5 && late.documents.isEmpty && late.error == VaultError.late.message)
         mock.with { $0.delay = { tool,_ in tool == "search_vault_simple" ? 0.3 : 0 } }
@@ -1717,6 +1752,27 @@ final class MockVault: @unchecked Sendable {
         do { _ = try await run.value; preconditionFailure("취소되지 않음") } catch { precondition(error is CancellationError,"\(error)") }
         precondition(Date().timeIntervalSince(began) < 1); let sent = mock.with { $0.log.count }; try await Task.sleep(for:.milliseconds(700)); precondition(mock.with { $0.log.count } == sent)
         mock.with { $0.delay = { _,_ in 0 } }
+        // 문서가 적으면 검색하지 않는다. 저장소 분석 문서만 있으면 검색이 느려도 참조할 문서가 없다고 알린다.
+        let slowSearch:(String,String) -> Double = { tool,_ in tool.hasPrefix("search") ? 5 : 0 }
+        mock.with { m in m.files = Dictionary(uniqueKeysWithValues:(0..<3).map { ("docs/저장소 분석/\($0).md",repositoryMarker + "주간 예보") }); m.delay = slowSearch; m.log = [] }
+        let analysisOnly = try await consult(2).references; precondition(analysisOnly.notice == "관련 문서를 찾지 못했습니다." && mock.calls("search_vault").isEmpty,"\(analysisOnly) \(mock.calls("search_vault"))")
+        // 저장소 분석 문서와 이 스토리의 설계 폴더는 세지 않고, 그 폴더에 사용자가 직접 넣은 문서는 참조한다.
+        let tagged = "주간 예보 (\(topic.workID!.uuidString.prefix(8).lowercased()))"
+        for (folder,marker) in [("저장소 분석",repositoryMarker),("Orch/주간 예보",docMarker(topic.workID!)),("Orch/" + tagged,docMarker(topic.workID!))] {
+            mock.with { m in m.files = ["docs/밖 1.md":"가","docs/밖 2.md":"나","docs/\(folder)/직접.md":"다"]; for i in 0..<20 { m.files["docs/\(folder)/\(i).md"] = marker + "예보" }; m.log = [] }
+            let few = try await consult().references; precondition(Set(few.documents.map(\.name)) == ["밖 1.md","밖 2.md",folder + "/직접.md"] && few.notice == nil && mock.calls("search_vault").isEmpty,"\(folder) \(few)")
+        }
+        // 목록이 잘리면 세지 않은 문서가 있을 수 있으므로 검색한다.
+        mock.with { m in m.files = Dictionary(uniqueKeysWithValues:(0..<1001).map { ("docs/저장소 분석/\($0).md",repositoryMarker) }); m.delay = { _,_ in 0 }; m.similar = []; m.log = [] }
+        _ = try await consult(); precondition(!mock.calls("search_vault_smart").isEmpty && !mock.calls("search_vault_simple").isEmpty)
+        // 문서가 많을 때 의미 검색만 느리고 단어로도 찾지 못하면 두 사실을 함께 알린다. 공유하는 이력에서는 뒤의 안내를 뺀다.
+        mock.with { m in m.files = Dictionary(uniqueKeysWithValues:(0..<6).map { ("docs/무관 \($0).md","본문") }); m.delay = { tool,_ in tool == "search_vault_smart" ? 5 : 0 } }
+        let missing = try await consult(2).references; precondition(missing.error == nil && missing.notice == "관련 문서를 찾지 못했습니다. 의미 검색은 시간 안에 끝나지 않아 단어로만 찾았습니다.","\(missing)")
+        var exported = [topic]; exported[0].history = []
+        for (stage,found) in [missing,VaultReferences(partial:"의미 검색에 실패해 단어로만 찾았습니다. docs/개인 노트.md"),VaultReferences()].enumerated() { exported.refer(topic.workID,found,stage:stage) }
+        precondition(exported[0].sharedHistory == ["요구사항","API·아키텍처","상세 설계"].map { $0 + " · 관련 문서를 찾지 못했습니다." },"\(exported[0].sharedHistory)")
+        let previous = try JSONDecoder().decode(VaultReferences.self,from:Data(#"{"documents":[],"error":"이전 오류"}"#.utf8)); precondition(previous.partial == nil && previous.error == "이전 오류")
+        mock.with { $0.files = related; $0.similar = ["docs/가.md"]; $0.delay = { _,_ in 0 } }
         // 키체인 접근을 거부하면 단계마다 다시 묻지 않습니다. 확인 창이 떠 있어도 제한 시간이 지나면 계속하고, 사용자가 직접 다시 시도해 허용하면 다시 사용합니다.
         let locked = Keychain(); mock.clear()
         func quiet(_ limit:Double = 20) async throws -> VaultReferences { try await VaultClient.consult(topic,stage:1,in:"docs",limit:limit) { try await VaultClient.saved(quiet:true) { try await locked.load() } }.references }
