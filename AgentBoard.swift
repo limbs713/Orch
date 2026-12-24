@@ -1,5 +1,14 @@
 import SwiftUI
 
+    let lines = storyLines(items,stories)
+    func first(_ line:StoryLine) -> Bool { story.map { line.split && line.id == $0 } ?? line.items.contains(viewing) }
+    return (lines.filter(first) + lines.filter { !first($0) }).compactMap { line in
+        let f = line.items.first.map { items[$0] }, own = line.split ? stories[id]?.title : f?.part?.storyTitle
+    }
+}
+    func order(_ key:[Int]) -> [Int] { key.isEmpty ? [saved.count] : key }
+}
+
 extension Workspace {
     var activityView: some View {
         VStack(alignment:.leading,spacing:14) {
@@ -203,12 +212,27 @@ extension Workspace {
             ScrollView {
                 LazyVStack(alignment:.leading,spacing:14) {
                     if !paneError.isEmpty { Text(paneError).foregroundStyle(.red) }
+                    runningList(queue)
                     Text("스토리별 최근 작업").font(.title3.bold()).padding(.top,12)
                     if recent.isEmpty { Text("아직 작업 기록이 없습니다.") }
                     ForEach(recent,id:\.self) { i in recentCard(i) }
                 }.padding(26)
             }
         }.background(Color.white)
+    }
+    @ViewBuilder func runningList(_ queue:AnalysisQueue) -> some View {
+        if counts == (0,0) {
+            Label("실행 중인 에이전트가 없습니다.",systemImage:"terminal").frame(maxWidth:.infinity).padding(30).background(mist,in:RoundedRectangle(cornerRadius:12))
+        }
+    }
+            HStack(alignment:.firstTextBaseline,spacing:8) {
+                Text(project).font(.callout).foregroundStyle(.secondary).lineLimit(1).help(project)
+            }
+    }
+        if stories[id] == nil {
+            let item = items[id]
+            var name = item.title
+        }
     }
         if let job = jobs[id] {
             }

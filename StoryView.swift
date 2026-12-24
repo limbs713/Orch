@@ -161,9 +161,27 @@ extension Workspace {
     }
 
     // MARK: 태스크 화면
+    /// 제목 아래에 보여 주는, 사용하는 API가 바뀌었거나 만드는 태스크가 없을 때의 안내. 둘은 함께 나오지 않는다(missingAPIs 참고). 안내가 없으면 빈 간격이 남지 않도록 아무것도 만들지 않는다.
     @ViewBuilder var taskNotes: some View {
         if f.part != nil {
             let changed = items.changedAPIs(for:f)
+            if !changed.isEmpty {
+                HStack(spacing:8) {
+                    Label(changed.names + "의 API가 바뀌었습니다.",systemImage:"exclamationmark.triangle").foregroundStyle(amber).lineSpacing(3).fixedSize(horizontal:false,vertical:true)
+                    Spacer(minLength:8)
+                    Group {
+                        Button("달라진 내용 보기") { show("달라진 API") }
+                        Button("설계 유지") { if let id = f.workID { items.keepDesign(id); save() } }.disabled(locked || tasks[f.workID] != nil)
+                        redesignButton
+                    }.buttonStyle(OrchButton(small:true)).fixedSize()
+                }.padding(12).background(amber.opacity(0.07),in:RoundedRectangle(cornerRadius:12))
+            }
+            if let notice = items.missingNotice(f) {
+                VStack(alignment:.leading,spacing:12) {
+                    Label(notice,systemImage:"exclamationmark.triangle").foregroundStyle(amber).lineSpacing(3).fixedSize(horizontal:false,vertical:true)
+                    // 상대가 여럿이거나 이름이 길면 버튼을 세로로 놓는다.
+                    ViewThatFits(in:.horizontal) { HStack(spacing:8) { missingActions }; VStack(alignment:.leading,spacing:8) { missingActions } }
+                }.padding(12).frame(maxWidth:.infinity,alignment:.leading).background(amber.opacity(0.07),in:RoundedRectangle(cornerRadius:12))
             }
         }
     }

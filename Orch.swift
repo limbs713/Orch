@@ -296,7 +296,9 @@ struct Orch: App {
 struct Workspace: View {
     private static let whale = Bundle.main.url(forResource:"Orch",withExtension:"icns").flatMap { NSImage(contentsOf:$0) }
     @State var instructions: [UUID:String] = [:]
+    @State var showAgents = false { didSet { if showAgents { if !oldValue { viewedStory = openStory }; openStory = nil } } }
     @State var openStory: UUID?   // 열려 있는 스토리 화면. 태스크나 다른 화면을 열면 비운다.
+    @State var viewedStory: UUID?   // Agent 화면을 열기 직전에 보고 있던 스토리 화면. 태스크를 보고 있었으면 nil이다.
     @State var storyFolders = [String]()   // 열려 있는 스토리의 프로젝트에 연결된 저장소의 경로
     @State var session: UUID?
     @State var jobs: [UUID:AnalysisJob] = [:]

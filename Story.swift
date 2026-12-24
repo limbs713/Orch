@@ -629,6 +629,8 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         try checkNoAPI(); print("API가 없는 태스크 확인 완료")
         try checkChanges(); print("API 변경 안내와 분리된 태스크 확인 완료")
         try checkSpec(); try checkMissing(); print("되풀이되는 명세의 줄, 만드는 태스크가 없는 API의 안내 확인 완료")
+        checkLines(); checkCards(); print("사이드바의 순서와 상태, 카드의 순서, 저장소 안내, 실행 중 목록의 묶음 확인 완료")
+        try checkScreens(); print("달라진 API의 비교, 자동 승인을 멈춘 이유, 태스크의 상태와 순서 대기, Agent 화면의 이름, 실행 중 카드의 이름, 태스크 화면의 안내 간격 확인 완료")
         try await checkAsking(); print("명령 승인 요청의 상태와 답, 항상 허용의 저장과 삭제, 알림을 눌렀을 때의 화면 확인 완료")
         try checkEditing(); print("확인 창과 자동 승인, 다시 나누기와 태스크 추가의 조건, 질문 목록, 상대 태스크에 요청하는 API 확인 완료")
         checkRemoval(); print("삭제할 수 있는 조건과 삭제한 뒤의 화면, 확인 문구 확인 완료")
@@ -1172,6 +1174,25 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
 
         // 완료한 스토리는 접고 진행 중인 스토리는 펼친다. 직접 접거나 펼친 상태는 스토리마다 남는다.
         precondition(isOpen([:],"P",a.id,.active) && !isOpen([:],"P",a.id,.done) && !isOpen(["P":[a.id.uuidString:false]],"P",a.id,.active) && isOpen(["P":[a.id.uuidString:false]],"P",b.id,.active))
+        checkGroups()
+    }
+    static func checkGroups() {
+        var a = story(), b = story(), empty = story(); a.title = "A"; b.title = "B"; empty.title = "빈"; b.project = "Q"
+        func piece(_ s:Story) -> Feature { var f = Feature.samples[3]; f.project = s.project; f.workID = UUID(); f.part = StoryPart(story:s.id,storyTitle:s.title,quotes:[]); return f }
+        var plain = Feature.samples[3]; plain.project = "P"; plain.workID = UUID()
+        let one = piece(a), two = piece(a), other = piece(b), items = [plain,one,other,two], stories = [empty,b,a]
+        let p = plain.workID!, x = one.workID!, y = two.workID!, z = other.workID!, all = [p,x,y,z,a.id,empty.id]
+        let found = groups(all)
+        precondition(found == [AgentGroup(id:p,title:plain.title,project:"P",cards:[p]),AgentGroup(id:a.id,title:"A",project:"P",cards:[a.id,x,y]),AgentGroup(id:b.id,title:"B",project:"Q",cards:[z]),AgentGroup(id:empty.id,title:"빈",project:"P",cards:[empty.id])])
+        // 실행 중이 아닌 태스크와 스토리는 빠진다. 보고 있는 스토리가 먼저이고 나머지는 사이드바의 순서이다.
+        precondition(groups([]).isEmpty && groups([y]).map(\.cards) == [[y]] && groups(all,viewing:2).map(\.id) == [b.id,p,a.id,empty.id] && groups(all,viewing:3).map(\.id) == [a.id,p,b.id,empty.id])
+        // 스토리 화면을 보다가 목록을 열었으면 viewing보다 그 스토리가 먼저이다. 태스크가 없는 스토리를 나누는 묶음도 맨 앞으로 온다.
+        precondition(groups(all,story:empty.id).map(\.id) == [empty.id,p,a.id,b.id] && groups(all,viewing:2,story:a.id).map(\.id) == [a.id,p,b.id,empty.id])
+        for n in 0..<20 { precondition(groups(Array(all[(n % all.count)...] + all[..<(n % all.count)])) == found) }
+        // 저장소 분석은 저장된 프로젝트의 순서로 묶는다. 두 프로젝트에 연결한 저장소는 한 번만 나오고, 연결한 프로젝트가 없으면 맨 뒤이다.
+        let saved = [(name:"P",paths:["/a","/shared"]),(name:"Q",paths:["/shared","/b"]),(name:"R",paths:["/c"])]
+        let rest = [[["P","Q"],["/shared"]],[["Q"],["/b"]],[["R"],["/c"]],[[],["/x"]]]
+        precondition(repositories(["/x","/c","/b","/shared","/a"]) == [[["P"],["/a"]]] + rest && repositories(["/x","/c","/b","/shared"]) == rest && repositories([]).isEmpty)
     }
     static func checkCards() {
         let id = UUID()
@@ -1502,6 +1523,21 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         let task = board.agentInfo(u,1), split = board.agentInfo(own.id,0), usual = board.agentInfo(plain.workID!,0)
         // 나눈 이유가 없으면 어떻게 만든 태스크인지 알린다.
         var part = ui; part.part?.reason = "이유"; precondition(part.partReason == "이유"); part.part?.reason = nil; precondition(part.partReason == "직접 추가한 태스크입니다."); part.part?.origin = s; precondition(part.partReason == "다른 태스크에서 분리한 태스크입니다.")
+
+        var unlinked = plain; unlinked.project = UUID().uuidString
+        ProjectConfig(path:back).save(unlinked.project); defer { ProjectConfig.remove(unlinked.project) }
+
+        // 태스크 화면의 제목 아래에는 안내만 나온다. 안내가 없으면 빈 간격도 없다(10 + 16 + 10).
+        func height(_ items:[Feature]) -> Int {
+            let w = live(items,index:1)
+            return ImageRenderer(content:VStack(spacing:16) { Color.clear.frame(width:600,height:10); w.taskNotes; Color.clear.frame(width:600,height:10) }).cgImage!.height
+        }
+        precondition(height(same) == 36 && height(changed) > 36,"\(height(same)) \(height(changed))")
+
+        // Agent 화면을 열면 보던 스토리 화면을 기억한다. 이미 Agent 화면이면 그대로이고, 태스크를 보다가 열면 비운다.
+        let w = live(same,[own],open:own.id)
+        for _ in 0..<2 { w.showAgents = true; precondition(w.openStory == nil && w.viewedStory == own.id) }
+        w.showAgents = false; w.focus(0); w.showAgents = true; precondition(w.viewedStory == nil)
     }
 
     @MainActor private static var renderers = [ImageRenderer<Host>]()   // 없어지면 연결한 상태도 사라진다.
