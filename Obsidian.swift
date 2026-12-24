@@ -1401,6 +1401,7 @@ final class MockVault: @unchecked Sendable {
         precondition(saved.values.contains { $0.contains(" · 완료\n") } && FeatureDocuments(f:first).files().allSatisfy { saved[base + $0.key] == docMarker(first.workID!) + $0.value })
         // syncDocs가 만든 문서와 같은 표식
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString); defer { try? FileManager.default.removeItem(at:temp) }
+        try FileManager.default.createDirectory(at:temp,withIntermediateDirectories:true); var copy = first; try copy.syncDocs(root:temp)
         let synced = temp.appendingPathComponent("docs/orch-\(first.workID!.uuidString.lowercased())"); let local = try FileManager.default.contentsOfDirectory(at:synced,includingPropertiesForKeys:nil).first { $0.pathExtension == "md" }!
         let written = try String(contentsOf:local,encoding:.utf8); precondition(docOwner(written) == first.workID && docOwner("<!-- Orch 1234 -->\n") == nil && docOwner(" " + docMarker(first.workID!)) == nil && docOwner("") == nil)
         // 갱신: 표식이 있는 파일은 바꾸고 사용자의 다른 파일은 그대로 둡니다. 이름의 대소문자만 다른 폴더도 같은 폴더로 봅니다.

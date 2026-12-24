@@ -71,7 +71,9 @@ extension Workspace {
             }
         }
     }
+    /// 저장이 잠겨 있으면 쓴 문서의 해시를 저장하지 못해서, 다음 실행에서 사용자가 고친 문서로 잘못 보게 되므로 쓰지 않는다.
     func syncDocuments(_ i:Int) {
+        guard !locked, items[i].managed else { return }
         guard let path = items[i].workPath else { return }
         do { try items[i].syncDocs(root:URL(fileURLWithPath:path)); items[i].docsError = nil }
         catch { items[i].docsError = error.localizedDescription }

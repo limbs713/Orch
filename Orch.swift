@@ -374,6 +374,7 @@ struct Workspace: View {
                         Button("버전 비교") { show("버전 비교") }
                         Button("변경 파일과 Diff") { show("변경 내역") }.disabled(f.workPath == nil)
                         Button("실행 기록과 사용량") { show("실행 기록") }
+                        Button("문서 갱신") { syncDocuments(index) }.disabled(locked || f.workPath == nil || tasks[f.workID] != nil)
                     }
                     ExportButton(f:f)
                     Button { show("설정") } label: { Label("설정",systemImage:"gearshape") }

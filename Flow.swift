@@ -70,6 +70,8 @@ struct Feature: Codable {
     var repairCount: Int?
     var repairReason: String?
     var docsError: String?
+    /// 설계 문서별로 Orch가 마지막으로 쓴 내용의 해시. 지금 내용과 다르면 사용자가 고친 문서이므로 덮어쓰지 않는다. 없으면 예전 스토리이다.
+    var writtenDocs: [String:String]?
     var completedAt: Date?
     /// 스토리의 worktree를 만들 때의 커밋
     var baseCommit: String?

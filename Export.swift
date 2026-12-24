@@ -364,9 +364,15 @@ struct FeatureDocuments {
 #endif
 
 extension Feature {
+    /// Orch가 쓴 뒤에 사용자가 고친 문서는 덮어쓰거나 지우지 않고, 나머지를 모두 쓴 뒤에 오류로 알린다.
+    mutating func syncDocs(root:URL) throws {
         struct Conflict: LocalizedError {
             let path:String
             var errorDescription:String? { "문서를 저장할 수 없습니다. 기존 파일이나 연결 경로를 확인해 주세요: \(path)" }
+        }
+        struct Edited: LocalizedError {
+            let names:[String], folder:String
+            var errorDescription:String? { "Orch가 저장한 뒤에 내용이 바뀐 문서는 덮어쓰지 않았습니다: \(names.joined(separator:", ")). Orch가 다시 쓰게 하려면 작업 폴더의 ‘docs/\(folder)’에서 이 파일을 지운 뒤 ‘문서 갱신’을 눌러 주세요." }
         }
         guard let workID else { throw Conflict(path:root.path) }
         let fm = FileManager.default
@@ -380,14 +386,26 @@ extension Feature {
         let target = try folder(docs,"orch-" + workID.uuidString.lowercased())
         let tc = try folder(target,"testcase")
         let marker = docMarker(workID)
+        let content = FeatureDocuments(f:self).files().mapValues { marker + $0 }
+        var obsolete = [(url:URL,key:String)](), edited = [String]()
         for dir in [target,tc] {
             for url in try fm.contentsOfDirectory(at:dir,includingPropertiesForKeys:nil) where url.pathExtension == "md" {
                 let key = (dir == tc ? "testcase/" : "") + url.lastPathComponent
                 let regular = try fm.attributesOfItem(atPath:url.path)[.type] as? FileAttributeType == .typeRegular
+                // 사용자가 첫 줄의 표식까지 지웠을 수 있으므로 표식보다 먼저 확인한다.
+                if regular, let last = writtenDocs?[key], let now = try? Data(contentsOf:url), Worktree.digest(now) != last, content[key].map({ Data($0.utf8) }) != now { edited.append(key); continue }
                 let owned = regular && (try? String(contentsOf:url,encoding:.utf8).hasPrefix(marker)) == true
                 if content[key] != nil && !owned { throw Conflict(path:url.path) }
+                if owned && content[key] == nil { obsolete.append((url,key)) }
             }
         }
+        // 중간에 실패해도 이미 쓴 문서를 다음에 사용자가 고친 것으로 보지 않도록 하나씩 기록한다.
+        for (name,text) in content where !edited.contains(name) {
+            try text.write(to:target.appendingPathComponent(name),atomically:true,encoding:.utf8)
+            writtenDocs = (writtenDocs ?? [:]).merging([name:Worktree.digest(Data(text.utf8))]) { $1 }
+        }
+        for (url,key) in obsolete { try fm.removeItem(at:url); writtenDocs?[key] = nil }
+        if !edited.isEmpty { throw Edited(names:edited.sorted(),folder:target.lastPathComponent) }
     }
 }
 
@@ -665,6 +683,28 @@ extension String { var nonEmpty: String? { isEmpty ? nil : self } }
         let api = try String(contentsOf:folder.appendingPathComponent("API_열람실-빈자리-보기.md"),encoding:.utf8)
         for fixed in ["## 1-C. Technical Constraints\n미작성\n","## 8. 외부 의존성\n미확인\n","### 범위 밖\n미작성\n","|경합|미정|미정|미정|잠금|"] { precondition(text.contains(fixed)) }
         precondition(api.contains("공통 헤더와 버전은 미정입니다."))
+        // Orch가 쓴 뒤에 사용자가 고친 문서는 남기고 나머지만 갱신한다. 오류에 적힌 파일을 지우면 다시 쓴다.
+        do {
+            let place = root.appendingPathComponent("edited"), fm = FileManager.default; try fm.createDirectory(at:place,withIntermediateDirectories:true)
+            var x = feature; x.workID = UUID(); x.writtenDocs = nil; try x.syncDocs(root:place)
+            let docs = place.appendingPathComponent("docs/orch-" + x.workID!.uuidString.lowercased()), lld = "LLD_열람실-빈자리-보기.md", spec = "API_열람실-빈자리-보기.md", list = "testcase/열람실-빈자리-보기_testcase.md"
+            func read(_ name:String) -> String? { try? String(contentsOf:docs.appendingPathComponent(name),encoding:.utf8) }
+            func write(_ name:String,_ text:String) throws { try text.write(to:docs.appendingPathComponent(name),atomically:true,encoding:.utf8) }
+            func refusal() -> String? { do { try x.syncDocs(root:place); return nil } catch { return error.localizedDescription } }
+            func notice(_ names:String) -> String { "Orch가 저장한 뒤에 내용이 바뀐 문서는 덮어쓰지 않았습니다: \(names). Orch가 다시 쓰게 하려면 작업 폴더의 ‘docs/orch-\(x.workID!.uuidString.lowercased())’에서 이 파일을 지운 뒤 ‘문서 갱신’을 눌러 주세요." }
+            precondition(Set(x.writtenDocs!.keys) == Set(FeatureDocuments(f:x).files().keys) && read(list) != nil && refusal() == nil)
+            let mine = read(lld)! + "사용자가 적은 내용\n"; try write(lld,mine); x.edits?[0]?.auth = "운영자만"
+            for _ in 0..<2 { let text = refusal(); precondition(text == notice(lld) && read(lld) == mine && read(spec)!.contains("운영자만"),text ?? "") }
+            x = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(x)); precondition(refusal() == notice(lld) && read(lld) == mine)   // 앱을 다시 실행해도 같다.
+            try fm.removeItem(at:docs.appendingPathComponent(lld)); precondition(refusal() == nil && read(lld)!.hasPrefix(docMarker(x.workID!)) && read(lld)!.contains("운영자만"))
+            // 첫 줄의 표식을 지운 문서와, 이름을 바꾼 뒤의 예전 문서도 남긴다. 고치지 않은 예전 문서는 지운다.
+            try write(lld,"표식 없이 고친 문서"); try write(spec,read(spec)! + "추가\n"); precondition(refusal() == notice("\(spec), \(lld)") && read(lld) == "표식 없이 고친 문서")
+            precondition(x.rename("빈자리 개선") && refusal() == notice("\(spec), \(lld)") && read(lld) == "표식 없이 고친 문서" && read(spec)!.hasSuffix("추가\n") && read(list) == nil && read("LLD_빈자리-개선.md") != nil && x.writtenDocs?[list] == nil)
+            for name in [lld,spec] { try fm.removeItem(at:docs.appendingPathComponent(name)) }; precondition(refusal() == nil && read(lld) == nil)
+            // 새로 쓸 내용과 같으면 고친 것으로 보지 않는다. 해시가 없는 예전 스토리는 지금처럼 덮어쓴다.
+            let next = "LLD_빈자리-개선.md", now = read(next)!; x.writtenDocs?[next] = "예전 해시"; precondition(refusal() == nil && x.writtenDocs?[next] == Worktree.digest(Data(now.utf8)))
+            try write(next,now + "사용자가 적은 내용\n"); x.writtenDocs = nil; precondition(refusal() == nil && read(next) == now && x.writtenDocs?[next] != nil)
+        }
         do {
             let full = rich.replacingOccurrences(of:"{\"name\":\"서버\",\"role\":\"저장\"}",with:"{\"name\":\"결제사\",\"role\":\"결제 승인\",\"kind\":\"외부 시스템\",\"source\":\"신규\"},{\"name\":\"서버\",\"role\":\"저장\"}").dropLast() + #","common":{"headers":"Authorization","version":"URL 경로의 v1"}}"#
             let linked = String(full).replacingOccurrences(of:"\"links\":[",with:"\"links\":[{\"from\":\"서버\",\"to\":\"결제사\",\"action\":\"승인 요청\"},")
