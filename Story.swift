@@ -1721,6 +1721,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         let rows = (0..<7).map { $0 == 0 ? ["account":account,"cli":"Claude Code","model":"m","effort":"High"] : ["cli":"","model":"","effort":""] }
         let agents: [String:Any] = ["accounts":[["id":account,"name":"검사","api":false,"server":"","allowed":["Claude Code"],"models":["Claude Code":["m"]],"error":""] as [String:Any]],"rows":rows]
         defaults.setVolatileDomain(original.merging(["orch.agents.v1":try JSONSerialization.data(withJSONObject:agents)]) { $1 },forName:domain)
+        defer { defaults.setVolatileDomain(original,forName:domain) }
         let more = live([added],locked:false); more.show("요구사항 추가"); more.note = "필터를 추가해 주세요."; precondition(!more.invalid); more.apply(); more.unread = ["저장 복원 실패"]
         precondition(more.items[0].amendments == ["필터를 추가해 주세요."] && more.items[0].jobInstructions == told.filter { $0.key != 0 } && more.modal.isEmpty,"\(more.items[0].jobInstructions ?? [:])")
         let started = more.tasks[work]!; started.cancel(); await started.value; precondition(more.tasks.isEmpty && more.items[0].amendments?.isEmpty == true && more.items[0].step == 1)
@@ -1764,6 +1765,9 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         for change in [{ $0.vaultFolder = nil },{ $0.vaultFolder = "docs/Q" }] as [(inout ProjectConfig) -> Void] {
             var mixed = typed; change(&mixed); w.show("프로젝트 설정"); w.saveCommands(project,mixed,opened:last); precondition(w.modal == "프로젝트 설정" && ProjectConfig.load(project).vaultFolder == "docs/R")
         }
+        // 폴더를 지정한 vault의 이름만 백그라운드에서 채워진 경우도 고친 것이 아니다.
+        var named = last; named.vaultName = "A"; named.save(project); w.show("프로젝트 설정"); w.saveCommands(project,typed,opened:last); let filled = ProjectConfig.load(project)
+        precondition(last.vaultName == nil && w.modal.isEmpty && filled.vaultName == "A" && filled.vaultFolder == "docs/P" && filled.folder(front).unit == "npm run test:ci","\(w.modal) \(filled)")
         last.save(project)
 
         // 작업이 끝나야 바꿀 수 있는 값도 고쳤으면 저장하지 않는다.

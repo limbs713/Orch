@@ -375,6 +375,7 @@ extension Workspace {
                 guard tasks.isEmpty, !locked else { return }
                 let remaining = items.filter { $0.project != old }
                 let next = f.project == old ? 0 : items[..<index].filter { $0.project != old }.count
+            }, commit:{ if busy(old) { saveCommands(old,$1,opened:$2) } else { saveProject(old,as:$0,$1,from:$2) } },appSettings:{ appSettings("Obsidian",close:$0) }).id(old)
     }
     /// 프로젝트에 실행 중이거나 순서를 기다리는 작업이 있는지
     /// 실행 중이거나 순서를 기다리는 작업이 쓰는 저장소의 경로
