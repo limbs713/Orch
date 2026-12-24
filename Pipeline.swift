@@ -133,6 +133,8 @@ extension Workspace {
             if let restart {
         }
     }
+    /// 순서를 기다리는 구현과 테스트의 수. 명령 승인은 구현과 테스트에서만 요청하므로 승인을 기다리는 동안 막히는 작업은 이것뿐이다.
+    /// 동시에 실행하는 수를 넘으면 같은 종류의 앞선 작업이 끝날 때까지 기다린다. jobs에 넣은 뒤에 부르고, 이어받은 작업에서는 부르지 않는다.
     func turn(_ id:UUID) async throws {
         outputs[id] = "다른 작업이 끝나면 시작합니다."
         outputs[id] = nil; jobs[id] = jobs[id].map { $0.renewed(Analyst.current($0.stage)) }
@@ -302,8 +304,17 @@ extension Workspace {
     }
 }
 
+/// 동시에 실행하는 에이전트의 수. 분석과 설계(0~2단계, 태스크 나누기 포함)와 구현과 테스트(3~6단계)를 따로 센다. 구현과 테스트는 빌드가 겹치면 메모리가 부족해지므로 3개로 제한한다.
+func agentLimit(_ stage:Int) -> Int { stage < 3 ? 5 : 3 }
+/// waiting에 넣은 순서대로 차례를 기다린다. jobs는 작업별 단계이고, 같은 종류의 작업만 세므로 다른 종류의 앞선 작업은 기다리지 않는다. 실행 중인 수는 jobs에서 기다리는 작업을 뺀 수이므로 이어받은 작업도 센다. 취소하면 순서에서 빠진다.
+@MainActor func waitTurn(_ id:UUID,in waiting:Binding<[UUID]>,jobs:() -> [UUID:Int]) async throws {
     waiting.wrappedValue.append(id)
     defer { waiting.wrappedValue.removeAll { $0 == id } }
+    while true {
+        let all = jobs(), stage = all[id] ?? 0, same = all.filter { ($0.value < 3) == (stage < 3) }, ahead = waiting.wrappedValue.filter { same[$0] != nil }
+        if ahead.first == id && same.count - ahead.count < agentLimit(stage) { return }
+        try await Task.sleep(for:.milliseconds(500))
+    }
 }
 extension Feature {
     /// 작업에서 실행하지 않은 명령을 저장하고, 명령을 실행하지 않고 다시 시작했으면 그 이유를 이력에 남긴다.

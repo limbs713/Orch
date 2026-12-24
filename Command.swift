@@ -424,6 +424,7 @@ enum Command {
     }
     /// 순서를 기다리는 작업이 있을 때 승인 카드에 적는 글. 실행할 수 있는 자리를 모두 승인을 기다리는 작업이 차지하면 답하기 전에는 다음 작업이 시작하지 못하고,
     /// 그렇지 않으면 다른 작업이 끝날 때 시작할 수 있다.
+    static func queue(_ waiting:Int,asking:Int,limit:Int = agentLimit(3)) -> String? {
         waiting == 0 ? nil : asking >= limit ? "답하기 전에는 다음 작업 \(waiting)개가 시작하지 못합니다." : "다음 작업 \(waiting)개가 순서를 기다리고 있습니다."
     }
 
@@ -656,6 +657,7 @@ extension Command {
         }
         expect(accepts(.deny,to:"작업/1",seen:nil,now:began) && accepts(.deny,to:"작업/2",seen:seen,now:began),"바로 거부")
         // 실행할 수 있는 자리를 모두 승인을 기다리는 작업이 차지할 때만 답하기 전에 시작하지 못한다고 적는다.
+        expect(queue(0,asking:3) == nil && queue(1,asking:agentLimit(3)) == "답하기 전에는 다음 작업 1개가 시작하지 못합니다." && queue(2,asking:agentLimit(3)-1) == "다음 작업 2개가 순서를 기다리고 있습니다.","순서를 기다리는 작업")
 
         guard let temporary = real(fm.temporaryDirectory.path) else { fatalError("임시 폴더") }
         let base = URL(fileURLWithPath:temporary).appendingPathComponent(UUID().uuidString), origin = base.appendingPathComponent("origin")

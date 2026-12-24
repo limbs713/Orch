@@ -124,6 +124,7 @@ extension Workspace {
             Divider()
             sessionFeed(id,job,work:work)
                 Divider()
+                ApprovalCard(requests:commandRequests(id),unit:item.unit,root:item.workPath,repository:folderTitle(item.config.path,in:ProjectConfig.load(item.project).folders.map(\.path)),queue:Command.queue(queuedBuilds,asking:jobs.values.count { requests[$0.id]?.isEmpty == false })) { answer($0,to:$1) }.id(job.id).padding(16).layoutPriority(1)
             }
                 Divider()
                 ExtraInstruction { text in instructions[id] = text; tasks[id]?.cancel() }.disabled(instructions[id] != nil).padding(16)

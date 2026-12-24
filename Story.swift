@@ -1046,13 +1046,17 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
 
     /// Workspace의 jobs, waiting과 같은 값을 가진 저장소에서 작업을 실행한다. 작업은 finish를 부를 때까지 끝나지 않는다.
     @MainActor final class Runner {
+        var jobs = [UUID:Int](), waiting = [UUID](), started = [UUID](), cancelled = [UUID](), tasks = [UUID:Task<Void,Never>](), open = Set<UUID>()
         var place: Binding<[UUID]> { Binding(get:{ self.waiting },set:{ self.waiting = $0 }) }
+        func start(_ id:UUID,stage:Int = 3) {
+            jobs[id] = stage
             tasks[id] = Task { @MainActor in
                 do {
                     try await waitTurn(id,in:place) { self.jobs }
                     started.append(id)
                     while !open.contains(id) { try await Task.sleep(for:.milliseconds(20)) }
                 } catch { cancelled.append(id) }
+                jobs[id] = nil
             }
         }
         func until(_ text:String,_ done:() -> Bool) async throws {
@@ -1067,6 +1071,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         try await Task.sleep(for:.milliseconds(1200))   // 다시 확인할 시간이 지나도 네 번째는 시작하지 않는다.
         precondition(run.started == Array(ids[..<3]) && run.waiting == Array(ids[3..<6]))
         run.open.insert(ids[1]); try await run.until("네 번째를 시작") { run.started.count == 4 }
+        precondition(run.started.last == ids[3] && run.waiting == Array(ids[4..<6]) && run.jobs[ids[1]] == nil)
         // 순서를 기다리다가 취소하면 순서에서 빠지고, 다시 시작하면 맨 뒤에서 기다린다.
         run.tasks[ids[4]]?.cancel(); try await run.until("취소") { run.cancelled == [ids[4]] && run.waiting == [ids[5]] }
         run.start(ids[4]); try await run.until("다시 대기") { run.waiting == [ids[5],ids[4]] }
@@ -1074,8 +1079,30 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         precondition(Array(run.started.suffix(2)) == [ids[5],ids[4]] && run.waiting.isEmpty)
         run.open.formUnion(ids); try await run.until("모두 끝남") { run.jobs.isEmpty }
         // 이어받은 작업은 순서를 기다리지 않지만 실행 중인 수에는 들어간다. 넷을 이어받았으면 둘이 끝나야 새 작업을 시작한다.
+        run.jobs = Dictionary(uniqueKeysWithValues:ids[..<4].map { ($0,3) }); run.started = []; run.open = []; run.start(ids[6])
         try await run.until("이어받은 작업을 기다림") { run.waiting == [ids[6]] }
+        run.jobs[ids[0]] = nil; try await Task.sleep(for:.milliseconds(1200)); precondition(run.started.isEmpty)
+        run.jobs[ids[1]] = nil; try await run.until("이어받은 작업이 끝남") { run.started == [ids[6]] }
         run.open.insert(ids[6]); await run.tasks[ids[6]]?.value; precondition(run.waiting.isEmpty)
+        // 분석과 설계는 5개, 구현과 테스트는 3개까지 따로 센다. 앞서 요청한 구현이 기다려도 나중에 요청한 분석은 바로 시작한다.
+        let both = Runner(), builds = (0..<5).map { _ in UUID() }, plans = (0..<7).map { _ in UUID() }
+        for (i,id) in builds[..<4].enumerated() { both.start(id,stage:3 + i) }
+        try await both.until("구현 셋을 시작") { both.started.count == 3 && both.waiting == [builds[3]] }
+        for (i,id) in plans[..<6].enumerated() { both.start(id,stage:i % 3) }
+        try await both.until("구현이 기다리는 동안 분석 다섯을 시작") { both.started.count == 8 }
+        try await Task.sleep(for:.milliseconds(1200))
+        precondition(both.started == Array(builds[..<3]) + Array(plans[..<5]) && both.waiting == [builds[3],plans[5]],"여섯 번째 분석과 네 번째 구현은 기다림 · 시작 \(both.started.count), 대기 \(both.waiting.count)")
+        // 승인 카드에 적는 대기 수에는 함께 기다리는 분석을 넣지 않는다.
+        let agent = Analyst(account:UUID(),cli:"Claude Code",model:"m",effort:"High",server:"",api:false)
+        let screen = Workspace(jobs:both.jobs.mapValues { AnalysisJob(agent:agent,stage:$0) },waiting:both.waiting,items:[],stories:[],unread:[],vaultLink:nil,folders:[:]); precondition(screen.queuedBuilds == 1,"순서를 기다리는 구현의 수: \(screen.queuedBuilds)")
+        // 자리가 나면 같은 종류의 작업만 시작한다.
+        both.open.insert(plans[0]); try await both.until("여섯 번째 분석을 시작") { both.started.last == plans[5] }; precondition(both.waiting == [builds[3]])
+        both.open.insert(builds[0]); try await both.until("네 번째 구현을 시작") { both.started.last == builds[3] }; precondition(both.waiting.isEmpty)
+        both.open.formUnion(builds + plans); try await both.until("두 종류가 모두 끝남") { both.jobs.isEmpty }
+        // 이어받은 작업도 자신의 종류로 센다.
+        both.jobs = [builds[0]:4,builds[1]:5,builds[2]:6]; both.started = []; both.start(builds[4]); both.start(plans[6],stage:0)
+        try await both.until("이어받은 구현이 있어도 분석을 시작") { both.started == [plans[6]] }; precondition(both.waiting == [builds[4]])
+        both.jobs[builds[0]] = nil; try await both.until("이어받은 구현이 끝남") { both.started == [plans[6],builds[4]] && both.jobs.count == 2 }
     }
 
     /// 요구사항마다 API가 하나인 설계 결과. field는 응답 필드의 이름이고 text는 설명과 예시 값에 쓴다.
