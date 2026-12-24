@@ -371,12 +371,16 @@ extension Workspace {
                 let next = f.project == old ? 0 : items[..<index].filter { $0.project != old }.count
     }
     /// 프로젝트 설정 화면의 내용을 저장한다. old는 화면을 열 때의 이름이고 새 프로젝트이면 비어 있다.
+        // 화면에서 폴더를 정하지 않았으면, 화면이 열려 있는 동안 자동으로 연결했거나 확인 창에서 사용하지 않기로 한 결과를 유지한다.
+        if config.vaultFolder == nil && config.vaultOff == nil { config.vaultFolder = saved.vaultFolder; config.vaultOff = saved.vaultOff }
+        if config.vaultOff == false { config.vaultOff = nil }
         if !old.isEmpty { items.moveProject(old,to:name,folder:saved.path,next:config.path,before:saved.folders.map(\.path),after:config.folders.map(\.path)) }
         config.save(name)
         if !old.isEmpty && name != old {
         }
         settingsProject = name; save(); reconnect(name); modal = ""; AnalysisQueue.shared.prune()
         // 프로젝트를 저장하기 전에 분석이 끝났거나 Obsidian 폴더를 바꾸었으면 아직 저장하지 않은 문서가 있다.
+        VaultFolders.shared.make([name],ask:true)
     }
     /// 상위 폴더를 지정한 프로젝트의 저장소 목록을 디스크와 맞춘다. 새로 추가한 저장소는 분석 대기열에 넣고 경로를 돌려준다.
     @discardableResult func refreshFolders(_ project:String) async -> [String] {
@@ -622,6 +626,7 @@ extension ProjectDefaults {
 
 private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } }
 
+private struct ProjectEditor<Settings:View>: View {
     let original:String, names:[String], count:Int, canDelete:Bool, busy:Bool
     /// 스토리를 저장할 수 없는 상태인지. 이때 프로젝트의 이름을 바꾸거나 지우면 설정만 바뀌고 스토리에는 예전 이름이 남는다.
     let locked:Bool
@@ -630,13 +635,17 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
     let forget:(String,String)->Void
     /// using은 폴더를 사용하는 진행 중인 스토리의 수이고, refresh는 상위 폴더의 저장소 목록을 디스크와 맞춘다.
     let using:([String])->Int, refresh:() async->Void
+    /// 앱 설정 화면. 고치던 내용이 사라지지 않도록 이 화면을 닫지 않고 시트로 띄운다.
+    let appSettings:(@escaping ()->Void)->Settings
     @ObservedObject private var queue = AnalysisQueue.shared
+    @ObservedObject private var vault = VaultFolders.shared
     @State private var name = ""
     @State private var config = ProjectConfig()
     @State private var saved = ProjectConfig()   // 저장된 설정. 허용한 명령은 고치고 있는 config가 아니라 여기에서 읽는다.
     @State private var confirm = false
     @State private var browse = false
     @State private var browseVault = false
+    @State private var showSettings = false
     @State private var asking:(title:String,message:String,button:String,action:()->Void)?
     @State private var selected = ""
     private var paths:[String] { config.folders.map(\.path) }
@@ -694,6 +703,8 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
             .background { RoundedRectangle(cornerRadius:20).fill(.white).shadow(color:ink.opacity(0.16),radius:28,y:12) }
             .task { await rescan() }
             .onReceive(queue.results) { path,value,renew in var item = config.folder(path); item.apply(value,renew:renew); if item.path == path { config.set(item) } }
+            .onReceive(vault.$states) { _ in if config.vaultFolder == nil && config.vaultOff == nil { config.vaultOff = ProjectConfig.load(original).vaultOff } }   // 확인 창에서 사용하지 않기로 한 결과
+            .sheet(isPresented:$showSettings) { appSettings { showSettings = false }.buttonStyle(OrchButton()) }
     }
     private var editor:some View {
         let title = name.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -712,6 +723,10 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
                 if page == 0 { ProjectSource(config:config,path:current,browse:{ browse = true },rescan:{ Task { await rescan() } },cards:cards,queue:queue).disabled(busy) }
                 else if page == 2 {
                     VStack(alignment:.leading,spacing:10) { picker(names); RepositoryTab(path:current,link:folder.repository).id(current) }.disabled(busy)
+                }
+                else if page == 3 {
+                    VaultFolderSetting(config:$config,path:VaultLink.parent.map { title.isEmpty ? "" : VaultFolders.path(title,in:$0,used:VaultFolders.used(except:original)) },state:title == original ? vault.states[original] : nil,
+                        browse:{ browseVault = true },retry:{ vault.make([original]) },openSettings:{ showSettings = true }).disabled(busy)
                 }
                 else {
                     VStack(alignment:.leading,spacing:10) {

@@ -94,6 +94,9 @@ struct AgentSettings: View {
     @State private var deletingPreset = false
     @State private var missing: [String] = []
     @State private var browsing = false
+    @State private var question: (title:String,message:String,button:String,role:OrchButton.Kind,action:() -> Void) = ("","","",.primary,{})
+    @State private var asking = false
+    private func ask(_ title:String,_ message:String,_ button:String,_ role:OrchButton.Kind,_ action:@escaping () -> Void) { question = (title,message,button,role,action); asking = true }
     private var ready: [Account] { config.accounts.filter { !$0.available.isEmpty } }
     var body: some View {
         VStack(alignment:.leading, spacing:0) {
@@ -127,6 +130,7 @@ struct AgentSettings: View {
             AccountEditor(original:item, config:$config) { editing = nil }
         }
         .orchConfirm("프리셋을 적용할 수 없습니다",isPresented:Binding(get:{ !missing.isEmpty },set:{ if !$0 { missing = [] } }),message:"다음 단계에서 사용할 계정이나 모델을 찾지 못했습니다. 현재 설정은 그대로 유지됩니다.\n\n" + missing.joined(separator:", "),cancel:nil)
+        .orchConfirm(question.title,isPresented:$asking,message:question.message,confirm:question.button,role:question.role,action:question.action)
         .orchConfirm("‘\(preset)’ 프리셋을 삭제할까요?",isPresented:$deletingPreset,message:"현재 단계별 설정은 그대로 유지됩니다.",confirm:"삭제",role:.danger) { config.presets?[preset] = nil; preset = "" }
     }
     private var approval: some View {

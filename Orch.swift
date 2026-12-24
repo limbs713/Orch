@@ -401,9 +401,11 @@ struct Workspace: View {
         }
         .orchConfirm(question?.title ?? "",isPresented:Binding(get:{ asking != nil },set:{ if !$0 { asking = nil } }),
             message:question?.message ?? "",confirm:question?.confirm ?? "확인",role:question?.role ?? .primary) { confirmed() }
+        .modifier(VaultFolderWatch())
         .sheet(isPresented:Binding(get:{ !modal.isEmpty && modal != "프로젝트 설정" },set:{ if !$0 && modal != "프로젝트 설정" { modal = "" } })) {
             Group {
             if modal == "설정" {
+                appSettings(page.isEmpty ? "단계별 설정" : page) { modal = "" }
             } else if modal == "변경 내역" { changesView
             } else if modal == "버전 비교" { versionView
             } else if modal == "실행 기록" { activityView
@@ -464,6 +466,15 @@ struct Workspace: View {
                 for i in items.released { startAnalysis(i) }
                 splitNew()
             }
+        }
+    }
+    /// 앱 설정 화면. category는 처음 보여 줄 항목이다.
+    func appSettings(_ category:String,close:@escaping () -> Void) -> some View {
+        AgentSettings(close:close, featuresLocked:locked, category:category) { value in
+            let old = savedGates(UserDefaults.standard.array(forKey:gatesKey))
+            UserDefaults.standard.set(value,forKey:gatesKey); items = applying(value,from:old,to:items)
+            for i in stories.indices { stories[i].gates = applying(value,from:old,to:stories[i].gates) }
+            save()
         }
     }
     func badge(_ str:String,_ color:Color) -> some View { pill(str,color) }

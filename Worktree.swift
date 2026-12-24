@@ -16,6 +16,7 @@ struct ProjectConfig: Codable {
     /// 요구사항 에이전트가 저장소를 분석해서 작성한 Markdown 문서와 분석한 커밋, 날짜. 사용자의 저장소에는 파일을 만들지 않는다.
     var document: String?, analyzedCommit: String?, analyzedAt: Date?
     var vaultFolder: String?   // 관련 문서로 사용할 Obsidian 폴더. 프로젝트 단위이므로 첫 폴더에만 둔다.
+    var vaultOff: Bool?        // 사용자가 관련 문서 폴더의 지정을 해제했거나 만들지 않기로 했으면 true이다. 저장해도 폴더를 자동으로 만들지 않는다. false는 설정 화면에서 고치는 값에만 있고, 자동으로 만들기를 골랐다는 뜻이다.
     var parent: String?        // 저장소를 모아 둔 상위 폴더. 바로 아래의 저장소를 모두 연결하고, 나중에 추가한 저장소도 포함한다.
     var excluded: [String]?    // 상위 폴더의 저장소 가운데 제외한 것의 경로
     var added: [String]?       // 자동으로 포함한 뒤 설정 화면에서 아직 저장하지 않은 저장소의 경로
