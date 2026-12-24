@@ -47,3 +47,4 @@ Orch 앱의 화면에는 macOS가 기본으로 그려 주는 컨트롤 모양을
 ## 빌드와 검사
 
 - 앱 반영: `zsh install.sh` 후 Orch를 다시 실행한다. 사용자의 작업을 방해하지 않도록 반드시 백그라운드로 연다: `open -g Orch.app`.
+- 화면 확인용 임시 프로그램도 창을 앞에 띄우지 않는다(활성화 정책 `.prohibited`, 창을 화면에 올리지 않고 비트맵으로만 저장). `CFFIXED_USER_HOME`을 임시 폴더로 지정해서 앱이 만드는 파일을 실제 사용자 폴더와 분리한다. UserDefaults는 분리되지 않고 실제 홈의 `~/Library/Preferences/<실행 파일 이름>.plist`에 저장된다. 따라서 실행 파일 이름을 앱의 번들 ID(`local.orch.vmodel.demo`)와 같게 짓지 않고, 끝나면 자신이 만든 설정 파일을 지운다.
