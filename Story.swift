@@ -634,6 +634,8 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         checkRemoval(); print("삭제할 수 있는 조건과 삭제한 뒤의 화면, 확인 문구 확인 완료")
         try await checkVaultRecord(); print("태스크를 나눌 때 참조한 관련 문서의 이력 확인 완료")
         try checkUnits(); print("태스크를 부르는 말과 승인 단계 설정 확인 완료")
+        try await checkRework(); print("리뷰 의견 반영과 수정 요청 창의 확인 조건과 적용, 예전 추가 지시 확인 완료")
+        try checkCommands(); print("다른 저장소의 작업이 실행되는 동안 명령만 저장하는 설정 화면 확인 완료")
         checkComplete(); print("직접 완료의 확인 창과 스토리의 완료 폴더 확인 완료")
     }
 
@@ -1662,6 +1664,8 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         }
         precondition(live(peers,stories,jobs:[b,ui],locked:false).amendBlock(peers[s]) == nil && [plain,peers[s],back0[s]].map(\.amendable) == [false,true,false])
     }
+    @MainActor static func checkRework() async throws {
+        let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
         var item = Feature.samples[3]; item.workID = UUID()
         let w = live([item]); w.show("리뷰 의견 반영"); precondition(w.invalid && w.reworkTitle == "구현으로 돌아가기")
         w.note = " \n"; w.testNote = " "; precondition(w.invalid)
@@ -1677,6 +1681,98 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         for (path,block) in [("/w/none-\(UUID())","작업 폴더를 찾을 수 없어 의견을 반영할 수 없습니다."),(FileManager.default.temporaryDirectory.path,nil)] as [(String,String?)] {
             var item = item; item.workPath = path
             let w = live([item]); w.show("리뷰 의견 반영"); w.note = "고쳐 주세요."; precondition(w.invalid == (block != nil) && w.reworkBlock == block)
+        }
+
+        // 작업 폴더가 다른 브랜치이면 단계, 테스트 결과와 입력한 내용을 그대로 두고 이유를 알린다. 되돌리면 반영한다.
+        let fm = FileManager.default, source = Worktree.home.appendingPathComponent("rework"), id = item.workID!, branch = "orch/\(id)"
+        defer { try? fm.removeItem(at:Worktree.home) }
+        try fm.createDirectory(at:source,withIntermediateDirectories:true); try Data("a\n".utf8).write(to:source.appendingPathComponent("a.txt"))
+        for args in [["init","-q"],["add","-A"],["commit","-qm","initial"]] { try Worktree.git(source,args,config:["user.name=Test","user.email=test@example.com"]) }
+        let root = try Worktree.prepare(path:source.path,id:id); var linked = item; linked.workPath = root.path; linked.results = Dictionary(uniqueKeysWithValues:(4...6).flatMap(linked.checks).map { ($0.id,"통과") }); precondition(linked.results?.isEmpty == false)
+        let away = live([linked]); away.show("리뷰 의견 반영"); away.note = "고쳐 주세요."; away.testNote = "빈 목록"; let before = try encoder.encode(away.items)
+        try Worktree.git(root,["checkout","-q","-b","other"]); precondition(!away.invalid); away.apply(); let after = try encoder.encode(away.items)
+        precondition(before == after && away.modal == "리뷰 의견 반영" && away.note == "고쳐 주세요." && away.testNote == "빈 목록" && away.reworkError == "작업 폴더의 브랜치가 ‘\(branch)’인지 확인하지 못해서 의견을 반영하지 않았습니다. 이 브랜치로 되돌린 뒤 다시 시도해 주세요.",away.reworkError)
+        try Worktree.git(root,["checkout","-q",branch]); away.apply(); precondition(away.items[0].step == 3 && away.items[0].revisions[3] == "고쳐 주세요." && away.modal.isEmpty && away.reworkError.isEmpty)
+        away.reworkError = "예전 이유"; away.show("리뷰 의견 반영"); precondition(away.reworkError.isEmpty)
+
+        // 창을 연 동안 작업이 시작되면 수정 요청을 적용하지 않고 이유를 알린다. 버튼을 거치지 않고 불러도 같다.
+        let task = piece(UUID(),"backend"), work = task.workID!, open = live([task]); open.show("수정 요청"); precondition(open.invalid && open.runningBlock == nil)
+        open.note = "고쳐 주세요."; precondition(!open.invalid); open.apply(); precondition(open.items[0].revisions[1] == "고쳐 주세요." && open.modal.isEmpty)
+        for (jobs,tasks) in [([work],[]),([],[work])] as [([UUID],[UUID])] {
+            let w = live([task],jobs:jobs,tasks:tasks); w.show("수정 요청"); w.note = "고쳐 주세요."; let before = try encoder.encode(w.items); w.apply(); let after = try encoder.encode(w.items)
+            precondition(w.invalid && w.runningBlock == "이 태스크의 작업이 실행 중입니다. 작업이 끝난 뒤에 적용할 수 있습니다." && before == after && w.modal == "수정 요청" && w.note == "고쳐 주세요.")
+        }
+
+        // 예전 추가 지시는 새 요청과 함께 전달하지 않는다. 새 요청이 해당하는 단계의 지시만 지운다.
+        let told = Dictionary(uniqueKeysWithValues:(0...6).map { ($0,"지시 \($0)") })
+        var reviewed = item, revised = task, added = task; reviewed.jobInstructions = told; revised.jobInstructions = told; added.jobInstructions = told
+        reviewed.rework(source:"고쳐 주세요.",tests:""); precondition(reviewed.step == 3 && reviewed.jobInstructions == told.filter { $0.key < 3 },"\(reviewed.jobInstructions ?? [:])")
+        revised.revise("고쳐 주세요."); precondition(revised.step == 1 && revised.jobInstructions == told.filter { $0.key != 1 },"\(revised.jobInstructions ?? [:])")
+        // "실패 원인"도 돌아가는 단계의 지시만 지운다. 직접 확인만 실패해서 고칠 테스트가 없으면 조치 내용을 전달하지 않으므로 그대로 둔다.
+        for target in [1,3,4,6] {
+            var x = item; x.step = 6; x.failed = true; x.jobInstructions = told; x.classify(target,cause:"결함",note:"고쳐 주세요.")
+            precondition(x.step == target && x.revisions[target] == "고쳐 주세요." && x.jobInstructions == told.filter { $0.key != target },"\(target) \(x.jobInstructions ?? [:])")
+        }
+        var batch = item, plan = Feature.samples[3].plans[0]; plan.endpoint = ""; plan.customResponses = []; plan.noAPI = NoAPI(reason:"배치만 바꿉니다.",targets:[.init(kind:"배치",name:"run",change:"기록을 남깁니다.")])
+        batch.designLevel = 2; batch.edits = [batch.requirementIndices[0]:plan]; batch.step = 6; batch.jobInstructions = told; batch.record(batch.checks(6)[0].id,passed:false,note:"오류"); precondition(batch.failedOnlyByRecord)
+        batch.classify(6,cause:"테스트 결함",note:"다시 확인"); precondition(batch.step == 6 && batch.revisions[6] == nil && batch.jobInstructions == told,"\(batch.jobInstructions ?? [:])")
+        // "요구사항 추가"는 담당 에이전트가 있고 잠기지 않아야 적용된다. 에이전트의 설정은 메모리에만 두고, 시작한 작업은 실행하기 전에 중단한다.
+        let defaults = UserDefaults.standard, domain = UserDefaults.argumentDomain, original = defaults.volatileDomain(forName:domain), account = UUID().uuidString
+        let rows = (0..<7).map { $0 == 0 ? ["account":account,"cli":"Claude Code","model":"m","effort":"High"] : ["cli":"","model":"","effort":""] }
+        let agents: [String:Any] = ["accounts":[["id":account,"name":"검사","api":false,"server":"","allowed":["Claude Code"],"models":["Claude Code":["m"]],"error":""] as [String:Any]],"rows":rows]
+        defaults.setVolatileDomain(original.merging(["orch.agents.v1":try JSONSerialization.data(withJSONObject:agents)]) { $1 },forName:domain)
+        let more = live([added],locked:false); more.show("요구사항 추가"); more.note = "필터를 추가해 주세요."; precondition(!more.invalid); more.apply(); more.unread = ["저장 복원 실패"]
+        precondition(more.items[0].amendments == ["필터를 추가해 주세요."] && more.items[0].jobInstructions == told.filter { $0.key != 0 } && more.modal.isEmpty,"\(more.items[0].jobInstructions ?? [:])")
+        let started = more.tasks[work]!; started.cancel(); await started.value; precondition(more.tasks.isEmpty && more.items[0].amendments?.isEmpty == true && more.items[0].step == 1)
+
+        // 저장이 잠겨 있으면 문서의 해시를 저장할 수 없으므로 문서도 쓰지 않는다. 잠겨 있지 않으면 쓰고 해시를 남긴다.
+        let docs = root.appendingPathComponent("docs").path, shut = live([linked]), usable = live([linked],locked:false); precondition(linked.managed && !fm.fileExists(atPath:docs))
+        shut.syncDocuments(0); precondition(!fm.fileExists(atPath:docs) && shut.items[0].writtenDocs == nil && shut.items[0].docsError == nil)
+        usable.syncDocuments(0); precondition(fm.fileExists(atPath:docs) && usable.items[0].writtenDocs?.isEmpty == false && usable.items[0].docsError == nil,usable.items[0].docsError ?? "")
+    }
+    /// 실행 중인 태스크가 없는 저장소의 명령과 테스트 서버 주소만 저장한다. 다른 값도 고쳤으면 아무것도 저장하지 않고 화면을 그대로 둔다.
+    @MainActor static func checkCommands() throws {
+        let a = story(), project = UUID().uuidString, encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
+        defer { ProjectConfig.remove(project) }
+        var items = [piece(a.id,"backend"),piece(a.id,"frontend"),piece(a.id,"frontend")]; for i in 0..<2 { items[i].project = project }   // 마지막은 다른 프로젝트의 태스크이다.
+        func edit(_ config:inout ProjectConfig,_ path:String,_ change:(inout ProjectConfig) -> Void) { var item = config.folder(path); precondition(item.path == path); change(&item); config.set(item) }
+        var config = ProjectConfig(path:back); config.add([front]); config.vaultFolder = "docs/P"
+        edit(&config,back) { $0.applyDetected(ProjectDefaults(build:"mvn package",unit:"mvn test")) }; edit(&config,front) { $0.applyDetected(ProjectDefaults(build:"npm run build",unit:"npm test")) }
+        config.save(project); let opened = ProjectConfig.load(project)
+        let w = live(items,[a],tasks:[items[0].workID!,items[2].workID!]); precondition(w.usedFolders(project) == [back] && w.busy(project) && !w.busy(UUID().uuidString) && w.usedFolders(UUID().uuidString).isEmpty)
+        var first = items; first[0].sourceFolder = nil; precondition(live(first,[a],tasks:[first[0].workID!]).usedFolders(project) == [back] && !live(items,[a]).busy(project))   // 폴더를 정하지 않은 항목은 첫 폴더를 쓴다.
+        let splitting = live(items,[Story(id:a.id,project:project,title:"나누기",spec:"",source:nil,gates:[true,true,true],isModification:nil,history:[])],tasks:[a.id]); precondition(splitting.busy(project) && splitting.usedFolders(project).isEmpty)
+
+        // 화면을 연 뒤에 "항상 허용"한 명령과 자동으로 추가된 저장소는 그대로 두고, 고친 명령과 주소, 확인한 결과를 저장한다. 스토리는 바꾸지 않는다.
+        ProjectConfig.allow("npm ci",project:project,folder:front)
+        var grown = ProjectConfig.load(project); grown.add([batch],automatic:true); grown.added = [batch]; edit(&grown,batch) { $0.applyDetected(ProjectDefaults(build:"go build")) }; grown.save(project)
+        var edited = opened; edit(&edited,front) { $0.build = "npm run build:ci"; $0.baseURL = "http://localhost:3000"; $0.confirmCommands(["npm test"]) }
+        w.show("프로젝트 설정"); let before = try encoder.encode(w.items); w.saveCommands(project,edited,opened:opened); let after = try encoder.encode(w.items), saved = ProjectConfig.load(project)
+        precondition(before == after && w.modal.isEmpty && saved.folders.map(\.path) == [back,front,batch] && saved.vaultFolder == "docs/P" && saved.added == [batch],"\(w.modal) \(saved.folders.map(\.path))")
+        let ui = saved.folder(front); precondition(ui.build == "npm run build:ci" && ui.unit == "npm test" && ui.baseURL == "http://localhost:3000" && ui.unconfirmedCommands.isEmpty && ui.allowed == ["npm ci"] && ui.detected?.build == "npm run build")
+        precondition(saved.folder(back).unconfirmedCommands.map(\.command) == ["mvn package","mvn test"] && saved.folder(batch).build == "go build" && saved.folder(batch).unconfirmedCommands.map(\.command) == ["go build"])
+        // 첫 폴더의 명령만 바꿔도 프로젝트 단위의 값과 다른 저장소의 설정이 남는다.
+        let other = live(items,[a],tasks:[items[1].workID!]); var main = saved; edit(&main,back) { $0.confirmCommands(["mvn package","mvn test"]) }; other.show("프로젝트 설정"); other.saveCommands(project,main,opened:saved)
+        let last = ProjectConfig.load(project); precondition(other.modal.isEmpty && last.folder(back).unconfirmedCommands.isEmpty && last.path == back && last.vaultFolder == "docs/P" && last.folder(front).allowed == ["npm ci"] && last.folder(batch).build == "go build")
+
+        // 화면을 연 뒤에 저장된 관련 문서 폴더, 실행 중인 저장소의 분석 결과, 지운 "항상 허용" 명령은 화면에서 고친 것이 아니므로 저장을 막지 않고 그 값을 남긴다.
+        var behind = last; behind.vaultFolder = "docs/R"; edit(&behind,back) { $0.apply(RepositoryAnalysis(defaults:ProjectDefaults(build:"mvn install",unit:"mvn test"),document:"새 문서",commit:"c1",date:Date()),renew:true) }; behind.save(project)
+        ProjectConfig.allow("npm ci",false,project:project,folder:front)
+        var typed = last; edit(&typed,front) { $0.unit = "npm run test:ci" }; w.show("프로젝트 설정"); w.saveCommands(project,typed,opened:last); let merged = ProjectConfig.load(project)
+        precondition(w.modal.isEmpty && merged.vaultFolder == "docs/R" && merged.folder(back).document == "새 문서" && merged.folder(back).build == "mvn install" && merged.folder(back).unconfirmedCommands.map(\.command) == ["mvn install"] && merged.folder(front).unit == "npm run test:ci" && merged.folder(front).allowed == nil,"\(w.modal) \(merged)")
+        // 그사이에 저장된 값이 바뀌었어도, 화면에서 같은 값을 고쳤거나 지웠으면 저장하지 않는다.
+        for change in [{ $0.vaultFolder = nil },{ $0.vaultFolder = "docs/Q" }] as [(inout ProjectConfig) -> Void] {
+            var mixed = typed; change(&mixed); w.show("프로젝트 설정"); w.saveCommands(project,mixed,opened:last); precondition(w.modal == "프로젝트 설정" && ProjectConfig.load(project).vaultFolder == "docs/R")
+        }
+        last.save(project)
+
+        // 작업이 끝나야 바꿀 수 있는 값도 고쳤으면 저장하지 않는다.
+        let kept = try encoder.encode(last)
+        let changes: [(String,(inout ProjectConfig) -> Void)] = [("실행 중인 저장소의 명령",{ edit(&$0,back) { $0.unit = "mvn verify" } }),("저장소의 순서",{ $0.folders = $0.folders.reversed() }),("저장소의 연결 해제",{ $0.folders.removeAll { $0.path == batch } }),
+            ("저장소의 연결",{ $0.add(["/w/library/new"]) }),("관련 문서 폴더",{ $0.vaultFolder = "docs/Q" }),("관련 문서 폴더의 지정 해제",{ $0.vaultFolder = nil }),("대상 브랜치",{ edit(&$0,front) { $0.repository = RepositoryLink(target:"dev") } })]
+        for (label,change) in changes {
+            var mixed = last; edit(&mixed,front) { $0.build = "npm run other" }; change(&mixed); w.show("프로젝트 설정"); w.saveCommands(project,mixed,opened:last)
+            let now = try encoder.encode(ProjectConfig.load(project)), same = try encoder.encode(w.items); precondition(w.modal == "프로젝트 설정" && now == kept && same == before,label)
         }
     }
     @MainActor static func checkComplete() {

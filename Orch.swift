@@ -321,6 +321,7 @@ struct Workspace: View {
     @State var documents = [String:VaultList]()
     @State var note = ""
     @State var testNote = ""
+    @State var reworkError = ""   // 적용하기 직전에 작업 폴더를 확인해서 리뷰 의견을 반영하지 않은 이유
     @State var stage = DiagramState()
     @State var pair = 0
     @State var hovered: AnyHashable?   // 사이드바의 줄. 태스크와 기존 스토리는 위치, 나눈 스토리는 id이다.
@@ -638,6 +639,7 @@ struct Workspace: View {
             }
             if modal == "수정 요청" {
                 Text("수정할 내용을 담당 에이전트에게 전달합니다."); OrchInput(hint:"어떤 부분을 어떻게 바꾸면 좋을지 적어 주세요.",text:$note,axis:.vertical,lineLimit:3...6)
+                if let runningBlock { Text(runningBlock).foregroundStyle(amber).fixedSize(horizontal:false,vertical:true) }
             } else if modal == "리뷰 의견 반영" {
                 Text("고칠 내용을 하나 이상 적어 주세요. 테스트를 다시 통과하면 리뷰로 돌아옵니다." + (f.checks(6).contains(where:\.manual) ? " 직접 확인한 결과도 다시 기록해야 합니다." : ""))
                     .lineSpacing(3).fixedSize(horizontal:false,vertical:true)
@@ -646,6 +648,7 @@ struct Workspace: View {
                 Text("설계한 함수의 이름은 ‘작업 기록’의 ‘버전 비교’에서 상세 설계부터 바꿔 주세요.").font(.callout).lineSpacing(3).fixedSize(horizontal:false,vertical:true)
                 Text("테스트에서 고칠 내용").font(.headline)
                 OrchInput(hint:"각 테스트 단계의 담당 에이전트에게 전달합니다.",text:$testNote,axis:.vertical,lineLimit:2...5)
+                if let block = reworkBlock ?? reworkError.nonEmpty { Text(block).foregroundStyle(amber).fixedSize(horizontal:false,vertical:true) }
             } else if modal == "요구사항 추가" {
                 Text("추가 요청만 분석해 변경 내용을 보여 줍니다. 확인 전에는 기존 요구사항과 진행 상태가 바뀌지 않습니다.")
                 if Analyst.current(0) == nil { Text("요구사항 담당 에이전트를 먼저 설정해 주세요.").foregroundStyle(amber) }
@@ -670,15 +673,27 @@ struct Workspace: View {
         if f.workPath.map(Worktree.missing) == true { return "작업 폴더를 찾을 수 없어 의견을 반영할 수 없습니다." }
         return tasks[f.workID] != nil || jobs[f.workID] != nil ? "실행 중인 작업이 끝난 뒤 의견을 반영할 수 있습니다." : nil
     }
+    var runningBlock: String? {
+        tasks[f.workID] != nil || jobs[f.workID] != nil ? "이 \(f.unit)의 작업이 실행 중입니다. 작업이 끝난 뒤에 적용할 수 있습니다." : nil
+    }
     var invalid: Bool {
         let fields = ["수정 요청","실패 원인","요구사항 추가"].contains(modal) ? [note] : modal == "리뷰 의견 반영" ? [note + testNote] : []
         return fields.contains { $0.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty } || (modal == "요구사항 추가" && (locked || Analyst.current(0) == nil || tasks[f.workID] != nil || jobs[f.workID] != nil))
     }
     func apply() {
+        guard !invalid else { return }
         switch modal {
         case "실패 원인":
             if target < 4 { startAnalysis(index) }
             startAnalysis(index)
+        case "리뷰 의견 반영":
+            // 다른 브랜치에서는 구현과 테스트를 시작하지 못하고 테스트 결과만 지워진다. 화면을 그릴 때마다 git을 실행하지 않도록 여기에서만 확인한다.
+            if let path = f.workPath {
+                let root = URL(fileURLWithPath:path)
+                do { try Worktree.validate(root); reworkError = "" }
+                catch { reworkError = "작업 폴더의 브랜치가 ‘orch/\(root.lastPathComponent)’인지 확인하지 못해서 의견을 반영하지 않았습니다. 이 브랜치로 되돌린 뒤 다시 시도해 주세요."; return }
+            }
+            items[index].rework(source:note,tests:testNote); focus(index)
             startAnalysis(index)
         case "요구사항 추가":
             // Keep the request only when the analysis job can start; startAnalysis drops it if no agent is set.

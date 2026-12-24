@@ -280,6 +280,7 @@ struct DraftReview: View {
                 let spun = feature.allRequirements.indices.filter { feature.spunOff?.contains(feature.requirementID(at:$0)) == true }.map { "\(feature.requirementID(at:$0)) · \(feature.allRequirements[$0].name)" }
                 Text("별도 \(feature.unit)로 분리한 요구사항(\(spun.joined(separator:", ")))은 위치와 이름을 그대로 두어야 합니다.").foregroundStyle(.red)
             }
+            if let blocked { Text(blocked).foregroundStyle(amber).fixedSize(horizontal:false,vertical:true) }
         }.padding(24).frame(width:800)
     }
 }

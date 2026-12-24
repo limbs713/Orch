@@ -202,6 +202,29 @@ struct ProjectConfig: Codable {
         func latest(_ item:Self) -> Self { var item = item; if let now = saved.folders.first(where:{ $0.path == item.path }) { item.allowed = now.allowed }; return item }
         if path.isEmpty { last = last?.map(latest) } else { folders = folders.map(latest) }
     }
+    /// 작업이 실행되는 동안 설정 화면에서 저장할 설정. 저장된 설정(self)에서 작업이 없는 저장소의 명령과 테스트 서버 주소만 edited의 값으로 바꾼다. opened는 화면을 열 때의 설정이고, used는 실행 중인 작업이 쓰는 저장소의 경로이다.
+    /// 이름과 저장소 연결처럼 작업이 끝나야 바꿀 수 있는 값도 고쳤으면 nil을 돌려준다.
+    func applyingCommands(_ edited:Self,opened:Self,except used:Set<String>) -> Self? {
+        var edited = edited, next = self; let shown = edited.folders.map(\.path)
+        edited.merge(from:opened,to:self)   // 화면을 연 뒤에 자동으로 추가된 저장소를 빼지 않는다.
+        for item in folders.dropFirst(opened.folders.count) where !shown.contains(item.path) { edited.set(item) }   // 화면에 없던 저장소이므로 분석해서 찾은 명령을 지우지 않는다.
+        for var item in folders where !used.contains(item.path) {
+            let new = edited.folder(item.path); guard !new.path.isEmpty else { continue }
+            for key in [\Self.build,\.unit,\.integration,\.system,\.baseURL] { item[keyPath:key] = new[keyPath:key] }
+            item.unconfirmed = new.unconfirmed; next.set(item)
+        }
+        // 화면에서 고친 값만 찾는다. 화면을 연 뒤에 분석이나 "항상 허용"으로 저장된 값이 바뀐 것은 고친 것이 아니므로, 저장할 값과도 다르고 화면을 열 때의 값과도 다른 것만 센다.
+        func values(_ config:Self) -> [String:NSObject] {
+            var found: [String:NSObject] = ["folders":config.folders.map(\.path) as NSArray]
+            for item in config.folders {
+                let fields = (try? JSONEncoder().encode(item)).flatMap { try? JSONSerialization.jsonObject(with:$0) } as? [String:NSObject] ?? [:]
+                for (key,value) in fields { found["\(item.path) \(key)"] = value }
+            }
+            return found
+        }
+        let mine = values(edited), now = values(next), before = values(opened)
+        return Set(mine.keys).union(now.keys).contains { mine[$0] != now[$0] && mine[$0] != before[$0] } ? nil : next
+    }
     private static func trimmed(_ command:String) -> String { command.trimmingCharacters(in:.whitespacesAndNewlines) }
     /// 에이전트가 찾은 값을 반영하고, 이미 확인한 명령과 다른 명령은 확인 전으로 기록한다. 사용자가 입력한 값이 있어서 반영하지 않은 명령도 "기본값" 버튼으로 쓸 수 있으므로 함께 기록한다.
     mutating func applyDetected(_ next:ProjectDefaults) {

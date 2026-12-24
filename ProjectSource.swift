@@ -370,10 +370,21 @@ extension Workspace {
     var projectManager: some View {
         let old = settingsProject
         return ProjectEditor(original:old, names:projects, count:storyCount(old), canDelete:tasks.isEmpty && !locked,
+            busy:busy(old), used:usedFolders(old), locked:locked,
             close:{ modal = ""; AnalysisQueue.shared.prune() }, remove:{
                 guard tasks.isEmpty, !locked else { return }
                 let remaining = items.filter { $0.project != old }
                 let next = f.project == old ? 0 : items[..<index].filter { $0.project != old }.count
+    }
+    /// 프로젝트에 실행 중이거나 순서를 기다리는 작업이 있는지
+    /// 실행 중이거나 순서를 기다리는 작업이 쓰는 저장소의 경로
+    func usedFolders(_ project:String) -> Set<String> {
+        let first = ProjectConfig.load(project).path
+    }
+    /// 작업이 실행되는 동안 작업이 없는 저장소의 명령과 테스트 서버 주소만 저장한다. 실행 중인 작업의 상태를 덮어쓰지 않도록 스토리는 바꾸지 않고, 다른 값도 고쳤으면 저장하지 않고 화면을 그대로 둔다.
+    func saveCommands(_ project:String,_ config:ProjectConfig,opened:ProjectConfig) {
+        guard let next = ProjectConfig.load(project).applyingCommands(config,opened:opened,except:usedFolders(project)) else { return }
+        next.save(project); modal = ""; AnalysisQueue.shared.prune()
     }
     /// 프로젝트 설정 화면의 내용을 저장한다. old는 화면을 열 때의 이름이고 새 프로젝트이면 비어 있다.
     /// opened는 화면의 값과 마지막으로 맞춘 저장된 설정이다.
@@ -665,6 +676,8 @@ private extension String { var nonEmptyDefault:String? { isEmpty ? nil : self } 
 
 private struct ProjectEditor<Settings:View>: View {
     let original:String, names:[String], count:Int, canDelete:Bool, busy:Bool
+    /// 실행 중인 작업이 쓰는 저장소의 경로. 작업이 실행되는 동안에는 나머지 저장소의 명령과 테스트 서버 주소만 바꿀 수 있다.
+    let used:Set<String>
     /// 스토리를 저장할 수 없는 상태인지. 이때 프로젝트의 이름을 바꾸거나 지우면 설정만 바뀌고 스토리에는 예전 이름이 남는다.
     let locked:Bool
     @State var page = 0
@@ -672,6 +685,7 @@ private struct ProjectEditor<Settings:View>: View {
     let forget:(String,String)->Void
     /// using은 폴더를 사용하는 진행 중인 스토리의 수이고, refresh는 상위 폴더의 저장소 목록을 디스크와 맞춘다.
     let using:([String])->Int, refresh:() async->Void
+    let close:()->Void, remove:()->Void, commit:(String,ProjectConfig,ProjectConfig)->Void
     /// 앱 설정 화면. 고치던 내용이 사라지지 않도록 이 화면을 닫지 않고 시트로 띄운다.
     let appSettings:(@escaping ()->Void)->Settings
     @ObservedObject private var queue = AnalysisQueue.shared
@@ -679,6 +693,7 @@ private struct ProjectEditor<Settings:View>: View {
     @State private var name = ""
     @State private var config = ProjectConfig()
     @State private var saved = ProjectConfig()   // 저장된 설정. 허용한 명령은 고치고 있는 config가 아니라 여기에서 읽는다.
+    @State private var opened = ProjectConfig()  // 화면을 열 때의 설정. saved는 저장소 목록을 맞추거나 허용한 명령을 지울 때마다 새로 읽으므로, 화면에서 고친 값을 찾는 기준으로 쓸 수 없다.
     @State private var confirm = false
     @State private var browse = false
     @State private var browseVault = false
@@ -746,6 +761,7 @@ private struct ProjectEditor<Settings:View>: View {
             .orchConfirm(asking?.title ?? "",isPresented:Binding(get:{ asking != nil },set:{ if !$0 { asking = nil } }),message:asking?.message ?? "",confirm:asking?.button ?? "",role:.danger) { asking?.action() }
             .clipShape(RoundedRectangle(cornerRadius:20))
             .background { RoundedRectangle(cornerRadius:20).fill(.white).shadow(color:ink.opacity(0.16),radius:28,y:12) }
+            .onAppear { name = original; config = ProjectConfig.load(original); saved = config; opened = config }
             .task { await rescan() }
             .onReceive(queue.results) { path,value,renew in var item = config.folder(path); item.apply(value,renew:renew); if item.path == path { config.set(item) } }
             .onReceive(vault.linked) { project,folder in if project == original && config.vaultFolder == nil && config.vaultOff != true { config.linkVault(folder) } }
@@ -756,6 +772,8 @@ private struct ProjectEditor<Settings:View>: View {
         let title = name.trimmingCharacters(in:.whitespacesAndNewlines)
         let duplicate = title != original && names.contains(title)
         let names = folderLabels(paths), problem = problem(names)
+        let free = paths.contains { !used.contains($0) }, savable = !busy || free && title == original && ProjectConfig.load(original).applyingCommands(config,opened:opened,except:used) != nil
+        let disabled = !savable || title.isEmpty || duplicate || problem != nil
         return VStack(alignment:.leading,spacing:18) {
             HStack(spacing:10) {
                 Text(original.isEmpty ? "새 프로젝트" : "프로젝트 설정").font(.system(size:22,weight:.bold))
@@ -776,8 +794,10 @@ private struct ProjectEditor<Settings:View>: View {
                 }
                 else {
                     VStack(alignment:.leading,spacing:10) {
+                        confirmation(names)
                         picker(names)   // 허용한 명령은 작업이 실행되는 동안에도 폴더를 바꾸어 지울 수 있어야 한다.
                         Group {
+                            environmentBar.disabled(busy)
                             Text("구현과 테스트를 작성하는 에이전트가 아래 명령을 묻지 않고 샌드박스 밖에서 실행합니다. 이 Mac의 파일과 네트워크를 사용할 수 있고, 명령이 바꾼 파일은 작업이 실패해도 되돌리지 않습니다.").font(.callout)
                             field("빌드", "빌드 명령을 입력해 주세요.", folder.build,folder.wrappedValue.detected?.build.nonEmptyDefault)
                             field("단위 테스트", "테스트 및 커버리지 측정 명령을 입력해 주세요.", folder.unit,folder.wrappedValue.detected?.unit.nonEmptyDefault)
@@ -786,11 +806,13 @@ private struct ProjectEditor<Settings:View>: View {
                             field("시스템 테스트", "Playwright · 기본값", folder.system,"")
                             Text("단위 테스트 결과에는 항목별 통과 여부와 전체 커버리지가 필요합니다. 예: PASS FR.01.UNIT.001, TOTAL 85%").font(.callout)
                             Text("테스트 서버 주소는 ORCH_BASE_URL로 전달합니다. 명령에 비밀번호나 API 키를 넣지 마세요.").font(.callout)
+                        }.disabled(used.contains(current))
                         allowedCommands
                     }
                 }
             }
             if duplicate { Text("이미 같은 이름의 프로젝트가 있습니다.").foregroundStyle(.red) }
+            if busy { Text(!free ? "실행 중인 작업이 끝나면 설정을 변경할 수 있습니다." : "실행 중인 작업이 있어서, 작업이 없는 저장소의 명령과 테스트 서버 주소만 바꿀 수 있습니다." + (savable ? "" : " 작업이 시작되기 전에 바꾼 다른 설정은 작업이 끝난 뒤에 저장할 수 있습니다.")) }
             if locked && !original.isEmpty { Text("저장되지 않는 상태에서는 프로젝트의 이름을 바꾸거나 삭제할 수 없습니다.") }
             if let problem { Text(verbatim:problem).foregroundStyle(.red) }
             let pending = paths.count { queue.state($0).isPending }
@@ -802,6 +824,7 @@ private struct ProjectEditor<Settings:View>: View {
                     Button("프로젝트 삭제") { confirm = true }.buttonStyle(OrchButton(.danger)).disabled(!canDelete)
                 }
                 Spacer(); Button("취소",action:close).keyboardShortcut(.cancelAction)
+                Button("저장") { commit(title,config,busy ? opened : saved) }.buttonStyle(OrchButton(.primary)).disabled(disabled)
             }.padding(.top,16).background(alignment:.top) { Rectangle().fill(ink.opacity(0.12)).frame(height:1) }
         }
     }
@@ -824,6 +847,7 @@ private struct ProjectEditor<Settings:View>: View {
     }
     /// 사용자가 아직 확인하지 않은 명령. 사용자가 읽고 정할 수 있도록 명령은 자르지 않는다.
     @ViewBuilder private func confirmation(_ names:[String]) -> some View {
+        let waiting = zip(config.folders,names).filter { !$0.0.unconfirmedCommands.isEmpty }, free = waiting.filter { !used.contains($0.0.path) }
         if !waiting.isEmpty {
             VStack(alignment:.leading,spacing:12) {
                 HStack(alignment:.top,spacing:12) {
@@ -832,6 +856,7 @@ private struct ProjectEditor<Settings:View>: View {
                         Text("자동으로 찾았거나 이전 설정에서 이어받은 명령입니다. 확인하고 저장하면 구현과 테스트 단계에서 묻지 않고 샌드박스 밖에서 실행합니다.").font(.callout).fixedSize(horizontal:false,vertical:true)
                     }
                     Spacer()
+                    Button("모두 확인") { free.forEach { confirmCommands($0.0) } }.buttonStyle(OrchButton(small:true)).fixedSize().disabled(free.isEmpty)
                 }
                 ForEach(waiting,id:\.0.path) { item,name in
                     HStack(alignment:.top,spacing:12) {
@@ -845,6 +870,7 @@ private struct ProjectEditor<Settings:View>: View {
                             }
                         }
                         Spacer(minLength:0)
+                        Button("확인") { confirmCommands(item) }.buttonStyle(OrchButton(small:true)).fixedSize().disabled(used.contains(item.path)).accessibilityLabel("\(name)의 명령 확인")
                     }.padding(12).background(.white,in:RoundedRectangle(cornerRadius:9))
                 }
             }.padding(12).background(amber.opacity(0.1),in:RoundedRectangle(cornerRadius:12)).overlay(RoundedRectangle(cornerRadius:12).strokeBorder(amber.opacity(0.4)))
