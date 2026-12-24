@@ -117,6 +117,7 @@ struct AgentSettings: View {
                 }.padding(16).frame(width:190).background(mist)
                 Divider()
                 VStack(alignment:.leading,spacing:18) {
+                    if category == "승인 설정" { approval } else if category == "알림" { NoticeSettings() } else if category == "환경 변수" { environment } else if category == "저장소 연동" { IntegrationSettings() } else if category == "Obsidian" { ObsidianSettings(confirm:ask,locked:featuresLocked) } else { agents }
                 }.padding(24).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
             }
         }.frame(width:1150,height:660).controlSize(.large)

@@ -10,6 +10,10 @@ struct VaultLink: Codable, Equatable {
     let server, name, version:String
     // 플러그인 설정에서 서버 이름을 바꾸면 vault 이름을 알 수 없습니다.
     var vault:String? { name.hasPrefix("Obsidian - ") ? String(name.dropFirst(11)) : nil }
+    /// 사용자에게 보여 주고 폴더 설정에 기록하는 이름. vault 이름을 모르면 서버 이름이다.
+    var title:String? { let value = vault ?? name; return value.isEmpty ? nil : value }
+    /// 연결을 바꾼 뒤에는 이전 vault의 이름을 알 수 없으므로 이름이 없는 예전 설정을 먼저 채운다. 저장 데이터를 읽지 못해 잠긴 상태에서는 채우지 않는다.
+    static func change(to link:Self?,locked:Bool) { if !locked { ProjectConfig.nameVaults() }; saved = link }
     static let key = "orch.obsidian.v1", origin = "obsidian", standard = "http://127.0.0.1:27200/mcp"
     static let changed = Notification.Name("orch.obsidian.changed")   // 연결을 확인하거나 해제하면 보냅니다. 같은 주소로 토큰만 바꾼 경우도 포함합니다.
     static var saved:Self? {
@@ -48,6 +52,7 @@ struct VaultError: LocalizedError, Equatable {
     static let outside = Self(.outside,"프로젝트에 지정한 Obsidian 폴더 밖의 경로는 사용할 수 없습니다.")
     static let late = Self(.timeout,"Obsidian이 제한 시간 안에 응답하지 않았습니다. Obsidian의 상태를 확인하고 다시 시도해 주세요.")
     static let unreadable = Self(.other,"Obsidian의 응답을 읽을 수 없습니다. 주소와 플러그인 버전을 확인해 주세요.")
+    static let moved = Self(.other,"기다리는 동안 Obsidian 연결이 바뀌었습니다. 다시 시도해 주세요.")
     static let loading = Self(.other,"Obsidian이 문서를 모두 불러왔는지 확인하지 못했습니다. 잠시 뒤에 다시 시도해 주세요. 빈 vault이면 문서를 하나 만든 뒤 다시 시도해 주세요.")
 }
 enum VaultPath {
@@ -108,6 +113,10 @@ actor VaultClient {
             if quiet && refused { throw denied }
             let task = loading ?? Task { try await load() }
             loading = task; defer { loading = nil }
+            let found:Login?
+            do { found = try await task.value; refused = false } catch { refused = true; throw quiet ? denied : error }
+            guard VaultLink.saved == link else { throw VaultError.moved }   // 늦게 읽은 이전 토큰이 새 연결의 토큰을 덮어쓰지 않게 먼저 확인한다.
+            login = found
         }
         guard let login, login.username == link.server else { throw VaultError(.token,"앱 설정의 Obsidian에서 토큰을 다시 입력해 주세요.") }
     }
@@ -384,6 +393,9 @@ func completions(_ items:[Feature]) -> [UUID:Date] {
 extension Workspace {
     func archive(_ id:UUID) {
         guard !locked, !archiving.contains(id), let i = items.firstIndex(where:{ $0.workID == id }), items[i].needsArchive else { return }
+        let config = ProjectConfig.load(items[i].project)
+        guard config.vaultFolder != nil else { items[i].vaultError = nil; save(); return }
+        if let notice = config.vaultNotice { items[i].vaultError = notice; save(); return }
         // 저장하는 동안 앱이 종료되면 다음 실행에서 이 문구와 "다시 저장"이 보입니다.
         archiving.insert(id); items[i].vaultError = "저장이 끝나기 전에 중단됐습니다."; save()
         Task { @MainActor in
@@ -392,6 +404,7 @@ extension Workspace {
                 saved = try await VaultClient.archive(began:{ story in
                     if let i = items.firstIndex(where:{ $0.workID == id }) { items[i].wrote(as:story); save() }
                 }) {   // 기다리는 동안 되돌리거나 삭제했으면 쓰지 않습니다.
+                    guard let story = items.first(where:{ $0.workID == id }), story.needsArchive, let folder = ProjectConfig.load(story.project).linkedFolder else { return nil }
                     return (story,folder)
                 }
             } catch { failure = error.localizedDescription }
@@ -428,6 +441,11 @@ struct VaultReferences: Codable, Equatable {
     var documents = [VaultDocument](), error:String?
     var notice:String? {
         if let error { return (documents.isEmpty ? "관련 문서를 참조하지 못했습니다. " : "관련 문서 일부를 찾거나 읽지 못했습니다. ") + error }
+    }
+    /// 이력에 남기는 내용
+    var record:String {
+        let list = documents.isEmpty ? nil : "관련 문서 \(documents.count)개 참조: " + documents.map(\.title).joined(separator:", ")
+        return [list,notice].compactMap { $0 }.joined(separator:" · ")
     }
     // 단계별로 찾을 내용. 요구사항 단계에서는 원문을, 그 뒤에는 정리한 요구사항과 API를 씁니다.
     static func topic(_ f:Feature,_ stage:Int) -> [String] {
@@ -562,7 +580,17 @@ extension [Feature] {
 }
 extension Workspace {
     // 관련 문서를 찾아 기록하고 프롬프트에 덧붙일 내용을 돌려줍니다. 연결하지 않았거나 폴더를 지정하지 않은 프로젝트에서는 요청하지 않습니다.
+    // split은 태스크를 나누는 스토리이다. 이때는 작업 번호가 없으므로 스토리의 이력에 남긴다.
+    func consult(_ story:Feature,stage:Int,split:UUID? = nil,report:@Sendable (String) async -> Void) async throws -> String {
         var found:(references:VaultReferences,text:String)?
+        let config = ProjectConfig.load(story.project), link = VaultLink.saved
+        if link != nil, let folder = config.vaultFolder {
+            if let notice = config.vaultNotice { found = (VaultReferences(error:notice),"") }
+            else {
+                await report("Obsidian에서 관련 문서를 찾고 있습니다.")
+                    guard VaultLink.saved == link else { throw VaultError.moved }
+                }
+            }
         }
     }
 }
@@ -570,12 +598,14 @@ struct ReferencedDocuments: View {
     let references:VaultReferences, project:String
     @State private var opened:VaultDocument?
     var body:some View {
+        let blocked = ProjectConfig.load(project).vaultNotice   // 다른 vault에서는 참조한 문서를 열 수 없다.
         VStack(alignment:.leading,spacing:10) {
             if !references.documents.isEmpty {
                 Text("참조한 문서").font(.headline)
                 LazyVGrid(columns:[GridItem(.adaptive(minimum:200,maximum:320),spacing:8,alignment:.leading)],alignment:.leading,spacing:8) {
                     ForEach(references.documents) { item in
                         Button { opened = item } label: { HStack(spacing:6) { Image(systemName:"doc.text").foregroundStyle(purple); Text(verbatim:item.title).lineLimit(1); Spacer(minLength:0) } }
+                            .buttonStyle(OrchButton(small:true)).textSelection(.disabled).disabled(blocked != nil).help(blocked ?? item.name)
                     }
                 }
             }
@@ -584,6 +614,7 @@ struct ReferencedDocuments: View {
                     .foregroundStyle(references.error == nil ? Color.secondary : amber)
             }
             Divider()
+        }.sheet(item:$opened) { item in DocumentSheet(item:item,folder:ProjectConfig.load(project).linkedFolder ?? "",vault:VaultLink.saved?.vault) { opened = nil } }
     }
 }
 
@@ -596,6 +627,7 @@ func folderLabel(_ folder:StoryFolder,_ count:String) -> some View {
 }
 // 프로젝트를 접으면 뷰가 사라지므로 불러온 목록은 Workspace에 둡니다. 저장하지는 않습니다.
 struct VaultList {
+    struct Source: Equatable { var link:VaultLink?, folder:String?, notice:String? }
     let source:Source
     var saves = 0   // 불러올 때까지 이 프로젝트의 스토리를 저장한 횟수
     var rows = [VaultDocument](), vault:String?, truncated = false, error = ""
@@ -612,6 +644,8 @@ struct RelatedDocuments: View {
     @State private var opened:VaultDocument?
     // 토큰만 다시 입력하면 주소가 그대로이므로, 실패한 목록은 따로 다시 불러옵니다.
     private func refresh() {
+        let config = ProjectConfig.load(project)
+        source = VaultList.Source(link:VaultLink.saved,folder:config.vaultFolder,notice:config.vaultNotice)
         if list?.error.isEmpty == false && VaultClient.ready { list = nil; tick += 1 }
     }
     var body:some View {
@@ -628,6 +662,7 @@ struct RelatedDocuments: View {
                     }
                 }
                 else if source.folder == nil { note("관련 문서로 사용할 폴더를 지정해 주세요."); action("폴더 지정",configure) }
+                else if let notice = source.notice { note(notice,amber); action("폴더 확인",configure) }
                 else if let current, !current.error.isEmpty { note(current.error,.red); action("다시 시도") { list = nil; tick += 1 } }
                 else if let current {
                     if current.rows.isEmpty { note("이 폴더에 문서가 없습니다.") }
@@ -646,6 +681,7 @@ struct RelatedDocuments: View {
     }
     // 조건이 바뀌면 이전 작업은 취소되고, 늦게 도착한 응답은 버립니다.
     private func load() async {
+        guard expanded, source.link != nil, source.notice == nil, let folder = source.folder else { return }
         // 프로젝트를 접었다가 다시 펼친 경우에는 그대로 둡니다. 토큰이 메모리에 없으면 키체인 확인 창이 반복될 수 있어, 처음 펼칠 때와 "다시 시도"에서만 조회합니다.
         if let list, list.source == source, !VaultClient.ready || (tick == 0 && list.saves == saves) { return }
         var next = VaultList(source:source,saves:saves)
@@ -700,6 +736,27 @@ struct DocumentSheet: View {
 }
 
 // MARK: 프로젝트 폴더 자동 생성
+extension ProjectConfig {
+    /// 관련 문서로 사용할 폴더를 정한다. 다른 vault에 연결하면 알 수 있도록 지금 연결한 vault의 이름을 함께 기록한다.
+    mutating func linkVault(_ folder:String?) { vaultFolder = folder; vaultName = folder == nil ? nil : VaultLink.saved?.title }
+    /// 폴더를 지정한 vault와 지금 연결한 vault의 이름. 같거나 알 수 없으면 nil이다.
+    var otherVault:(old:String,now:String)? {
+        guard vaultFolder != nil, let vaultName, let now = VaultLink.saved?.title, now != vaultName else { return nil }
+        return (vaultName,now)
+    }
+    /// 다른 vault에 같은 경로의 폴더가 있을 수 있으므로, 사용자가 확인하기 전에는 문서를 찾거나 저장하지 않는 이유
+    var vaultNotice:String? { otherVault.map { "관련 문서 폴더는 ‘\($0.old)’ vault에서 지정했고, 지금은 ‘\($0.now)’ vault에 연결되어 있습니다. 프로젝트 설정의 ‘관련 문서’에서 확인하기 전까지 문서를 찾거나 저장하지 않습니다." } }
+    /// 지금 연결한 vault에서 사용할 수 있는 폴더
+    var linkedFolder:String? { otherVault == nil ? vaultFolder : nil }
+    /// vault의 이름이 없는 예전 설정에 지금 연결한 vault의 이름을 채운다. 앱을 시작할 때와 연결을 바꾸기 직전에 부른다.
+    static func nameVaults() {
+        guard let now = VaultLink.saved?.title else { return }
+        for name in names {
+            var config = load(name)
+            if config.vaultFolder != nil && config.vaultName == nil { config.vaultName = now; config.save(name) }
+        }
+    }
+}
 /// 폴더를 지정하지 않은 프로젝트마다 상위 폴더 아래에 문서 폴더를 만들어 연결한다. 결과는 프로젝트의 설정에 바로 저장한다.
 @MainActor final class VaultFolders: ObservableObject {
     static let shared = VaultFolders()
@@ -733,6 +790,19 @@ struct DocumentSheet: View {
     }
     /// 다른 프로젝트에 지정한 폴더
     static func used(except project:String? = nil) -> [String] { ProjectConfig.names.filter { $0 != project }.compactMap { ProjectConfig.load($0).vaultFolder } }
+    /// 확인 창과 설정 화면에서 문서가 있는 폴더를 사용하기 전에 알리는 내용
+    static let sending = "사용하면 단계를 실행할 때 찾은 문서의 내용을 AI 서비스로 보냅니다."
+    /// parent 아래에 만든 프로젝트 폴더의 문서를 다른 프로젝트도 참조하면 그 사실을 돌려준다.
+    static func nested(_ parent:String) -> String? {
+        let key = VaultPath.key(parent)
+        let found = ProjectConfig.names.filter { name in
+            guard let folder = ProjectConfig.load(name).linkedFolder, !folder.isEmpty else { return false }
+            let own = VaultPath.key(folder); return key == own || key.hasPrefix(own + "/")
+        }
+        guard !found.isEmpty else { return nil }
+        let names = found.map { "‘\($0)’" }.joined(separator:", ")
+        return "\(names) 프로젝트의 관련 문서 폴더 안에 있습니다. 여기에 만든 프로젝트 폴더의 문서는 \(names)의 단계를 실행할 때도 찾아서 AI 서비스로 보냅니다."
+    }
     /// 프로젝트의 폴더를 만들 경로. 다른 프로젝트의 폴더와 겹치면 뒤에 번호를 붙인다.
     static func path(_ name:String,in parent:String,used:[String]) -> String {
         let base = (parent.isEmpty ? "" : parent + "/") + VaultPath.name(name); var path = base, number = 2
@@ -787,6 +857,7 @@ struct DocumentSheet: View {
     private func link(_ project:String,_ folder:String) {
         set(project,nil)
         guard Self.wanted(project) else { return }   // 삭제한 프로젝트의 설정을 되살리지 않는다.
+        var config = ProjectConfig.load(project); config.linkVault(folder); config.save(project)
         linked.send((project,folder)); for item in config.folders { store(item.path) }   // 이미 분석한 문서를 새 폴더에 저장한다.
     }
     /// 문서가 있는 폴더를 프로젝트에 연결한다.
@@ -813,8 +884,10 @@ struct DocumentSheet: View {
     }
 
     /// 확인 창의 문구. 물을 것이 없으면 nil이다.
+    var prompt:(title:String,message:String,confirm:String,cancel:String,keys:Bool)? {
         guard let asking else { return nil }
         switch states[asking] {
+        case .taken(let path,let count): return ("‘\(path)’ 폴더를 사용할까요?","이미 문서가 \(count)개 있는 폴더여서 ‘\(asking)’ 프로젝트에 연결하지 않았습니다. \(Self.sending)\n\n사용하지 않으면 프로젝트 설정의 ‘관련 문서’에서 다른 폴더를 선택할 수 있습니다.","이 폴더 사용","사용 안 함",false)
         case .failed(let reason): return ("관련 문서 폴더를 만들지 못했습니다.",reason + "\n\n프로젝트 설정은 저장했습니다.","다시 시도","닫기",true)
         case .working, nil: return nil
         }
@@ -824,12 +897,25 @@ struct DocumentSheet: View {
         var used = used()
         for project in projects { used.append(path(project,in:parent,used:used)) }
         let paths = used.suffix(projects.count), rest = paths.count - 10
+        return ("프로젝트 폴더 \(paths.count)개를 만들까요?","프로젝트마다 폴더를 만들어 관련 문서 폴더로 연결합니다.\n\n" + paths.prefix(10).joined(separator:"\n") + (rest > 0 ? "\n외 \(rest)개" : "") + "\n\n이미 문서가 있는 폴더는 연결하지 않고 알려 드립니다." + (nested(parent).map { "\n\n" + $0 } ?? ""))
     }
 }
 /// 프로젝트를 저장한 뒤 폴더를 연결하지 못했으면 이유를 알리고 어떻게 할지 묻는다.
 struct VaultFolderWatch: ViewModifier {
+    var sheets:@MainActor () -> Int = openSheets
     @ObservedObject private var vault = VaultFolders.shared
+    @State private var tick = 0
     func body(content:Content) -> some View {
+        let _ = tick
+        // 시트가 열려 있으면 확인 창은 시트 뒤에 가려지고, 시트의 버튼과 Esc까지 비활성이 된다.
+        let prompt = sheets() == 0 ? vault.prompt : nil
+        content.orchConfirm(prompt?.title ?? "",isPresented:Binding(get:{ prompt != nil },set:{ if !$0 { vault.dismiss() } }),message:prompt?.message ?? "",confirm:prompt?.confirm ?? "",cancel:prompt?.cancel,keys:prompt?.keys ?? true) { vault.accept() }
+            .task(id:vault.asking) {   // 시트가 닫혔는지 확인한다.
+                while vault.asking != nil {
+                    do { try await Task.sleep(for:.milliseconds(500)) } catch { return }
+                    tick += 1
+                }
+            }
     }
 }
 
@@ -847,7 +933,14 @@ struct VaultFolderSetting: View {
                     Image(systemName:"folder.fill").font(.title2).foregroundStyle(purple)
                     Text(verbatim:folder).lineLimit(2).truncationMode(.middle).help(folder)
                     Spacer(); Button("변경",action:browse).disabled(!linked)
+                    Button("지정 해제") { config.linkVault(nil); config.vaultOff = true }.buttonStyle(OrchButton(.danger))
                 }.padding(14).background(mist,in:RoundedRectangle(cornerRadius:12))
+                if let other = config.otherVault {
+                    HStack(spacing:12) {
+                        Text(verbatim:"‘\(other.old)’ vault에서 지정한 폴더입니다. 지금 연결한 ‘\(other.now)’ vault에서도 이 폴더를 사용하려면 ‘이 vault에서 사용’을 누른 뒤 저장해 주세요. 그 전에는 문서를 찾거나 저장하지 않습니다.").foregroundStyle(amber).fixedSize(horizontal:false,vertical:true)
+                        Spacer(minLength:0); Button("이 vault에서 사용") { config.linkVault(folder) }.buttonStyle(OrchButton(.primary)).fixedSize()
+                    }
+                }
                 Text("이 폴더와 하위 폴더의 문서만 관련 문서로 사용합니다.")
                 Text(verbatim:"스토리가 완료되면 설계 문서를 \(folder)/Orch 아래에 스토리별로 저장합니다.").fixedSize(horizontal:false,vertical:true)
                 Text(verbatim:"저장소를 분석한 문서는 \(folder)/저장소 분석 아래에 저장하고, 다시 분석하면 새 내용으로 덮어씁니다.").fixedSize(horizontal:false,vertical:true)
@@ -857,6 +950,7 @@ struct VaultFolderSetting: View {
                 case .working: box { ProgressView("폴더를 만드는 중").progressViewStyle(OrchSpinner()) }
                 case .taken(let found,let count):
                     box(found,"이미 문서가 \(count)개 있는 폴더여서 연결하지 않았습니다. 이 프로젝트의 폴더로 사용할까요?") {
+                        Button("이 폴더 사용") { config.linkVault(found) }.buttonStyle(OrchButton(.primary)); Button("다른 폴더 선택",action:browse)
                     }
                 case .failed(let reason):
                     box(path,"폴더를 만들지 못했습니다.",error:reason) { Button("다시 시도",action:retry).buttonStyle(OrchButton(.primary)); Button("다른 폴더 선택",action:browse) }
@@ -936,6 +1030,7 @@ struct VaultBrowser: View {
                 }
             }.id(target).background(mist,in:RoundedRectangle(cornerRadius:12))
             if truncated { Text("문서가 많아 일부 폴더만 표시합니다. 보이지 않는 폴더는 경로를 직접 입력해 주세요.").font(.callout).foregroundStyle(amber) }
+            if parent, let text = VaultFolders.nested(target) { Text(verbatim:text).font(.callout).foregroundStyle(amber).fixedSize(horizontal:false,vertical:true) }
             HStack {
                 Text(!target.isEmpty ? "지금 열린 폴더를 선택합니다." : parent ? "vault의 최상위를 선택합니다." : "문서가 있는 폴더를 열어 주세요.")
                 Spacer(); Button("취소",action:cancel).keyboardShortcut(.cancelAction)
@@ -953,6 +1048,7 @@ struct VaultBrowser: View {
 // MARK: 앱 설정
 struct ObsidianSettings: View {
     let confirm:(_ title:String,_ message:String,_ button:String,_ role:OrchButton.Kind,_ action:@escaping () -> Void) -> Void   // 확인 창은 설정 화면 전체를 덮도록 바깥에서 띄웁니다.
+    let locked:Bool
     @ObservedObject private var vault = VaultFolders.shared
     @State private var browsing = false
     @State private var link = VaultLink.saved
@@ -1017,6 +1113,7 @@ struct ObsidianSettings: View {
                 ForEach(Set(failed.map(\.reason)).sorted(),id:\.self) { Text(verbatim:$0).foregroundStyle(.red).fixedSize(horizontal:false,vertical:true) }
                 ForEach(wanted,id:\.self) { name in
                     if case .taken(let path,let count) = vault.states[name] {
+                        row("‘\(path)’에 이미 문서가 \(count)개 있어 ‘\(name)’ 프로젝트에 연결하지 않았습니다. " + VaultFolders.sending) { Button("이 폴더 사용") { vault.use(name) } }
                     }
                 }
                 if !missing.isEmpty {
@@ -1024,6 +1121,7 @@ struct ObsidianSettings: View {
                         if failed.isEmpty { Button("폴더 만들기") { propose(missing,in:parent) { vault.make(missing) } } } else { Button("다시 시도") { vault.make(failed.map(\.name)) } }
                     }
                 }
+                let key = VaultPath.key(parent) + "/", names = ProjectConfig.names.filter { ProjectConfig.load($0).linkedFolder.map { parent.isEmpty || VaultPath.key($0).hasPrefix(key) } == true }.joined(separator:", ")
                 if !names.isEmpty { Text(verbatim:"연결한 프로젝트: " + names).font(.callout).lineLimit(2).help(names) }
             } else { Button("폴더 선택") { browsing = true }.buttonStyle(OrchButton(.primary)) }
         }.frame(maxWidth:.infinity,alignment:.leading).buttonStyle(OrchButton())
@@ -1041,6 +1139,7 @@ struct ObsidianSettings: View {
     }
     private func disconnect() {
         Self.turn = UUID()
+        do { try Login.remove(origin:VaultLink.origin); VaultClient.login = nil; VaultLink.change(to:nil,locked:locked); token = ""; failure = nil }
         catch { failure = VaultError(.other,error.localizedDescription) }
     }
     private func info(_ label:String,_ value:String) -> some View {
@@ -1060,6 +1159,7 @@ struct ObsidianSettings: View {
                     let login = Login(username:address,password:token)
                     try login.save(origin:VaultLink.origin); VaultClient.login = login
                 }
+                VaultLink.change(to:found,locked:locked); self.token = ""
             } catch { failure = error as? VaultError ?? VaultError(.other,error.localizedDescription) }
             checking = false
         }
@@ -1699,6 +1799,73 @@ final class MockVault: @unchecked Sendable {
         clear(); reset(); mock.with { $0.delay = { tool,_ in tool == "search_vault" ? 0.2 : 0 } }; defer { VaultLink.parent = nil }
         many.make(group); try await wait("요청하지 않음") { !mock.calls("search_vault").isEmpty }; many.move(to:"",making:[group[3]]); precondition(many.states == [group[3]:.working]); try await settle(many)
         precondition(group.map(folder) == [nil,nil,nil,"C \(id)"] && made() == ["C \(id)"] && many.states.isEmpty,"\(group.map(folder)) \(made())")
+        // 폴더를 지정한 vault의 이름을 기록한다. 다른 vault에 연결하면 확인하기 전까지 문서를 찾거나 저장하지 않는다.
+        func use(_ vault:String) throws {
+            UserDefaults.standard.register(defaults:[VaultLink.key:try JSONEncoder().encode(VaultLink(server:mock.url,name:"Obsidian - " + vault,version:""))]); VaultClient.login = Login(username:mock.url,password:mock.token)
+        }
+        clear(); reset(); try use("A")
+        let moved = name("vault 이동"), repo = "/w/moved-\(id)", noteFile = "docs/저장소 분석/moved-\(id).md"
+        var linked = ProjectConfig(path:repo,build:"make",document:"# 하는 일",analyzedCommit:"c1",analyzedAt:Date(timeIntervalSince1970:1)); linked.linkVault("docs"); linked.save(moved)
+        precondition(ProjectConfig.load(moved).vaultName == "A" && ProjectConfig.load(moved).linkedFolder == "docs" && ProjectConfig.load(moved).vaultNotice == nil)
+        var work = Feature.samples[0]; work.project = moved; work.title = "주간 예보"; work.workID = UUID()
+        mock.with { $0.files = ["docs/주간 예보 정책.md":"주간 예보 정책 본문"] }
+        func ask() async throws -> String { mock.with { $0.log = [] }; return try await Workspace(items:[work],unread:["저장 복원 실패"]).consult(work,stage:0) { _ in } }
+        let queue = AnalysisQueue(publish:{ try await VaultClient.saved(quiet:true).store($0,repository:$1,in:$2) }) { _,_,_ in RepositoryAnalysis() }
+        try use("B")
+        let other = try await ask(), blocked = ProjectConfig.load(moved)
+        precondition(other.isEmpty && mock.with { $0.log }.isEmpty && blocked.linkedFolder == nil && blocked.vaultNotice?.contains("‘A’ vault에서 지정했고, 지금은 ‘B’ vault") == true,"\(other) \(mock.with { $0.log })")
+        precondition(queue.storable(repo)); queue.store(repo); try await wait("저장하지 않은 이유가 없음") { queue.vaultErrors[repo] == blocked.vaultNotice }; precondition(mock.with { $0.log }.isEmpty && !queue.stored.contains(repo))
+        try use("A"); let back = try await ask(); precondition(back.contains("주간 예보 정책 본문") && ProjectConfig.load(moved).linkedFolder == "docs")
+        try use("B"); try await save(moved,as:moved,draft(moved) { $0.linkVault("docs") })
+        precondition(ProjectConfig.load(moved).vaultName == "B"); try await wait("확인한 뒤에 분석 문서를 저장하지 않음") { mock.with { $0.files[noteFile] } == repositoryMarker + "# 하는 일" }
+        let confirmed = try await ask(); precondition(confirmed.contains("주간 예보 정책 본문"))
+
+        // 요청을 기다리는 동안 vault가 바뀌면 요청하지 않는다.
+        let next = try JSONEncoder().encode(VaultLink(server:mock.url,name:"Obsidian - A",version:""))   // 지금은 B에 연결되어 있다.
+        mock.with { $0.log = [] }
+        let switched = try await Workspace(items:[work],unread:["저장 복원 실패"]).consult(work,stage:0) { _ in UserDefaults.standard.register(defaults:[VaultLink.key:next]) }
+        precondition(switched.isEmpty && mock.with { $0.log }.isEmpty,"바꾼 vault에 요청했습니다: \(mock.with { $0.log })")
+        let pair = [name("같은 저장소 1"),name("같은 저장소 2")], shared2 = "/w/shared-\(id)"
+        for project in pair { var config = ProjectConfig(path:shared2,document:"문서"); config.linkVault("docs"); config.save(project) }
+        var published = 0
+        let switching = AnalysisQueue(publish:{ _,_,_ in published += 1; try use("B") }) { _,_,_ in RepositoryAnalysis() }
+        switching.store(shared2); try await wait("바뀐 vault에 저장한 이유가 없음") { switching.vaultErrors[shared2] == VaultError.moved.message }; precondition(published == 1 && !switching.stored.contains(shared2),"\(published)")
+        try use("A"); VaultClient.login = nil
+        let other2 = try JSONEncoder().encode(VaultLink(server:mock.url,name:"Obsidian - B",version:""))
+        var refusal:Error?
+        do { _ = try await VaultClient.saved(load:{ [url = mock.url,token = mock.token] in UserDefaults.standard.register(defaults:[VaultLink.key:other2]); return Login(username:url,password:token) }) } catch { refusal = error }
+        precondition(refusal as? VaultError == .moved && VaultClient.login == nil,"\(String(describing:refusal))")
+        try use("B")
+
+        // vault의 이름이 없는 예전 설정은 그대로 쓰고, 앱을 시작할 때와 연결을 바꾸기 직전에 지금 연결한 vault의 이름을 채운다.
+        let legacy = name("예전 설정"), bare = name("폴더 없음"); ProjectConfig(vaultFolder:"docs").save(legacy); ProjectConfig(build:"make").save(bare)
+        precondition(ProjectConfig.load(legacy).linkedFolder == "docs" && ProjectConfig.load(legacy).vaultNotice == nil)
+        let stale = ProjectConfig.load(legacy); try use("A"); ProjectConfig.nameVaults()
+        precondition(ProjectConfig.load(legacy).vaultName == "A" && ProjectConfig.load(bare).vaultName == nil && ProjectConfig.load(moved).vaultName == "B")
+        try await save(legacy,as:legacy,stale); precondition(ProjectConfig.load(legacy).vaultName == "A","설정 화면이 열려 있는 동안 채운 이름을 지웠습니다.")
+        let late = name("잠긴 상태"); ProjectConfig(vaultFolder:"docs").save(late)
+        VaultLink.change(to:nil,locked:true); precondition(ProjectConfig.load(late).vaultName == nil)
+        VaultLink.change(to:nil,locked:false); precondition(ProjectConfig.load(late).vaultName == "A")
+        // 이름은 첫 폴더에만 둔다. 예전 설정도 읽을 수 있다.
+        var two = ProjectConfig(path:"/w/a"); two.add(["/w/b"]); two.linkVault("docs")
+        precondition(two.vaultName == "A" && two.more?.map(\.vaultName) == [nil] && two.folder("/w/b").vaultName == "A" && old.vaultName == nil)
+
+        // 다른 프로젝트의 폴더 안쪽에 만들면 그 프로젝트도 문서를 참조한다는 사실을 알린다.
+        let outer = name("상위 A"), near = name("상위 B"), nest = "nest \(id)"
+        ProjectConfig(vaultFolder:nest + "/Work").save(outer); ProjectConfig(vaultFolder:nest + "/work-old").save(near)
+        for parent in [nest + "/work",nest + "/Work/하위"] { let text = VaultFolders.nested(parent); precondition(text?.contains("‘\(outer)’") == true && text?.contains(near) == false,"\(parent) \(text ?? "")") }
+        precondition([nest,nest + "/work-older",""].allSatisfy { VaultFolders.nested($0) == nil })
+        precondition(VaultFolders.proposal(["x"],in:nest + "/work").message.hasSuffix("\n\n" + VaultFolders.nested(nest + "/work")!) && VaultFolders.proposal(["x"],in:nest).message.hasSuffix("알려 드립니다."))
+
+        // 확인 창은 시트가 열려 있는 동안 띄우지 않는다. 문서가 있는 폴더를 묻는 창은 Return과 Esc로 답하지 않는다.
+        try connect(mock.url); try await Task.sleep(for:.milliseconds(100))   // 앞에서 보낸 연결 변경 알림이 처리된 뒤에 시작한다.
+        let waiting = name("시트"); reset([VaultFolders.path(waiting,in:VaultLink.parent ?? "",used:[]) + "/a.md"]); try await save("",as:waiting,ProjectConfig())
+        precondition(shared.asking == waiting && shared.prompt?.keys == false,"\(shared.states)")
+        let base = Color.white.frame(width:600,height:400)
+        func drawn(_ content:some View) -> Data? { ImageRenderer(content:content).nsImage?.tiffRepresentation }
+        let plain = drawn(base), hidden = drawn(base.modifier(VaultFolderWatch(sheets:{ 1 }))), shown = drawn(base.modifier(VaultFolderWatch(sheets:{ 0 })))
+        precondition(plain != nil && hidden == plain && shown != plain); shared.dismiss()
+        print("다른 vault의 폴더 확인, 예전 설정의 vault 이름, 상위 폴더 안내, 시트 뒤의 확인 창 확인 완료")
         print("프로젝트 폴더 자동 생성: 경로와 번호, 저장, 같은 이름의 폴더, 지정 해제, 연결 실패, 여러 프로젝트, 도구 없음, 읽을 수 없는 응답, 문서를 불러오는 중인 vault, 만드는 동안의 변경, vault 변경 확인 완료")
     }
 }

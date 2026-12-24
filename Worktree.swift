@@ -16,6 +16,8 @@ struct ProjectConfig: Codable {
     /// 요구사항 에이전트가 저장소를 분석해서 작성한 Markdown 문서와 분석한 커밋, 날짜. 사용자의 저장소에는 파일을 만들지 않는다.
     var document: String?, analyzedCommit: String?, analyzedAt: Date?
     var vaultFolder: String?   // 관련 문서로 사용할 Obsidian 폴더. 프로젝트 단위이므로 첫 폴더에만 둔다.
+    var vaultName: String?     // 폴더를 지정할 때 연결되어 있던 vault의 이름. 값이 없으면 vault를 확인하지 않고 사용한다.
+    // 아래의 다섯 값도 vaultFolder처럼 첫 폴더에만 둔다.
     var vaultOff: Bool?        // 사용자가 관련 문서 폴더의 지정을 해제했거나 만들지 않기로 했으면 true이다. 저장해도 폴더를 자동으로 만들지 않는다. false는 설정 화면에서 고치는 값에만 있고, 자동으로 만들기를 골랐다는 뜻이다.
     var parent: String?        // 저장소를 모아 둔 상위 폴더. 바로 아래의 저장소를 모두 연결하고, 나중에 추가한 저장소도 포함한다.
     var excluded: [String]?    // 상위 폴더의 저장소 가운데 제외한 것의 경로
@@ -41,6 +43,7 @@ struct ProjectConfig: Codable {
         }
     }
     /// 프로젝트 단위의 값을 source와 같게 한다.
+    private mutating func share(_ source:Self) { vaultFolder = source.vaultFolder; vaultName = source.vaultName; vaultOff = source.vaultOff; parent = source.parent; excluded = source.excluded; added = source.added }
     /// 폴더를 연결한다. 이미 연결된 폴더의 설정은 바꾸지 않는다. automatic은 사용자가 직접 고르지 않고 상위 폴더에서 찾은 저장소인지를 나타낸다.
     mutating func add(_ paths:[String],automatic:Bool = false) {
         let paths = paths.filter { !$0.isEmpty }
@@ -2114,9 +2117,14 @@ enum Worktree {
         refused = true; queue.add([all[0]],renew:true); await wait { gates[all[0]] != nil }; finish(all[0],analyzed("make all",document:"다음 문서")); await wait { queue.running.isEmpty && !queue.vaultErrors.isEmpty }
         saved = ProjectConfig.load(project); precondition(saved.document == "다음 문서" && queue.vaultErrors == [all[0]:"저장 실패"] && queue.state(all[0]) == .idle)
         refused = false; queue.store(all[0]); await wait { queue.vaultErrors.isEmpty }; precondition(published.last == ["다음 문서","a","docs"])
+        // 앱을 다시 실행하면 저장하지 못한 이유는 사라지지만, 문서와 폴더가 있으면 다시 저장할 수 있다
+        let restarted = AnalysisQueue(publish:{ published.append([$0,$1,$2]) }) { _,_,_ in RepositoryAnalysis() }
+        precondition(restarted.vaultErrors.isEmpty && restarted.storable(all[0]) && !restarted.storable(all[3])); restarted.store(all[0]); await wait { restarted.stored.contains(all[0]) }
+        precondition(published.removeLast() == ["다음 문서","a","docs"])
         // 한 프로젝트에 이름이 같은 저장소가 있으면 상위 폴더의 이름을 붙인다
         saved.add(["/other/A"]); saved.save(project); queue.store(all[0]); await wait { published.count == 3 }; precondition(published.last == ["다음 문서","a (queue)","docs"],"\(published)")
         // Obsidian 폴더의 지정을 해제하면 저장하지 못한 이유도 지운다
+        refused = true; queue.store(all[0]); await wait { !queue.vaultErrors.isEmpty }; saved.vaultFolder = nil; saved.save(project); queue.store(all[0]); precondition(!queue.storable(all[0]) && queue.vaultErrors.isEmpty && published.count == 3,"지정을 해제한 폴더의 오류가 남아 있습니다: \(queue.vaultErrors)")
         // 프로젝트를 저장하기 전에도 함께 연결한 저장소와 이번 실행에서 확인한 기술을 알려 준다
         let pair = ["/new/x","/new/y"], draft = pair.map { ProjectConfig(path:$0) }; queue.add(pair,with:draft); await wait { gates[pair[0]] != nil }; finish(pair[0],analyzed("","","","Go · Gin")); await wait { gates[pair[1]] != nil }; finish(pair[1],analyzed("")); await wait { queue.running.isEmpty }
         precondition(asked[pair[0]] == ["y:"] && asked[pair[1]] == ["x:Go · Gin"],"\(asked)")

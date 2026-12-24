@@ -248,6 +248,7 @@ private struct OrchMenuRow: View {
 private struct OrchConfirm: ViewModifier {
     let title:String
     @Binding var isPresented:Bool
+    let message, confirm:String, cancel:String?, role:OrchButton.Kind, keys:Bool, action:() -> Void
     func body(content:Content) -> some View {
         content.disabled(isPresented).overlay {
             if isPresented {
@@ -258,6 +259,8 @@ private struct OrchConfirm: ViewModifier {
                         if !message.isEmpty { Text(message).lineSpacing(4).fixedSize(horizontal:false,vertical:true) }
                         HStack(spacing:10) {
                             Spacer()
+                            if let cancel { Button(cancel) { isPresented = false }.buttonStyle(OrchButton()).keyboardShortcut(keys ? .cancelAction : nil) }
+                            if role == .danger || !keys { Button(confirm) { action(); isPresented = false }.buttonStyle(OrchButton(role)) }
                             else { Button(confirm) { action(); isPresented = false }.buttonStyle(OrchButton(role)).keyboardShortcut(.defaultAction) }
                         }
                     }.padding(28).frame(width:460).foregroundStyle(ink)
@@ -269,6 +272,9 @@ private struct OrchConfirm: ViewModifier {
     }
 }
 extension View {
+    /// keys는 Return 키로 확인하고 Esc 키로 취소할 수 있는지를 나타낸다. 작업이 끝난 뒤에 갑자기 나타나는 확인 창에서는 입력하던 키가 선택으로 처리되지 않게 끈다.
+    func orchConfirm(_ title:String,isPresented:Binding<Bool>,message:String = "",confirm:String = "확인",cancel:String? = "취소",role:OrchButton.Kind = .primary,keys:Bool = true,action:@escaping () -> Void = {}) -> some View {
+        modifier(OrchConfirm(title:title,isPresented:isPresented,message:message,confirm:confirm,cancel:cancel,role:role,keys:keys,action:action))
     }
 }
 #if !CHECK
@@ -448,6 +454,7 @@ struct Workspace: View {
                 items[i].restoreProgress()
                 items[i].recoverTestFiles(); items[i].restoreProgress()
             }
+            if !locked { ProjectConfig.nameVaults(); resume() }
             save()
             if let notice = unread.first { modal = notice }
             focus(index)

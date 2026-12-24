@@ -156,6 +156,9 @@ struct MissedNotices {
 }
 
 enum NoticeAccess { case unknown, undecided, off, silent, on }
+/// 시트가 열려 있는 창의 수. modal을 쓰지 않는 시트도 센다.
+@MainActor func openSheets() -> Int { NSApplication.shared.windows.count { $0.attachedSheet != nil } }
+
 @MainActor final class Notifier: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     static let shared = Notifier()
     // 번들이 없는 검사 프로그램에서 current()를 부르면 프로그램이 종료된다.
@@ -296,6 +299,7 @@ extension Workspace {
         // 그 밖의 창은 입력 중일 수 있으므로 닫힐 때까지 기다린다.
         guard ["","변경 내역","버전 비교","실행 기록","설계와 테스트 비교","검증 요약","달라진 API"].contains(modal) else { return }
         // 문서 내보내기 창은 modal을 쓰지 않는다. 열려 있을 때 이동하면 다른 스토리의 문서를 저장하게 된다. 읽기 전용 창 위에 열린 경우도 기다린다.
+        guard openSheets() <= (modal.isEmpty ? 0 : 1) else { return }
         notifier.opened = nil; modal = ""
         // 이미 답했거나 끝난 요청이면 아래에서 그 스토리의 화면을 연다.
         if target.kind == .command, commandRequests(target.story).contains(where:{ $0.id == target.request }) { showAgents = true; session = target.story; notifier.selectedRequest = target.request; return }

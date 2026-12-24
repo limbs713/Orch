@@ -632,6 +632,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         try await checkAsking(); print("명령 승인 요청의 상태와 답, 항상 허용의 저장과 삭제, 알림을 눌렀을 때의 화면 확인 완료")
         try checkEditing(); print("확인 창과 자동 승인, 다시 나누기와 태스크 추가의 조건, 질문 목록, 상대 태스크에 요청하는 API 확인 완료")
         checkRemoval(); print("삭제할 수 있는 조건과 삭제한 뒤의 화면, 확인 문구 확인 완료")
+        try await checkVaultRecord(); print("태스크를 나눌 때 참조한 관련 문서의 이력 확인 완료")
         try checkUnits(); print("태스크를 부르는 말과 승인 단계 설정 확인 완료")
         checkComplete(); print("직접 완료의 확인 창과 스토리의 완료 폴더 확인 완료")
     }
@@ -1572,6 +1573,21 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         for _ in 0..<2000 where queue.busy { try await Task.sleep(for:.milliseconds(1)) }
         idle.checkNotices(); precondition(!queue.busy && notifier.activity == nil)
     }
+    /// 태스크를 나눌 때 AI로 보낸 관련 문서를 스토리의 이력에 남긴다. 모의 vault만 사용한다.
+    @MainActor static func checkVaultRecord() async throws {
+        let mock = try MockVault(), project = UUID().uuidString
+        defer { mock.stop(); ProjectConfig.remove(project); VaultClient.login = nil; UserDefaults.standard.register(defaults:[VaultLink.key:Data()]) }
+        func use(_ vault:String) throws { UserDefaults.standard.register(defaults:[VaultLink.key:try JSONEncoder().encode(VaultLink(server:mock.url,name:"Obsidian - " + vault,version:""))]) }
+        try use("A"); VaultClient.login = Login(username:mock.url,password:mock.token)
+        var config = ProjectConfig(path:"/w/backend"); config.linkVault("docs"); config.save(project)
+        var own = story(); own.project = project
+        let w = live([],[own]), request = Feature(project:project,title:"희망 도서 정책",spec:"",endpoint:"",expected:"")
+        func split() async throws -> (text:String,record:String) { let text = try await w.consult(request,stage:0,split:own.id) { _ in }; return (text,w.stories[own.id]?.history.last ?? "") }
+        mock.with { $0.files = ["docs/희망 도서 정책.md":"희망 도서 정책 본문"] }
+        mock.with { $0.failing = { _,_ in "읽기 오류" } }
+        let failed = try await split(); precondition(failed.text.isEmpty && failed.record.hasPrefix("태스크 나누기 · 관련 문서를 참조하지 못했습니다. ") && failed.record.contains("읽기 오류"),failed.record)
+        try use("B"); mock.with { $0.failing = { _,_ in nil }; $0.log = [] }
+        let other = try await split(); precondition(other.text.isEmpty && mock.with { $0.log }.isEmpty && other.record.contains("‘A’ vault에서 지정"),other.record)
     }
     @MainActor static func checkEditing() throws {
         let a = story(), empty = story(), one = piece(a.id,"backend"), two = piece(a.id,"frontend",uses:[one]), s = one.workID!, u = two.workID!

@@ -1069,6 +1069,7 @@ extension Workspace {
     @ViewBuilder var reviewStatus: some View {
         if f.step < 7 { Text("테스트가 끝나면 리뷰를 시작합니다.") }
         else if let id = f.workID, f.workPath != nil, connected {
+            ReviewPanel(story:f,id:id,store:reviews,configure:{ show("설정",page:"저장소 연동") },check:{ if reviews.boards[id]?.error != nil { RepositorySecrets.reset() }; await runReviews(id) },folder:f.completedAt == nil ? nil : ProjectConfig.load(f.project).linkedFolder)
                 // 설정을 닫거나 merge 확인이 끝나면 바뀐 내용이 있는지 확인한다. 화면을 벗어나도 확인은 계속한다.
                 .task(id:[id.uuidString,"\(f.mergeCheck?.date.timeIntervalSince1970 ?? 0)",modal]) { if modal.isEmpty { checkReviews(id) } }.id(id)
         } else { Text(f.detachedNotice ?? "연결된 저장소와 작업 폴더가 없어 확인할 리뷰가 없습니다. 프로젝트 설정에서 소스 폴더를 연결해 주세요.") }

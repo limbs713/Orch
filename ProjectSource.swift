@@ -216,7 +216,12 @@ struct ProjectSource: View {
             else if let reason = state.reason { Text(verbatim:reason).foregroundStyle(state == .stopped ? ink : .red).fixedSize(horizontal:false,vertical:true) }
             else if item.document == nil { Text("저장소를 분석하면 폴더 구조와 하는 일을 정리한 문서를 여기에 표시합니다.") }
             if !state.isPending && item.outdated(heads[path]) { Text("분석한 뒤에 커밋이 생겼습니다.").bold().foregroundStyle(amber) }
+            let error = queue.vaultErrors[path], saved = queue.stored.contains(path) && config.vaultNotice == nil
+            if error != nil || !state.isPending && VaultLink.saved != nil && queue.storable(path) {
                 HStack(alignment:.top) {
+                    if let error { Text(verbatim:"Obsidian에 저장하지 못했습니다. " + error).foregroundStyle(.red).fixedSize(horizontal:false,vertical:true); Spacer() }
+                    else if saved { Text("분석 문서를 Obsidian에 저장했습니다."); Spacer() }
+                    Button(error != nil || saved ? "다시 저장" : "Obsidian에 저장") { queue.store(path) }.fixedSize()
                 }
             }
             if let text = item.document {
@@ -380,12 +385,14 @@ extension Workspace {
         // 화면에서 폴더를 정하지 않았으면, 화면이 열려 있는 동안 자동으로 연결했거나 확인 창에서 사용하지 않기로 한 결과를 유지한다.
         if config.vaultFolder == nil && config.vaultOff == nil { config.vaultFolder = saved.vaultFolder; config.vaultOff = saved.vaultOff }
         if config.vaultOff == false { config.vaultOff = nil }
+        if config.vaultFolder == saved.vaultFolder && config.vaultName == nil { config.vaultName = saved.vaultName }   // 화면이 열려 있는 동안 채운 이름을 지우지 않는다.
         if !old.isEmpty { items.moveProject(old,to:name,folder:saved.path,next:config.path,before:saved.folders.map(\.path),after:config.folders.map(\.path)) }
         config.save(name)
         if !old.isEmpty && name != old {
         }
         settingsProject = name; save(); reconnect(name); modal = ""; AnalysisQueue.shared.prune()
         // 프로젝트를 저장하기 전에 분석이 끝났거나 Obsidian 폴더를 바꾸었으면 아직 저장하지 않은 문서가 있다.
+        for item in config.folders where config.linkedFolder != saved.linkedFolder || item.analyzedAt != saved.folder(item.path).analyzedAt { AnalysisQueue.shared.store(item.path) }
         VaultFolders.shared.make([name],ask:true)
     }
     /// 상위 폴더를 지정한 프로젝트의 저장소 목록을 디스크와 맞춘다. 새로 추가한 저장소는 분석 대기열에 넣고 경로를 돌려준다.
@@ -441,6 +448,8 @@ extension Workspace {
     let results = PassthroughSubject<(path:String,value:RepositoryAnalysis,renew:Bool),Never>()
     /// 문서를 Obsidian에 저장하지 못한 이유
     @Published private(set) var vaultErrors = [String:String]()
+    /// 이번 실행에서 문서를 Obsidian에 저장한 저장소
+    @Published private(set) var stored = Set<String>()
     var busy:Bool { !running.isEmpty || !waiting.isEmpty }
     /// 끝나지 않은 분석. 중지한 분석도 에이전트가 끝날 때까지 남아 있다.
     private var tasks = [String:Task<Void,Never>]()
@@ -450,7 +459,9 @@ extension Workspace {
     private var groups = [String:[ProjectConfig]](), summaries = [String:String]()
     /// 저장소 하나를 분석하는 함수. 세 번째 인자로 시작한 작업을 대기열에 알린다.
     typealias Analyze = (String,[ProjectDefaults.Neighbor],@escaping @MainActor (AnalysisJob) -> Void) async throws -> RepositoryAnalysis
+    private let limit:Int, analyze:Analyze, publish:@MainActor (_ text:String,_ name:String,_ folder:String) async throws -> Void
     /// limit은 함께 분석하는 저장소의 수이다. 저장소가 수십 개인 상위 폴더도 연결할 수 있어서 제한한다.
+    init(limit:Int = 8,publish:@escaping @MainActor (String,String,String) async throws -> Void = { _,_,_ in },_ analyze:@escaping Analyze) { self.limit = limit; self.publish = publish; self.analyze = analyze }
 
     func state(_ path:String) -> State { running.contains(path) ? .running : waiting.contains(path) ? .waiting : ended[path] ?? .idle }
     /// group은 같은 프로젝트에 연결한 저장소이다. renew는 사용자가 직접 분석하게 했는지이고, 자동으로 분석할 때는 이미 찾은 명령을 바꾸지 않는다.
@@ -503,10 +514,29 @@ extension Workspace {
     }
     /// 저장된 문서를 프로젝트에 지정한 Obsidian 폴더에 쓴다. 실패해도 분석 결과는 그대로 둔다.
     func store(_ path:String) {
+        let notes = notes(path), link = VaultLink.saved
+        guard !notes.isEmpty else { vaultErrors[path] = nil; return }   // Obsidian 폴더의 지정을 해제했으면 이전 오류도 지운다.
+        stored.remove(path)
+        Task {
+            do {
+                for note in notes where note.reason == nil {
+                    guard VaultLink.saved == link else { throw VaultError.moved }
+                    try await publish(note.text,note.name,note.folder)
+                }
+                vaultErrors[path] = notes.compactMap(\.reason).first
+                if vaultErrors[path] == nil { stored.insert(path) }
+            } catch { vaultErrors[path] = error.localizedDescription }
+        }
+    }
+    func storable(_ path:String) -> Bool { !notes(path).isEmpty }
+    /// 저장할 문서. reason은 그 폴더에 저장하지 않는 이유이다.
+    private func notes(_ path:String) -> [(text:String,name:String,folder:String,reason:String?)] {
+        ProjectConfig.names.compactMap { project -> (text:String,name:String,folder:String,reason:String?)? in
             let config = ProjectConfig.load(project), item = config.folder(path), name = (path as NSString).lastPathComponent
             guard item.path == path, let text = item.document, let folder = config.vaultFolder else { return nil }
             // 이름이 같은 저장소가 있으면 상위 폴더의 이름으로 구분한다.
             let shared = config.folders.contains { $0.path != path && VaultPath.key(($0.path as NSString).lastPathComponent) == VaultPath.key(name) }
+            return (text,shared ? "\(name) (\(((path as NSString).deletingLastPathComponent as NSString).lastPathComponent))" : name,folder,config.vaultNotice)
         }
     }
     private func save(_ path:String,_ value:RepositoryAnalysis,_ renew:Bool) {
@@ -704,6 +734,7 @@ private struct ProjectEditor<Settings:View>: View {
             if browse {
                 FolderBrowser(path:config.parent.map { ($0 as NSString).deletingLastPathComponent } ?? (config.path as NSString).deletingLastPathComponent,connected:Set(paths),parent:config.parent,cancel:{ browse = false },select:connect)
             } else if browseVault {
+                VaultBrowser(path:config.vaultFolder ?? VaultLink.parent ?? "",cancel:{ browseVault = false }) { config.linkVault($0); config.vaultOff = nil; browseVault = false }
             } else if confirm {
                 VStack(alignment:.leading,spacing:20) {
                     Text("‘\(original)’ 프로젝트를 삭제할까요?").font(.title2.bold())
@@ -717,6 +748,7 @@ private struct ProjectEditor<Settings:View>: View {
             .background { RoundedRectangle(cornerRadius:20).fill(.white).shadow(color:ink.opacity(0.16),radius:28,y:12) }
             .task { await rescan() }
             .onReceive(queue.results) { path,value,renew in var item = config.folder(path); item.apply(value,renew:renew); if item.path == path { config.set(item) } }
+            .onReceive(vault.linked) { project,folder in if project == original && config.vaultFolder == nil && config.vaultOff != true { config.linkVault(folder) } }
             .onReceive(vault.$states) { _ in if config.vaultFolder == nil && config.vaultOff == nil { config.vaultOff = ProjectConfig.load(original).vaultOff } }   // 확인 창에서 사용하지 않기로 한 결과
             .sheet(isPresented:$showSettings) { appSettings { showSettings = false }.buttonStyle(OrchButton()) }
     }
