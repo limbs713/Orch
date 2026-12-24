@@ -178,4 +178,7 @@ extension Feature {
         if target < 3 { invalidate(after:target) }
         if target >= 4 { if !keep { testFiles?[target] = [] }; analysisError = nil }
     }
+    var reviewing: Bool { step == 7 && completedAt == nil }
+        repairReason = nil
+    }
 }

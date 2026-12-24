@@ -617,6 +617,7 @@ struct Workspace: View {
             }
             if modal == "수정 요청" {
                 Text("수정할 내용을 담당 에이전트에게 전달합니다."); OrchInput(hint:"어떤 부분을 어떻게 바꾸면 좋을지 적어 주세요.",text:$note,axis:.vertical,lineLimit:3...6)
+                    .lineSpacing(3).fixedSize(horizontal:false,vertical:true)
             } else if modal == "요구사항 추가" {
                 Text("추가 요청만 분석해 변경 내용을 보여 줍니다. 확인 전에는 기존 요구사항과 진행 상태가 바뀌지 않습니다.")
                 if Analyst.current(0) == nil { Text("요구사항 담당 에이전트를 먼저 설정해 주세요.").foregroundStyle(amber) }
@@ -629,6 +630,9 @@ struct Workspace: View {
             }
         }.padding(26).frame(width:modal == "설계와 테스트 비교" ? 920 : 470).controlSize(.large).buttonStyle(OrchButton())
     }
+    /// 작업 폴더가 없으면 구현 단계에서 다시 만들지 못해 막히고 테스트 결과만 지워진다.
+    var reworkBlock: String? {
+    }
     var invalid: Bool {
         return fields.contains { $0.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty } || (modal == "요구사항 추가" && (locked || Analyst.current(0) == nil || tasks[f.workID] != nil || jobs[f.workID] != nil))
     }
@@ -636,6 +640,7 @@ struct Workspace: View {
         switch modal {
         case "실패 원인":
             if target < 4 { startAnalysis(index) }
+            startAnalysis(index)
             startAnalysis(index)
         case "요구사항 추가":
             // Keep the request only when the analysis job can start; startAnalysis drops it if no agent is set.

@@ -1604,6 +1604,12 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         }
         precondition(live(peers,stories,jobs:[b,ui],locked:false).amendBlock(peers[s]) == nil && [plain,peers[s],back0[s]].map(\.amendable) == [false,true,false])
     }
+        var item = Feature.samples[3]; item.workID = UUID()
+        w.items[0].reactivate(); w.apply(); precondition(w.items[0].step == 3 && w.selected == 3 && w.modal.isEmpty)
+        // 작업 폴더가 없으면 막고 이유를 알린다.
+            var item = item; item.workPath = path
+        }
+    }
     @MainActor static func checkRemoval() {
         // 앞, 선택한 위치, 뒤를 지웠을 때와 여러 개를 한 번에 지웠을 때, 모두 지웠을 때
         for (index,rows,count,next) in [(3,[0,1],5,1),(2,[2],5,2),(4,[4],5,3),(2,[4],5,2),(2,[1,2,3],5,1),(3,[1,3,4],5,1),(1,[0,1,2],3,0),(0,[],0,0)] as [(Int,Set<Int>,Int,Int)] { precondition(nearest(index,removing:rows,of:count) == next,"\(index) \(rows)") }

@@ -463,6 +463,11 @@ extension String { var nonEmpty: String? { isEmpty ? nil : self } }
         func designed(_ text:String,part:StoryPart? = nil) throws -> Feature { var x = story(); x.part = part; try x.acceptDesign(text,stage:1); x.step = 2; try x.acceptDesign(details,stage:2); return x }
         func built(_ x:Feature) -> Feature { var x = x; x.completedTasks = [0,1]; x.implementationNote = "src/List.tsx"; x.step = 4; x.unitEvidence = "TOTAL 90%"; x.qualityConfirmed = true; return x }
         func pass(_ x:inout Feature) { for test in x.checks(x.step) { x.record(test.id,passed:true,note:"확인") } }
+        // 리뷰에서 구현으로 돌아가면 직접 확인한 기록까지 지우고 수정 요청만 전달하며, 테스트를 다시 거쳐 리뷰로 돌아온다.
+        func rework(_ review:Feature) {
+            precondition(x.step == 3 && x.checks(6).allSatisfy { x.result($0.id) == "미실행" } && prompt.contains("수정 요청: 안내 문구를 고쳐 주세요.") && prompt.contains("실패 기록: 없음"),prompt)
+            x = built(x); while x.step < 7 { let step = x.step; pass(&x); x.advance(); precondition(x.step > step,"\(step) \(x.blocker ?? "")") }
+        }
 
         var mixed = try designed(two + api + "," + fold + "]}")
         let plan = mixed.plans[1], fields = mixed.designFields, saved = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(mixed))
@@ -489,6 +494,7 @@ extension String { var nonEmpty: String? { isEmpty ? nil : self } }
         precondition(["Table of contents","Overview of the API","## Methods","미작성"].allSatisfy { !without.contains($0) } && without.contains("## API summary\n\nAPI 없음\n\n### API가 없는 요구사항"))
         precondition(design.contains("## 9. 에러 코드 체계\nAPI 없음\n") && design.contains("## 2. 아키텍처 (Architecture)\n|구성 요소|") && design.contains("|통합 테스트|해당 없음|"))
         pass(&none); none.advance(); none.restoreProgress(); precondition(none.step == 7)
+        rework(none)
 
         // 통합 테스트를 건너뛴 뒤 API가 있는 설계로 바꾸면 통합 테스트를 해야 한다.
         none.reopen(1,reason:"API가 필요합니다."); none.invalidate(after:1); try none.acceptDesign(two + api + "," + fold + "]}",stage:1); none.step = 2; try none.acceptDesign(details,stage:2)
@@ -507,6 +513,7 @@ extension String { var nonEmpty: String? { isEmpty ? nil : self } }
         broken.reopen(3,reason:"다시 구현"); precondition(manual.allSatisfy { broken.result($0) == "미실행" })
         pass(&alone); precondition(alone.testFiles?[6] == nil && alone.status == "테스트 통과" && titles(alone) == ["리뷰 단계로 이동해 주세요"] && FeatureDocuments(f:alone).files()["testcase/열람실-빈자리-보기_testcase.md"]!.contains("|합계|0|2|0|0|2|2|0|0|"))
         alone.advance(); alone.restoreProgress(); precondition(alone.step == 7)
+        rework(alone)
 
         // 섞인 설계: 자동 테스트를 통과해도 직접 확인이 남고, 다시 실행해도 기록을 지우지 않는다.
         var both = built(try designed(one + batch + "," + fold + "]}")); let unit = both.codePrompt(4,failure:nil), prompt = both.codePrompt(6,failure:nil)
@@ -537,6 +544,7 @@ extension String { var nonEmpty: String? { isEmpty ? nil : self } }
         }
         both.record("FR.01.STC.001",passed:true,note:"배치 로그 확인"); run(&both); precondition(both.result("FR.01.STC.001") == "통과" && both.observations?["FR.01.STC.001"] == "배치 로그 확인")
         both.advance(); precondition(both.step == 7)
+        rework(both)
 
         // API 미정: 태스크에서만 받고, API가 있는 요구사항처럼 통합 테스트를 건너뛰지 않고 5단계에서 기다린다.
         let part = StoryPart(story:UUID(),storyTitle:"주문",quotes:[])

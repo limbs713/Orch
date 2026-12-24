@@ -173,10 +173,20 @@ extension Workspace {
                 Spacer(); Button("실패 항목 보기") { tab = 1 }.buttonStyle(OrchButton())
                 Button("원인 분류 및 재검증") { cause = 0; show("실패 원인") }.buttonStyle(OrchButton(.primary))
             } else if f.step == 7 {
+                // 최소 창 너비에서는 상태와 버튼이 한 줄에 들어가지 않으므로 merge 상태와 단계를 옮기는 버튼은 둘째 줄에, Obsidian 저장 상태는 마지막 줄에 표시한다.
                 VStack(alignment:.leading,spacing:8) {
                     HStack {
                         Label(f.completedAt.map { "완료 · " + $0.formatted(date:.numeric,time:.omitted) } ?? f.stageTitle,systemImage:f.completedAt == nil ? "text.bubble.fill" : "checkmark.circle.fill").foregroundStyle(f.completedAt == nil ? purple : green)
+                        Spacer(); Button("검증 요약") { show("검증 요약") }.buttonStyle(OrchButton()).fixedSize(); Button("이력 보기") { tab = pages.count-1 }.buttonStyle(OrchButton()).fixedSize()
                         mergeActions
+                    }
+                    if f.reviewing || (f.workPath != nil && connected) || f.movable(connected:connected) {
+                        HStack {
+                            mergeStatus
+                            mergeFailure
+                            Spacer()
+                            moveActions
+                        }
                     }
                     vaultStatus
                 }

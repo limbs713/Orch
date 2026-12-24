@@ -710,6 +710,7 @@ extension Workspace {
             }.help([text,check?.changeNote].compactMap { $0 }.joined(separator:"\n"))
         }
     }
+    /// 확인에 실패한 이유와 해결 방법은 길어서 줄 수 제한 없이 표시한다.
     @ViewBuilder var mergeFailure: some View {
         if f.workPath != nil && connected, let check = f.mergeCheck, check.state == .failed {
             VStack(alignment:.leading,spacing:3) {
@@ -720,7 +721,11 @@ extension Workspace {
     }
     @ViewBuilder var mergeActions: some View {
         if f.workPath != nil && connected {
+            Button(mergeRun.active ? "확인 중…" : "지금 확인") { RepositorySecrets.reset(); checkMerges(only:f.workID.map { [$0] } ?? []); if f.step == 7 { checkReviews(f.workID,force:true) } }.buttonStyle(OrchButton()).disabled(locked || mergeRun.active || tasks[f.workID] != nil || jobs[f.workID] != nil).fixedSize()
         }
+    }
+    /// 사용자가 직접 완료로 옮기거나 진행 중으로 되돌리는 버튼
+    @ViewBuilder var moveActions: some View {
         }
     }
 }
@@ -1580,6 +1585,27 @@ struct Lab {
             Lab.git(lab.source,["remote","set-url","origin","https://git.example.com:8443/app.git"]); _ = try await Repository.config(lab.source,"origin",Integration(name:"L",address:"https://git.example.com")) { _ in preconditionFailure() }
         }),
         ("14a 키체인 확인 창에 답하지 않음",{ try await unanswered() }),
+        ("15a 일부만 merge된 리뷰에서 구현으로 돌아감",{
+            var lab = try Lab(); lab.commit(lab.folder,"mine.swift","func alpha() {}\n"); lab.push(); Lab.git(lab.remote,["merge","-q","--ff-only","story"]); lab.commit(lab.folder,"mine2.swift","func beta() {}\n"); await lab.apply(); expect(lab.story.mergeCheck,.partial,1,2)
+            try same(lab,["mine.swift","mine2.swift"],missing:["gamma"])
+            lab.write(lab.folder,"mine2.swift","func beta() {} // 수정\n"); lab.story.step = 7; await lab.apply(); expect(lab.story.mergeCheck,.dirty); precondition(lab.story.folder == .active)
+            Lab.git(lab.folder,["commit","-qam","review"]); await lab.apply(); expect(lab.story.mergeCheck,.partial,1,3); precondition(lab.story.folder == .active)
+            lab.push(); Lab.git(lab.remote,["merge","-q","--ff-only","story"]); await lab.apply(); expect(lab.story.mergeCheck,.merged,3,3); precondition(lab.story.folder == .done)
+            // 커밋한 테스트의 등록은 돌아간 뒤에도 남아 테스트 단계에서 그대로 실행한다.
+            var next = tested.story; next.step = 4; next.recoverTestFiles(); precondition(next.testFiles == [4:[file]] && next.testRoot != nil,"\(next.history)")
+        }),
+        ("15b merge를 확인하기 전에 구현으로 돌아감",{
+            var lab = try Lab(); lab.commit(lab.folder,"mine.swift","func alpha() {}\n"); lab.push(); Lab.git(lab.remote,["merge","-q","--ff-only","story"])
+            lab.commit(lab.remote,"theirs.swift","func gamma() {}\n"); lab.pull(); try same(lab,["mine.swift"],missing:["beta","gamma"])
+            lab.write(lab.folder,"mine.swift","func alpha() {}\nfunc beta() {}\n"); lab.story.step = 7; await lab.apply(); expect(lab.story.mergeCheck,.dirty); precondition(lab.story.folder == .active)
+            Lab.git(lab.folder,["commit","-qam","review"]); await lab.apply(); expect(lab.story.mergeCheck,.partial,1,2); precondition(lab.story.folder == .active)
+        }),
+        ("15c 리뷰가 아니거나 내용이 없으면 바꾸지 않음",{
+            var review = Feature.samples[3]; review.workID = UUID()
+            var done = review; done.complete(); var testing = review; testing.step = 6
+            let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
+            }
+        }),
     ]
     @MainActor static func unanswered() async throws {
         actor Count { var value = 0; func add() -> Int { value += 1; return value } }
