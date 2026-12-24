@@ -271,6 +271,11 @@ extension Workspace {
             } catch { await revert(); throw error }
             await report("에이전트가 수정한 파일 \(files.count)개를 확인했습니다.")
         } else {
+        // 리뷰 의견을 반영할 때는 고친 파일만 받으므로 예전 테스트와 합쳐 확인하고, 달라진 파일만 반영한다.
+        var existing = [String:String]()
+        if original.reviewNote(stage) != nil { existing = await Task.detached { original.oldTests(stage,root:root,base:base) }.value }
+        let changed = files.filter { existing[$0.key] != $0.value }
+        await report("변경 파일 \(changed.count)개를 작업 공간에 반영하고 있습니다.")
         try Task.checkCancellation()
         let checkpoint = job.file("applying")
         if resuming {

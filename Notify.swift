@@ -98,6 +98,7 @@ struct NoticeStory: Equatable {
             } else if let next {
                 // 단계 안에서 상태가 바뀌면 예전 알림을 지우고 새로 알리도록 식별자에 버튼을 넣는다.
                 let name = stages[f.step], (title,body) = switch next {
+                case .generate: f.reviewNote(f.step) != nil ? ("\(name)를 수정해 주세요","‘테스트 수정’을 누르면 담당 에이전트가 요청한 내용을 반영합니다.") : ("\(name)를 생성해 주세요",(f.step == 4 ? "구현이 끝났습니다. " : "") + "‘테스트 생성’을 누르면 담당 에이전트가 테스트 파일을 작성합니다.")
                 case .run: ("\(name)를 실행해 주세요","테스트 파일이 준비되어 있습니다. 실행 설정을 확인하고 ‘테스트 실행’을 눌러 주세요.")
                 case .record: ("\(name) 결과를 기록해 주세요","배치와 내부 처리는 자동으로 실행하지 않습니다. 직접 실행한 뒤 ‘검증 항목’에서 결과를 기록해 주세요.")
                 case .redesign: ("상대 API가 정해진 뒤 설계를 다시 해 주세요","기다리는 API · " + brief(f.awaitedAPIs.map { "\($0.id) \($0.api)" }.joined(separator:", ")))
@@ -457,6 +458,9 @@ func noticeCheck() throws {
     assert(made.post.map(\.id) == [move] && made.post[0].title == "통합 테스트 단계로 이동해 주세요" && made.post[0].body == "단위 테스트를 통과했습니다. ‘통합 테스트로 이동’을 누르면 이어집니다.")
     assert(change([tested],[tested],on:all,was:true).post.map(\.id) == [move] && change([built],[testing],was:true).post.map(\.id) == [generate])
     assert(todo(edited(later) { $0.testFiles = [:] })[0].body == "‘테스트 생성’을 누르면 담당 에이전트가 테스트 파일을 작성합니다." && todo(passing(edited(tested) { $0.step = 6 }))[0].title == "리뷰 단계로 이동해 주세요")
+    // 반영하지 않은 리뷰 의견이 있으면 같은 식별자로 테스트 수정을 알린다.
+    let reviewed = edited(testing) { $0.revisions[4] = "빈 목록"; $0.testFiles = [4:[]] }
+    assert(todo(reviewed).map(\.id) == [generate] && todo(reviewed)[0].title == "단위 테스트를 수정해 주세요" && todo(reviewed)[0].body == "‘테스트 수정’을 누르면 담당 에이전트가 요청한 내용을 반영합니다." && reviewed.status == "수정 대기" && testing.status == "생성 대기")
     assert(change([files],[edited(tested) { $0.amendmentError = "형식이 맞지 않습니다." }],on:all,was:true).post.map(\.kind) == [.next,.problem])   // 진행 소식만 뺀다.
     // API가 없으면 통합 테스트를 건너뛴다. 문구의 단계가 실제로 이동하는 단계와 같고, 배치는 직접 확인한 결과를 기록하게 한다.
     func without(_ kind:String) -> Feature { edited(files) { f in f.edits = f.edits?.mapValues { var p = $0; p.endpoint = ""; p.customResponses = []; p.noAPI = NoAPI(reason:"이유",targets:[.init(kind:kind,name:"이름",change:"변경")]); return p } } }

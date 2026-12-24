@@ -1606,9 +1606,20 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         precondition(live(peers,stories,jobs:[b,ui],locked:false).amendBlock(peers[s]) == nil && [plain,peers[s],back0[s]].map(\.amendable) == [false,true,false])
     }
         var item = Feature.samples[3]; item.workID = UUID()
+        let w = live([item]); w.show("리뷰 의견 반영"); precondition(w.invalid && w.reworkTitle == "구현으로 돌아가기")
+        w.note = " \n"; w.testNote = " "; precondition(w.invalid)
+        w.note = ""; w.testNote = "빈 목록을 확인해 주세요."; precondition(!w.invalid && w.reworkTitle == "단위 테스트로 돌아가기")
+        w.note = "안내 문구를 고쳐 주세요."; precondition(!w.invalid && w.reworkTitle == "구현으로 돌아가기")
+        w.testNote = ""; precondition(!w.invalid && w.reworkTitle == "구현으로 돌아가기")
+        w.items[0].complete(); precondition(w.invalid && w.reworkBlock == "그동안 완료되어 의견을 반영할 수 없습니다.")
         w.items[0].reactivate(); w.apply(); precondition(w.items[0].step == 3 && w.selected == 3 && w.modal.isEmpty)
+        let tests = live([item]); tests.testNote = "지난 입력"; tests.show("리뷰 의견 반영"); precondition(tests.testNote.isEmpty)
+        tests.testNote = "빈 목록을 확인해 주세요."; tests.apply(); precondition(tests.items[0].step == 4 && tests.selected == 4 && tests.modal.isEmpty)
+        let busy = live([item],jobs:[item.workID!]); busy.show("리뷰 의견 반영"); busy.note = "고쳐 주세요."; precondition(busy.invalid && busy.reworkBlock == "실행 중인 작업이 끝난 뒤 의견을 반영할 수 있습니다.")
         // 작업 폴더가 없으면 막고 이유를 알린다.
+        for (path,block) in [("/w/none-\(UUID())","작업 폴더를 찾을 수 없어 의견을 반영할 수 없습니다."),(FileManager.default.temporaryDirectory.path,nil)] as [(String,String?)] {
             var item = item; item.workPath = path
+            let w = live([item]); w.show("리뷰 의견 반영"); w.note = "고쳐 주세요."; precondition(w.invalid == (block != nil) && w.reworkBlock == block)
         }
     }
     @MainActor static func checkComplete() {

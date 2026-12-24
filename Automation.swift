@@ -53,6 +53,8 @@ extension Feature {
         let found = foundTests(stage,root:root,changed:changed), body = found.values.joined(separator:"\n").replacingOccurrences(of:"_",with:".")
         return automated(stage).map(\.id).allSatisfy(body.contains) ? found.keys.sorted() : []
     }
+    /// 이 단계의 테스트에 아직 반영하지 않은 수정 요청(리뷰에서 받은 테스트 의견). 테스트를 등록하면 지운다.
+    func reviewNote(_ stage:Int) -> String? { stage >= 4 && testFiles?[stage]?.isEmpty != false && repairReason == nil ? revisions[stage] : nil }
     /// 등록 목록이 비어 있을 때 작업 공간에 남아 있는 이 단계의 예전 테스트. 설계가 바뀌어 일부 항목이 없어도 포함한다.
     /// 단위 테스트는 검증 코드가 있는 파일만 고른다.
     func oldTests(_ stage:Int, root:URL, base:String?) -> [String:String] {
@@ -92,6 +94,7 @@ extension Feature {
         resetTestRun(stage)
         if testFiles == nil { testFiles = [:] }
         testFiles?[stage] = paths
+        revisions[stage] = nil
         history.append("\(stages[stage]) · 테스트 생성 완료")
     }
     /// folder: 스토리가 쓰는 폴더의 이름. 설계의 calls에 적힌 파일 경로에서 이 이름을 뺀다.
@@ -109,6 +112,7 @@ extension Feature {
         let checks = automated(stage).map { [$0.id,$0.setup,$0.action,$0.expected] }
         let task: String
         switch stage {
+        case 3: task = "기존 코딩 규칙에 따라 승인된 기능을 모두 구현하세요. 기존 테스트, 실행 명령과 환경 설정은 수정하지 마세요." + (revisions[3] == nil ? "" : " 수정 요청에 적힌 내용을 반영하세요.")
         case 4: task = "기존 단위 테스트 프레임워크를 사용하세요. 테스트 파일만 작성하고, 러너가 출력하는 각 테스트 이름에 해당 ID를 넣으세요. 이름에 마침표를 쓸 수 없으면 밑줄로 바꾸세요."
         case 5: task = "orch.postman_collection.json 한 파일에 Postman v2.1 컬렉션을 작성하세요. URL은 {{baseURL}}/로 시작하세요. 항목마다 요청을 하나씩 만들고 pm.test 이름에 ID를 붙이세요. pm.response.to.have.status(숫자)와 본문을 검증하세요."
         default: task = "orch.spec.ts 한 파일에 @playwright/test로 실제 사용자 동작을 재현하세요. process.env.ORCH_BASE_URL을 사용하고 각 test의 제목에 ID를 넣으세요. 실제 화면을 expect로 검증하세요. 화면이 없는 API 프로젝트에서는 request로 서버를 검증하세요."
@@ -124,6 +128,10 @@ extension Feature {
             if !ids.isEmpty { none += stage == 4 ? "\n다음 항목의 단위 테스트는 실제 데이터베이스나 외부 저장소에 연결하지 마세요: \(ids). 가짜 저장소로 실행해서 저장하거나 만들어 낸 결과까지 검증하세요." : "\n다음 항목은 사용자가 직접 확인하므로 테스트를 만들거나 배치를 실행하지 마세요: \(ids)." }
         }
         if !awaited.isEmpty { none += "\n다음 항목은 상대 태스크의 API가 아직 정해지지 않았습니다: \(awaited). endpoint나 요청·응답 형식을 지어내지 말고, 구현에는 나중에 연결할 위치만 남기세요." }
+        let review = reviewNote(stage) != nil
+        let notice = old.isEmpty ? "" : "\n이전에 작성한 테스트 파일이 남아 있습니다: \(old.joined(separator:", ")). 현재 설계와 맞는지 확인하고 다른 부분을 고치세요."
+            + (review ? "\n수정 요청 가운데 이 단계의 테스트에 해당하는 내용도 반영하세요. 모두 기존 파일에서 고치고 새 파일은 만들지 마세요. 검증 항목이 모두 있고 고칠 내용이 없으면 파일을 그대로 두고 files를 비워 두세요." : "")
+            + (agentic ? "" : review ? " files에는 고친 파일만 담고, 전체 내용이 표시되지 않은 파일을 고치려면 그 파일의 모든 테스트를 담아 새로 작성하세요." : " files에는 고치지 않은 파일까지 모든 항목의 테스트를 담고, 전체 내용이 표시되지 않은 파일은 새로 작성하세요.")
         return """
         \(stages[stage]) 담당자입니다. \(task)\(none)\(notice)
         \(agentic ? #"파일은 도구로 직접 작성·수정하고, 마지막 메시지에는 JSON 객체 하나만 출력하세요: {"files":{}}. files에는 내용을 넣지 마세요. 코드 블록, 비밀값, 명령 파일, 생략한 부분을 넣지 마세요."# : #"JSON 객체 하나만 출력하세요: {"files":{"상대 경로":"변경 후 파일 전체 내용"}}. 코드 블록, 비밀값, 명령 파일, 생략한 부분을 넣지 마세요."#)
@@ -134,6 +142,7 @@ extension Feature {
         """
     }
 
+    /// written: 에이전트 방식에서 디스크에 직접 쓴 파일. 있으면 JSON의 files 대신 이 내용을 같은 기준으로 검증한다. JSON 방식의 files도 existing과 합친다.
     /// existing: 이미 등록된 테스트 파일이나 oldTests로 찾은 예전 테스트. 일부만 고쳐도 나머지와 합쳐 요건을 판단하고 함께 등록한다.
         struct Output: Decodable { let files:[String:String]?; let designDefect,implementationDefect:String? }
         let invalid = AutomationError(errorDescription:"파일 형식이나 경로를 확인해 주세요. 이번 단계에서 수정할 파일만 받을 수 있습니다.")
@@ -143,6 +152,7 @@ extension Feature {
         if let reason = output.implementationDefect, !reason.isEmpty, stage > 3 { throw ImplementationDefect(errorDescription:reason) }
         // 설계를 바꿔 등록 목록을 비운 경우에는 예전 테스트가 그대로 맞을 수 있다. 등록된 테스트나 고쳐야 할 결함(repairReason)이 있으면 변경이 있어야 한다.
         if written?.isEmpty == true && (existing.isEmpty || testFiles?[stage]?.isEmpty == false || repairReason != nil) { throw AutomationError(errorDescription:"에이전트가 파일을 변경하지 않았습니다.") }
+        guard let files = written.map({ existing.merging($0) { $1 } }) ?? output.files.map({ existing.merging($0) { $1 } }), (1...80).contains(files.count), Set(files.keys.map{$0.lowercased()}).count == files.count else { throw invalid }
         try confirm(files,stage:stage)
         if stage > 3 {
             let ids = automated(stage).map(\.id), body = files.values.joined(separator:"\n").replacingOccurrences(of:"_",with:".")

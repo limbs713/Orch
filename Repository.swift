@@ -1616,15 +1616,19 @@ struct Lab {
         ("14a 키체인 확인 창에 답하지 않음",{ try await unanswered() }),
         ("15a 일부만 merge된 리뷰에서 구현으로 돌아감",{
             var lab = try Lab(); lab.commit(lab.folder,"mine.swift","func alpha() {}\n"); lab.push(); Lab.git(lab.remote,["merge","-q","--ff-only","story"]); lab.commit(lab.folder,"mine2.swift","func beta() {}\n"); await lab.apply(); expect(lab.story.mergeCheck,.partial,1,2)
+            let note = "빈 목록의 안내 문구를 고쳐 주세요."; lab.story.rework(source:note,tests:"")
+            precondition(lab.story.step == 3 && lab.story.revisions[3] == note && lab.story.repairReason == nil && lab.story.history.last == "테스트 완료 → 구현 · 리뷰 의견 반영 · 소스: " + note && !lab.story.history.contains { $0.contains("실패") || $0.contains("결함") },"\(lab.story.history)")
             try same(lab,["mine.swift","mine2.swift"],missing:["gamma"])
             lab.write(lab.folder,"mine2.swift","func beta() {} // 수정\n"); lab.story.step = 7; await lab.apply(); expect(lab.story.mergeCheck,.dirty); precondition(lab.story.folder == .active)
             Lab.git(lab.folder,["commit","-qam","review"]); await lab.apply(); expect(lab.story.mergeCheck,.partial,1,3); precondition(lab.story.folder == .active)
             lab.push(); Lab.git(lab.remote,["merge","-q","--ff-only","story"]); await lab.apply(); expect(lab.story.mergeCheck,.merged,3,3); precondition(lab.story.folder == .done)
             // 커밋한 테스트의 등록은 돌아간 뒤에도 남아 테스트 단계에서 그대로 실행한다.
+            var tested = try Lab(); let file = "tests/mine_test.swift"; tested.commit(tested.folder,file,"assert(true)\n"); tested.story.testFiles = [4:[file]]; tested.story.rework(source:note,tests:"")
             var next = tested.story; next.step = 4; next.recoverTestFiles(); precondition(next.testFiles == [4:[file]] && next.testRoot != nil,"\(next.history)")
         }),
         ("15b merge를 확인하기 전에 구현으로 돌아감",{
             var lab = try Lab(); lab.commit(lab.folder,"mine.swift","func alpha() {}\n"); lab.push(); Lab.git(lab.remote,["merge","-q","--ff-only","story"])
+            lab.story.rework(source:"이름을 바꿔 주세요.",tests:""); await lab.apply(); expect(lab.story.mergeCheck,.merged,1,1); precondition(lab.story.step == 3 && lab.story.folder == .active)
             lab.commit(lab.remote,"theirs.swift","func gamma() {}\n"); lab.pull(); try same(lab,["mine.swift"],missing:["beta","gamma"])
             lab.write(lab.folder,"mine.swift","func alpha() {}\nfunc beta() {}\n"); lab.story.step = 7; await lab.apply(); expect(lab.story.mergeCheck,.dirty); precondition(lab.story.folder == .active)
             Lab.git(lab.folder,["commit","-qam","review"]); await lab.apply(); expect(lab.story.mergeCheck,.partial,1,2); precondition(lab.story.folder == .active)
@@ -1633,6 +1637,65 @@ struct Lab {
             var review = Feature.samples[3]; review.workID = UUID()
             var done = review; done.complete(); var testing = review; testing.step = 6
             let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
+            for (story,source,tests) in [(review,"",""),(review," \n "," \t"),(done,"고쳐 주세요.","고쳐 주세요."),(testing,"고쳐 주세요.","고쳐 주세요.")] {
+                var next = story; next.rework(source:source,tests:tests); let before = try encoder.encode(story), after = try encoder.encode(next); precondition(before == after,"\(next.history)")
+            }
+        }),
+        ("15d 리뷰의 테스트 의견을 커밋한 기존 테스트에 전달",{
+            for merged in [false,true] {
+                var lab = try Lab(); let sample = Feature.samples[3]   // 스토리를 만들기 전의 예시에서 설계를 가져온다.
+                lab.story.designLevel = 2; lab.story.edits = Dictionary(uniqueKeysWithValues:zip(sample.requirementIndices,sample.plans))
+                lab.story.completedTasks = Set(sample.requirements.indices); lab.story.implementationNote = "mine.swift"
+                let ids = (4...6).map { lab.story.automated($0).map(\.id) }; precondition(ids.allSatisfy { !$0.isEmpty },"\(ids)")
+                let requests = lab.story.checks(5).map { check -> [String:Any] in
+                    let contract = lab.story.plans[check.fr].endpoint.split(separator:" ")
+                    return ["request":["method":String(contract[0]),"url":"{{baseURL}}" + contract[1]],"event":[["listen":"test","script":["exec":["pm.test('\(check.id)', function () { pm.response.to.have.status(\(check.expected.prefix(3))); });"]]]]]
+                }
+                let names = [4:"tests/mine_test.py",5:"orch.postman_collection.json",6:"orch.spec.ts"]
+                let texts = [4:ids[0].map { "# \($0)\nassert True\n" }.joined(),
+                             5:String(decoding:try JSONSerialization.data(withJSONObject:["info":["name":"orch"],"item":requests]),as:UTF8.self),
+                             6:"import { test, expect } from '@playwright/test'\n" + ids[2].map { "test('\($0)', async ({ page }) => { await page.goto(process.env.ORCH_BASE_URL); await expect(page).toHaveTitle('a') })\n" }.joined()]
+                for stage in 4...6 { lab.commit(lab.folder,names[stage]!,texts[stage]!) }
+                if merged { lab.push(); Lab.git(lab.remote,["merge","-q","--ff-only","story"]); lab.pull() }
+                lab.story.testFiles = names.mapValues { [$0] }
+                let review = lab.story, note = "TEST-NOTE"
+                lab.story.rework(source:"",tests:note)
+                precondition(lab.story.step == 4 && lab.story.completedTasks == review.completedTasks && lab.story.implementationNote == "mine.swift" && lab.story.history.last == "테스트 완료 → 단위 테스트 · 리뷰 의견 반영 · 테스트: " + note,"\(lab.story.history)")
+                var story = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(lab.story)); story.recoverTestFiles(); story.restoreProgress()
+                precondition(story.step == 4 && story.revisions[3] == nil && (4...6).allSatisfy { story.revisions[$0] == note && story.testFiles?[$0] == [] },"\(story.history)")
+                for stage in 4...6 {
+                    story.step = stage
+                    let old = story.oldTests(stage,root:lab.folder,base:story.baseCommit); precondition(old == [names[stage]!:texts[stage]!],"\(merged) \(stage) \(old.keys)")
+                    let agent = try story.generatedFiles(#"{"files":{}}"#,stage:stage,written:[:],existing:old), answered = try story.generatedFiles(#"{"files":{}}"#,stage:stage,existing:old)
+                    precondition(agent == old && answered == old)
+                    let prompt = story.codePrompt(stage,failure:nil,old:old.keys.sorted())
+                    precondition(prompt.contains("수정 요청 가운데 이 단계의 테스트에 해당하는 내용도 반영하세요.") && prompt.contains("files에는 고친 파일만 담고") && prompt.contains("수정 요청: " + note + "\n"),prompt)
+                    story.registerTests(old.keys.sorted(),stage:stage)
+                    precondition(story.revisions[stage] == nil && story.reviewNote(stage) == nil && (stage+1..<7).allSatisfy { story.reviewNote($0) == note })
+                }
+                // 소스와 테스트를 모두 적으면 각 단계의 에이전트는 자기 의견만 받는다.
+                var both = review; both.rework(source:"SOURCE-NOTE",tests:note)
+                func prompts(_ x:Feature) -> [String] { (3...6).map { x.codePrompt($0,failure:x.repairReason) } }
+                func carried(_ x:Feature) -> Bool { prompts(x).dropFirst().contains { $0.contains(note) } }
+                let first = prompts(both)
+                let ask = "수정 요청에 적힌 내용을 반영하세요."
+                precondition(both.step == 3 && first[0].contains("수정 요청: SOURCE-NOTE\n") && first[0].contains(ask) && !first[0].contains(note) && first.dropFirst().allSatisfy { $0.contains("수정 요청: " + note + "\n") && !$0.contains("SOURCE-NOTE") })
+                // 구현을 통과하면 소스 의견은 지우고, 다시 구현할 때 전달하지 않는다.
+                var done = both; done.completedTasks = Set(done.requirements.indices); done.implementationNote = "mine.swift"; done.advance()
+                precondition(done.step == 4 && done.revisions[3] == nil && (4...6).allSatisfy { done.revisions[$0] == note },"\(done.step) \(done.revisions)")
+                done.reopen(3,reason:"구현 결함"); done.repairReason = "빌드 오류"; let again = done.codePrompt(3,failure:done.repairReason)
+                precondition(!again.contains("SOURCE-NOTE") && !again.contains(ask),again)
+                // 구현이 실패하거나 설계를 바꿔도 아직 반영하지 않은 의견은 남는다.
+                both.failed = true; both.repairReason = "빌드 오류"; let retry = prompts(both)[0]
+                precondition(both.revisions[3] == "SOURCE-NOTE" && (4...6).allSatisfy { both.revisions[$0] == note } && retry.contains("수정 요청: SOURCE-NOTE\n") && retry.contains(ask),retry)
+                both.invalidate(after:2); precondition((4...6).allSatisfy { both.revisions[$0] == note })
+                both = review; both.rework(source:"SOURCE-NOTE",tests:note); both.step = 4
+                for stage in 4...6 { both.registerTests([names[stage]!],stage:stage) }
+                precondition(!carried(both))
+                var defect = both; defect.classify(4,cause:"테스트 결함",note:"검증 오류"); precondition(!carried(defect))
+                // 다음 리뷰에서는 지난 의견을 다시 전달하지 않는다.
+                var next = review; next.rework(source:"SOURCE-NOTE",tests:note); next.step = 7; next.rework(source:"SECOND",tests:""); precondition(!carried(next) && next.revisions[3] == "SECOND")
+                next.step = 7; next.rework(source:"",tests:"THIRD"); precondition(next.revisions[3] == nil)
             }
         }),
         ("16a 직접 완료한 뒤 확인 결과가 와도 유지하고, 지금 확인으로 merge를 찾음",{

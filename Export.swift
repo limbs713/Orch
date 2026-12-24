@@ -465,8 +465,23 @@ extension String { var nonEmpty: String? { isEmpty ? nil : self } }
         func pass(_ x:inout Feature) { for test in x.checks(x.step) { x.record(test.id,passed:true,note:"확인") } }
         // 리뷰에서 구현으로 돌아가면 직접 확인한 기록까지 지우고 수정 요청만 전달하며, 테스트를 다시 거쳐 리뷰로 돌아온다.
         func rework(_ review:Feature) {
+            var x = review; x.rework(source:"안내 문구를 고쳐 주세요.",tests:""); let prompt = x.codePrompt(3,failure:x.repairReason)
             precondition(x.step == 3 && x.checks(6).allSatisfy { x.result($0.id) == "미실행" } && prompt.contains("수정 요청: 안내 문구를 고쳐 주세요.") && prompt.contains("실패 기록: 없음"),prompt)
             x = built(x); while x.step < 7 { let step = x.step; pass(&x); x.advance(); precondition(x.step > step,"\(step) \(x.blocker ?? "")") }
+            // 테스트 의견만 있으면 자동 테스트가 있는 단계에만 전달하고 단위 테스트부터 다시 거친다.
+            var y = review; y.rework(source:"",tests:"TEST-NOTE")
+            precondition(y.step == 4 && y.completedTasks == review.completedTasks && y.checks(6).allSatisfy { y.result($0.id) == "미실행" })
+            for stage in 4...6 {
+                let automated = !y.automated(stage).isEmpty
+                precondition((y.revisions[stage] == "TEST-NOTE") == automated && (y.testFiles?[stage] == []) == automated && (automated || y.revisions[stage] == nil),"\(stage) \(y.revisions)")
+            }
+            var visited = [Int]()
+            while y.step < 7 {
+                let step = y.step; visited.append(step)
+                if step == 4 { y.unitEvidence = "TOTAL 90%"; y.qualityConfirmed = true }
+                precondition(y.blocker != nil || y.checks(step).isEmpty); pass(&y); y.advance(); precondition(y.step > step,"\(step) \(y.blocker ?? "")")
+            }
+            precondition(visited == (review.withoutAPI ? [4,6] : [4,5,6]),"\(visited)")
         }
 
         var mixed = try designed(two + api + "," + fold + "]}")
@@ -545,6 +560,10 @@ extension String { var nonEmpty: String? { isEmpty ? nil : self } }
         both.record("FR.01.STC.001",passed:true,note:"배치 로그 확인"); run(&both); precondition(both.result("FR.01.STC.001") == "통과" && both.observations?["FR.01.STC.001"] == "배치 로그 확인")
         both.advance(); precondition(both.step == 7)
         rework(both)
+        // 직접 확인만 실패했으면 아직 반영하지 않은 6단계의 리뷰 의견을 실패 원인으로 덮어쓰지 않는다.
+        var waiting = both; waiting.rework(source:"",tests:"TEST-NOTE"); while waiting.step < 6 { let step = waiting.step; if step == 4 { waiting.unitEvidence = "TOTAL 90%"; waiting.qualityConfirmed = true }; pass(&waiting); waiting.advance(); precondition(waiting.step > step,"\(step) \(waiting.blocker ?? "")") }
+        waiting.record(waiting.checks(6).first(where:\.manual)!.id,passed:false,note:"오류"); waiting.classify(6,cause:"테스트 결함",note:"다시 확인")
+        precondition(waiting.revisions[6] == "TEST-NOTE" && waiting.reviewNote(6) == "TEST-NOTE",waiting.revisions[6] ?? "")
 
         // API 미정: 태스크에서만 받고, API가 있는 요구사항처럼 통합 테스트를 건너뛰지 않고 5단계에서 기다린다.
         let part = StoryPart(story:UUID(),storyTitle:"주문",quotes:[])

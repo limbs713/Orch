@@ -179,6 +179,19 @@ extension Feature {
         if target >= 4 { if !keep { testFiles?[target] = [] }; analysisError = nil }
     }
     var reviewing: Bool { step == 7 && completedAt == nil }
+    /// 리뷰에서 받은 의견을 반영하러 소스 의견이 있으면 구현으로, 테스트 의견만 있으면 단위 테스트로 돌아간다. 실패한 것이 아니므로 실패 기록은 비우고 수정 요청으로만 전달한다.
+    mutating func rework(source:String,tests:String) {
+        let source = source.trimmingCharacters(in:.whitespacesAndNewlines), tests = tests.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard reviewing, !source.isEmpty || !tests.isEmpty else { return }
+        classify(source.isEmpty ? 4 : 3,cause:"리뷰 의견 반영",note:[source.isEmpty ? nil : "소스: " + source,tests.isEmpty ? nil : "테스트: " + tests].compactMap { $0 }.joined(separator:" · "))
         repairReason = nil
+        guard managed else { return }
+        // classify가 이력용 문구를 넣은 단계까지 덮어쓰고, 지난 리뷰의 의견은 지운다.
+        revisions[3] = source.isEmpty ? nil : source
+        for stage in 4...6 {
+            let note = tests.isEmpty || automated(stage).isEmpty ? nil : tests
+            revisions[stage] = note
+            if note != nil { if testFiles == nil { testFiles = [:] }; testFiles?[stage] = [] }
+        }
     }
 }

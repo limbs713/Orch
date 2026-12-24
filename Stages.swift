@@ -145,6 +145,8 @@ extension Workspace {
             if f.failed { Button("원인 분류") { cause = 0; show("실패 원인") }.buttonStyle(OrchButton()) }
             Button("\(stages[f.nextStep])로 이동 →") { advance(index) }.buttonStyle(OrchButton(.primary)).disabled(f.blocker != nil)
         } else if f.testRoot == nil {
+            let review = f.reviewNote(f.step) != nil
+            let message = f.analysisError ?? f.testError ?? (f.failed ? f.blocker : nil) ?? (review ? "담당 에이전트가 요청한 내용에 맞춰 기존 테스트를 고칩니다." : "담당 에이전트가 테스트 파일을 작성합니다.")
             Spacer()
             if f.failed { Button("원인 분류") { cause = f.failedOnlyByRecord ? 0 : 1; show("실패 원인") }.buttonStyle(OrchButton()) }
             if Analyst.current(f.step) == nil { Button("에이전트 설정") { show("설정") }.buttonStyle(OrchButton()) }
@@ -185,6 +187,7 @@ extension Workspace {
                             mergeStatus
                             mergeFailure
                             Spacer()
+                            if f.reviewing { Button("리뷰 의견 반영") { show("리뷰 의견 반영") }.buttonStyle(OrchButton()).disabled(locked).fixedSize() }
                             moveActions
                         }
                     }

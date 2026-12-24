@@ -314,6 +314,7 @@ struct Workspace: View {
     @State var vaultLink = VaultLink.saved
     @State var documents = [String:VaultList]()
     @State var note = ""
+    @State var testNote = ""
     @State var stage = DiagramState()
     @State var pair = 0
     @State var hovered: AnyHashable?   // 사이드바의 줄. 태스크와 기존 스토리는 위치, 나눈 스토리는 id이다.
@@ -617,7 +618,14 @@ struct Workspace: View {
             }
             if modal == "수정 요청" {
                 Text("수정할 내용을 담당 에이전트에게 전달합니다."); OrchInput(hint:"어떤 부분을 어떻게 바꾸면 좋을지 적어 주세요.",text:$note,axis:.vertical,lineLimit:3...6)
+            } else if modal == "리뷰 의견 반영" {
+                Text("고칠 내용을 하나 이상 적어 주세요. 테스트를 다시 통과하면 리뷰로 돌아옵니다." + (f.checks(6).contains(where:\.manual) ? " 직접 확인한 결과도 다시 기록해야 합니다." : ""))
                     .lineSpacing(3).fixedSize(horizontal:false,vertical:true)
+                Text("소스에서 고칠 내용").font(.headline)
+                OrchInput(hint:"구현 담당 에이전트에게 전달합니다.",text:$note,axis:.vertical,lineLimit:2...5)
+                Text("설계한 함수의 이름은 ‘작업 기록’의 ‘버전 비교’에서 상세 설계부터 바꿔 주세요.").font(.callout).lineSpacing(3).fixedSize(horizontal:false,vertical:true)
+                Text("테스트에서 고칠 내용").font(.headline)
+                OrchInput(hint:"각 테스트 단계의 담당 에이전트에게 전달합니다.",text:$testNote,axis:.vertical,lineLimit:2...5)
             } else if modal == "요구사항 추가" {
                 Text("추가 요청만 분석해 변경 내용을 보여 줍니다. 확인 전에는 기존 요구사항과 진행 상태가 바뀌지 않습니다.")
                 if Analyst.current(0) == nil { Text("요구사항 담당 에이전트를 먼저 설정해 주세요.").foregroundStyle(amber) }
@@ -626,14 +634,24 @@ struct Workspace: View {
             } else if modal == "스토리 복원 실패" { Text("스토리 정보를 읽지 못했습니다. 원본은 따로 백업해 두었습니다. 태스크에 남은 내용으로 스토리를 다시 만들 수 있습니다.") }
             HStack { Spacer(); Button("닫기") { modal = "" }.keyboardShortcut(.cancelAction)
                 if !["설계와 테스트 비교","검증 요약"].contains(modal) {
+                    Button(modal == "저장 복원 실패" ? "빈 목록으로 새로 시작" : modal == "스토리 복원 실패" ? "다시 만들고 계속" : modal == "수정 요청" ? modal : modal == "리뷰 의견 반영" ? reworkTitle : "적용") { apply() }.buttonStyle(OrchButton(.primary)).disabled(invalid)
                 }
             }
         }.padding(26).frame(width:modal == "설계와 테스트 비교" ? 920 : 470).controlSize(.large).buttonStyle(OrchButton())
     }
+    /// 테스트 의견만 있으면 구현은 건너뛰고 단위 테스트부터 다시 한다.
+    var reworkTitle: String {
+        note.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty && !testNote.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty ? "단위 테스트로 돌아가기" : "구현으로 돌아가기"
+    }
+    /// 리뷰 의견을 반영할 수 없는 이유. 창을 연 동안 merge가 확인되면 스토리가 자동으로 완료된다.
     /// 작업 폴더가 없으면 구현 단계에서 다시 만들지 못해 막히고 테스트 결과만 지워진다.
     var reworkBlock: String? {
+        if !f.reviewing { return "그동안 완료되어 의견을 반영할 수 없습니다." }
+        if f.workPath.map(Worktree.missing) == true { return "작업 폴더를 찾을 수 없어 의견을 반영할 수 없습니다." }
+        return tasks[f.workID] != nil || jobs[f.workID] != nil ? "실행 중인 작업이 끝난 뒤 의견을 반영할 수 있습니다." : nil
     }
     var invalid: Bool {
+        let fields = ["수정 요청","실패 원인","요구사항 추가"].contains(modal) ? [note] : modal == "리뷰 의견 반영" ? [note + testNote] : []
         return fields.contains { $0.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty } || (modal == "요구사항 추가" && (locked || Analyst.current(0) == nil || tasks[f.workID] != nil || jobs[f.workID] != nil))
     }
     func apply() {

@@ -126,6 +126,7 @@ struct Feature: Codable {
             if testError != nil || analysisError != nil { return "확인 필요" }
             if blocker == nil { return "테스트 통과" }
             if awaitingRecord { return "직접 확인 대기" }
+            return testFiles?[step]?.isEmpty != false ? reviewNote(step) != nil ? "수정 대기" : "생성 대기" : "실행 대기"
         }
         if failed { return step == 3 ? "빌드 실패" : "테스트 실패" }
         if analysisError != nil { return analysisState ?? "확인 필요" }
@@ -143,6 +144,7 @@ struct Feature: Codable {
         guard current == step else { return }
         history.append("\(roles[step]) · \(stages[step]) \(step >= 3 ? "완료" : waiting || manual ? "직접 승인" : "자동 승인")")
         if nextStep > step + 1 { history.append("\(stages[5]) · 모든 요구사항에 API가 없어 건너뛰었습니다.") }
+        if step == 3 { revisions[3] = nil }   // 반영한 수정 요청을 다음에 구현할 때 다시 전달하지 않는다.
         step = nextStep
     }
     /// 이름만 바꾼다. 쓰기 시작한 이름은 저장할 때 기록하며, 그 기록이 없는 예전에 저장한 스토리만 여기서 지금 이름을 남긴다.
