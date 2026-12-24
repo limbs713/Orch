@@ -113,6 +113,11 @@ extension Workspace {
         }.padding(.horizontal,26).frame(height:54)
     }
     private func sessionFeed(_ id:UUID,_ job:AnalysisJob,work:[(id:String,name:String)] = []) -> some View {
+            TimelineView(.periodic(from:.now,by:1)) { _ in
+                let events = job.events()
+                EventFeed(events:events,work:work,records:events.contains { $0.call != nil } ? Command.records(in:job.directory) : [],status:agentStatus(id,job,events.isEmpty ? nil : "다음 작업을 준비하고 있습니다."))
+            }
+        }.id(job.id)
     }
     /// 저장소 분석의 진행 과정. 파일을 고치지 않고 명령도 실행하지 않는 작업이므로 승인 카드와 추가 지시 입력란이 없다.
     private func analysisView(_ queue:AnalysisQueue,_ path:String,_ job:AnalysisJob) -> some View {
@@ -153,6 +158,7 @@ extension Workspace {
             if e.live { working(text) }
             else if text == AnalysisJob.unsummarized { Text(title).font(.callout).foregroundStyle(.secondary).padding(.horizontal,16) }
             else {
+                DisclosureGroup(title,isExpanded:open) {
                     VStack(alignment:.leading,spacing:6) {
                         Text("추론 요약은 영어로 제공됩니다.").font(.caption)
                         Text(text).textSelection(.enabled)
@@ -160,8 +166,11 @@ extension Workspace {
                 }.disclosureGroupStyle(OrchDisclosure()).font(.callout).foregroundStyle(.secondary).padding(.horizontal,16)
             }
         } else if e.kind == "응답" && e.live { ProgressView(AnalysisJob.writing(e.text,work:work)).progressViewStyle(OrchSpinner()).frame(maxWidth:.infinity,alignment:.leading).padding(16).panel() }
+        else if let command = e.command { commandCard(e,command,mark,open:open) }
+        else { toolCard(e,open:open) }
     }
     /// 셸 명령 하나. 명령은 줄이지 않고 출력은 접어 둔다. 실행하지 않은 명령은 이유를 바로 보여 준다. 답을 기다리는 명령은 아직 실행하지 않았으므로 진행 표시를 하지 않는다.
+    private static func commandCard(_ e:AnalysisJob.Event,_ command:String,_ mark:String?,open:Binding<Bool>) -> some View {
         let state = [" · 실패"," · 실행하지 않음"].first(where:e.title.hasSuffix) ?? "", asking = mark == "승인 대기"
         let color = asking ? amber : ["거부함","차단함"].contains(mark) ? .red : mark == "묻지 않고 실행" ? .gray : green
         return VStack(alignment:.leading,spacing:8) {
@@ -172,15 +181,18 @@ extension Workspace {
             Text(verbatim:Command.visible(command)).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
             if state == " · 실행하지 않음" { if !e.text.isEmpty { Text(verbatim:e.text).font(.callout).foregroundStyle(.secondary) } }
             else if !e.text.isEmpty {
+                DisclosureGroup("출력",isExpanded:open) { Text(verbatim:e.text.trimmingCharacters(in:.newlines)).foregroundStyle(ink).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading) }
                     .disclosureGroupStyle(OrchDisclosure()).font(.callout).foregroundStyle(.secondary)
             }
         }.padding(16).frame(maxWidth:.infinity,alignment:.leading).panel()
     }
+    static func toolCard(_ e:AnalysisJob.Event,open:Binding<Bool>) -> some View {
         let icon = ["응답":"text.bubble","파일 찾기":"magnifyingglass","검색":"magnifyingglass","파일 읽기":"doc.text","수정":"pencil","작성":"doc.badge.plus","할 일":"checklist","명령":"terminal"][e.kind] ?? "wrench"
         let color = e.title.hasSuffix(" · 실패") ? Color.red : e.kind == "응답" ? green : amber
         let kind = e.kind == "응답" ? "결과" : e.kind, title = e.kind == "명령" ? Command.visible(e.title) : e.title
         return VStack(alignment:.leading,spacing:8) {
             Label { Text(title.isEmpty ? kind : kind + " · " + title) } icon: { if e.live { ProgressView().progressViewStyle(OrchSpinner()) } else { Image(systemName:icon) } }.font(.callout.bold()).foregroundStyle(color).lineLimit(2).help(title)
+            if e.kind == "응답" { responseBody(e.text,open:open) }
             else if e.kind == "할 일" { ForEach(Array(e.text.components(separatedBy:"\n").enumerated()),id:\.offset) { Text($1).font(.callout).foregroundStyle($1.hasPrefix("완료") ? .secondary : ink).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading) } }
             else if e.kind == "수정" && !e.detail.isEmpty {
                 Text(e.text).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading).padding(8).background(Color.red.opacity(0.08),in:RoundedRectangle(cornerRadius:6))
@@ -192,12 +204,14 @@ extension Workspace {
     }
     private static let resultNames = ["summary":"요약","requirements":"기능 요구사항","nonfunctional":"비기능 요구사항","decisions":"결정할 사항","technicalConstraints":"기술 제약","outOfScope":"범위 밖 항목","added":"추가할 요구사항","modified":"수정할 요구사항","resolved":"결정된 사항","architecture":"구성","contracts":"API","objects":"공통 객체","common":"공통 규칙","details":"상세 설계","files":"파일","designDefect":"설계 결함","implementationDefect":"구현 결함","tasks":"태스크","skipped":"변경이 필요 없는 저장소","excluded":"코드와 관계없는 원문","build":"빌드 명령","unit":"단위 테스트 명령","baseURL":"테스트 서버 주소","document":"저장소 설명"]
     /// JSON 응답은 원문 대신 최상위 키별 요약을 보여 준다.
+    @ViewBuilder static func responseBody(_ text:String,open:Binding<Bool>) -> some View {
         if let object = AnalysisJob.object(AnalysisJob.answer(text)) {
             VStack(alignment:.leading,spacing:4) {
                 ForEach(object.keys.sorted(),id:\.self) { key in
                     let value = object[key], name = resultNames[key] ?? key
                     Text(value is [Any] ? "\(name) \((value as? [Any])?.count ?? 0)건" : value is [String:Any] ? "\(name) \((value as? [String:Any])?.count ?? 0)개 항목" : "\(name): " + String(String(describing:value ?? "").prefix(120)))
                 }
+                DisclosureGroup("원문 보기",isExpanded:open) { Text(text).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading) }.disclosureGroupStyle(OrchDisclosure())
             }
         } else { Text(text).textSelection(.enabled).frame(maxWidth:.infinity,alignment:.leading) }
     }
@@ -269,11 +283,59 @@ extension Workspace {
     }
 }
 
+    @ViewBuilder let content:() -> Content
+    @State private var loaded = false
+    var body: some View {
+        if loaded || job.isRead { content() }
+    }
+}
+
+/// 세션의 항목 목록. 맨 아래(80pt 이내)를 보고 있을 때만 새 항목을 따라 스크롤한다. status는 진행 중인 항목이 없을 때 맨 끝에 보여 줄 문구.
+/// 여는 순간의 위치는 `defaultScrollAnchor`가 맞춘다. 이때 직접 옮기면 LazyVStack이 어림한 높이와 어긋난다. 반대로 내용이 화면을 처음 넘을 때처럼 `defaultScrollAnchor`가 새 항목을 놓치는 경우가 있어서, 항목이 바뀐 뒤에는 직접 맨 아래로 옮긴다.
 private struct EventFeed: View {
     let events:[AnalysisJob.Event], work:[(id:String,name:String)], records:[Command.Record], status:String
+    @State private var opened = Set<Int>()   // 열어 둔 항목의 위치. LazyVStack은 멀리 스크롤한 행의 @State를 버린다.
+    @State private var held = false   // 방금 펼치거나 접었는지. 맨 아래에서 펼쳐도 누른 줄이 위로 밀려나지 않게 한다.
+    @State private var position = ScrollPosition()
+    @State private var bottom = [CGFloat(0),0]  // 맨 아래의 위치와 거기까지 남은 거리
+    @State private var near = true              // 맨 아래에서 80pt 이내를 보고 있었는지
+    @State private var scrolling = false        // 손으로 스크롤하는 중인지
     var body: some View {
+        ScrollView {
+            LazyVStack(alignment:.leading,spacing:12) {
+                ForEach(events.indices,id:\.self) { n in
+                    EventCard(e:events[n],work:work,mark:events[n].mark(records),open:Binding(get:{ opened.contains(n) },set:{ held = true; if $0 { opened.insert(n) } else { opened.remove(n) } })).equatable()
+                }
+                if !events.contains(where:\.live) { Workspace.working(status) }
+            }.padding(26)
         }
+        .scrollPosition($position)
+        // held일 때 nil을 주면 첫 줄의 .bottom이 다시 적용되므로 .top을 준다.
+        .defaultScrollAnchor(.bottom).defaultScrollAnchor(.top,for:.alignment).defaultScrollAnchor(held ? .top : .bottom,for:.sizeChanges)
+        .onScrollGeometryChange(for:[CGFloat].self) { let end = $0.contentSize.height - $0.containerSize.height; return [end,end - $0.contentOffset.y] } action: { old,new in
+            bottom = new
+            // 항목이 바뀐 것보다 먼저 불린다. 항목이 늘어 거리만 멀어졌으면 near를 그대로 두고, 위로 올렸거나 펼쳤을 때만 끈다.
+            if new[1] <= 80 { near = true } else if held || new[0] - new[1] < old[0] - old[1] - 0.5 { near = false }
+        }
+        .onScrollPhaseChange { scrolling = $1 != .idle }
+        .onChange(of:events) {
+            guard near, !scrolling, !held else { return }
+            // 긴 항목이 들어오면 어림한 높이가 한 프레임에 두 번 바뀌는데 한 번만 알려 준다. 다음 프레임부터 남은 거리를 확인해 맞춘다.
+            Task { for _ in 0..<8 {
+                try? await Task.sleep(for:.milliseconds(20))
+                guard near, !scrolling, !held else { return }
+                if bottom[1] > 0.5 { position.scrollTo(y:bottom[0]) }
+            } }
+        }
+        .task(id:held) { if held { try? await Task.sleep(for:.milliseconds(300)); held = false } }   // 펼치는 움직임은 0.15초이다.
     }
+}
+
+private struct EventCard: View, Equatable {
+    let e:AnalysisJob.Event, work:[(id:String,name:String)], mark:String?, open:Binding<Bool>
+    // open은 비교하지 않는다. 펼침은 OrchDisclosure가 스스로 다시 그린다.
+    nonisolated static func == (a:EventCard,b:EventCard) -> Bool { a.e == b.e && a.mark == b.mark && a.work.elementsEqual(b.work,by:==) }
+    var body: some View { Workspace.eventCard(e,work:work,mark:mark,open:open) }
 }
 
 /// 에이전트가 실행하려는 명령을 보여 주고 답을 받는 카드. 여러 개가 기다리면 하나씩 보여 준다. 명령은 샌드박스 밖에서 실행되므로 판단할 내용을 모두 버튼보다 위에 둔다.
@@ -370,3 +432,170 @@ private struct ExtraInstruction: View {
         }
     }
 }
+
+#if AGENT_CHECK
+/// 검사에서 앱처럼 상태를 바꿔 갱신하는 진행 과정 화면.
+private final class FeedState: ObservableObject { @Published var feed:EventFeed; @Published var id = 0; init(_ feed:EventFeed) { self.feed = feed } }
+private struct FeedHost: View { @ObservedObject var state:FeedState; var body: some View { state.feed.id(state.id) } }
+
+extension Workspace {
+    /// 진행 과정 화면은 짧은 목록이 화면을 넘어도 새 항목을 따라 내려가고, 위를 보는 동안에는 움직이지 않고, 위로 올리면서 보아도 항목이 빠지거나 순서가 바뀌지 않으며, 맨 아래에서 펼쳐도 화면이 그대로이다. 창은 화면에 올리지 않는다.
+    static func checkFeed() {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        func feed(_ count:Int,tail:String = "",more:String = "",thought:Bool = false) -> EventFeed {
+            var events = (0..<count).map { n in
+                let kind = ["진행 설명","파일 읽기","검색"][n % 3]
+                return AnalysisJob.Event(kind:kind,title:kind == "진행 설명" ? "" : "\(n).swift",text:"항목 \(n)" + (n == 62 ? tail : "") + (n == 65 ? more : ""))
+            }
+            if thought { events.append(AnalysisJob.Event(kind:"생각",title:"",text:String(repeating:"This is a reasoning summary. ",count:105))) }
+            return EventFeed(events:events,work:[],records:[],status:"끝")
+        }
+        let window = NSWindow(contentRect:NSRect(x:0,y:0,width:920,height:780),styleMask:[.titled],backing:.buffered,defer:true)
+        window.isReleasedWhenClosed = false
+        let state = FeedState(feed(3))
+        let host = NSHostingView(rootView:FeedHost(state:state))
+        window.contentView = host; window.setContentSize(NSSize(width:920,height:780))
+        defer { window.contentView = nil }
+        /// 조건이 맞을 때까지 최대 5초 기다린다.
+        @discardableResult func wait(_ done:() -> Bool) -> Bool {
+            let limit = Date().addingTimeInterval(5)
+            repeat {
+                host.layoutSubtreeIfNeeded(); RunLoop.main.run(until:Date().addingTimeInterval(0.02))
+                if done() { return true }
+            } while Date() < limit
+            return false
+        }
+        func pause(_ seconds:Double) { let end = Date().addingTimeInterval(seconds); wait { Date() >= end } }
+        /// 앞의 배치가 끝난 뒤에 바꾼다. 앱은 1초마다 갱신한다.
+        func show(_ view:EventFeed) { pause(0.3); state.feed = view }
+        func views(_ view:NSView) -> [NSView] { [view] + view.subviews.flatMap(views) }
+        var scroll = NSScrollView(), document = NSView()
+        var clip:NSClipView { scroll.contentView }
+        /// 지금 화면의 스크롤 뷰를 찾는다. old는 새로 열기 전의 것이며, 새것이 나타날 때까지 기다린다.
+        func attach(replacing old:NSScrollView?) {
+            precondition(wait {
+                guard let new = views(host).compactMap({ $0 as? NSScrollView }).filter({ $0 !== old }).max(by:{ ($0.documentView?.frame.height ?? 0) < ($1.documentView?.frame.height ?? 0) }), let content = new.documentView else { return false }
+                scroll = new; document = content
+                return true
+            },"스크롤 화면이 없음")
+        }
+        attach(replacing:nil)
+        /// 앞의 배치가 끝난 뒤에 화면을 새로 연다.
+        func reopen(_ view:EventFeed) { pause(0.3); state.id += 1; state.feed = view; attach(replacing:scroll) }
+        func gap() -> CGFloat { clip.documentRect.maxY - clip.bounds.maxY }
+        /// 보이는 항목의 번호와 문서 안의 세로 위치. 위에서부터 센다.
+        func visible() -> [(y:CGFloat,n:Int)] {
+            views(document).compactMap { view -> (y:CGFloat,n:Int)? in
+                guard let field = view as? NSTextField, !field.isHiddenOrHasHiddenAncestor else { return nil }
+                let frame = field.convert(field.bounds,to:document), line = field.attributedStringValue.string.prefix { !$0.isNewline }
+                guard frame.intersects(clip.documentVisibleRect), line.hasPrefix("항목 "), let n = Int(line.dropFirst(3)) else { return nil }
+                return (frame.minY,n)
+            }.sorted { $0.y < $1.y }.reduce(into:[]) { list,item in
+                if let last = list.last, last.n == item.n, abs(last.y - item.y) <= 1 { return }
+                list.append(item)
+            }
+        }
+        /// 사용자의 스크롤로 처리되도록 휠 이벤트를 스크롤 뷰에 직접 전달한다. step이 양수이면 위로 올라간다.
+        func wheel(_ step:Int32) {
+            for (dy,phase) in [(0,1),(step,2),(step,2),(step,2),(0,4)] as [(Int32,Int64)] {
+                let e = CGEvent(scrollWheelEvent2Source:nil,units:.pixel,wheelCount:1,wheel1:dy,wheel2:0,wheel3:0)!
+                e.setIntegerValueField(.scrollWheelEventIsContinuous,value:1); e.setIntegerValueField(.scrollWheelEventScrollPhase,value:phase)
+                scroll.scrollWheel(with:NSEvent(cgEvent:e)!)
+                RunLoop.main.run(until:Date().addingTimeInterval(0.02))
+            }
+        }
+        func follows(_ last:Int) -> Bool { visible().last?.n == last && abs(gap()) <= 1 }
+        func scrollToBottom() {
+            for _ in 0..<100 where gap() > 1 {
+                let y = clip.bounds.minY
+                wheel(-100)
+                if !wait({ clip.bounds.minY > y + 1 }) { break }
+            }
+        }
+        var long = false
+        for n in 3...16 {
+            if n > 3 { show(feed(n)) }
+            precondition(wait {
+                long = document.frame.height > clip.bounds.height
+                let shown = visible()
+                guard shown.last?.n == n - 1, let first = shown.first else { return false }
+                return long ? abs(gap()) <= 1 : first.n == 0 && first.y - clip.bounds.minY <= 60
+            },"화면을 넘는 항목을 따라 내려가지 않음: \(n)개, \(gap())")
+        }
+        precondition(long,"16개가 화면보다 짧음")
+        reopen(feed(60))
+        precondition(wait { document.frame.height > clip.bounds.height && follows(59) },"맨 아래에서 시작하지 않음: \(gap())")
+        // 항목이 바뀐 직후, 맨 아래로 옮기기를 되풀이하는 동안에 올린다.
+        pause(0.3); state.feed = feed(61)
+        RunLoop.main.run(until:Date().addingTimeInterval(0.05))
+        clip.scroll(to:NSPoint(x:0,y:clip.bounds.minY - 500)); scroll.reflectScrolledClipView(clip)
+        pause(0.5)
+        precondition(gap() > 400,"항목이 바뀐 직후에 올리면 맨 아래로 돌아감: \(gap())")
+        scrollToBottom()
+        precondition(wait { follows(60) },"맨 아래로 돌아가지 못함: \(gap())")
+        show(feed(63))
+        precondition(wait { follows(62) },"새 항목을 따라 내려가지 않음: \(gap())")
+        let height = document.frame.height
+        show(feed(63,tail:"\n둘째 줄\n셋째 줄\n넷째 줄"))
+        precondition(wait { document.frame.height > height && follows(62) },"길어진 항목을 따라 내려가지 않음: \(gap())")
+        let grown = document.frame.height
+        show(feed(63,tail:String(repeating:"\n줄",count:39)))
+        precondition(wait { document.frame.height > grown && follows(62) },"40줄 항목을 따라 내려가지 않음: \(gap())")
+        let tall = document.frame.height
+        show(feed(63,tail:"\n둘째 줄\n셋째 줄\n넷째 줄"))
+        precondition(wait { document.frame.height < tall && follows(62) },"줄어든 항목에서 맨 아래를 벗어남: \(gap())")
+        wheel(100)
+        precondition(wait { gap() > 100 && !visible().isEmpty },"위로 올라가지 않음: \(gap())")
+        pause(0.5)
+        guard let before = visible().first else { preconditionFailure("보이는 항목이 없음") }
+        let position = before.y - clip.bounds.minY
+        show(feed(66,tail:"\n둘째 줄\n셋째 줄\n넷째 줄"))
+        pause(0.5)
+        let after = visible().first, moved = after.map { $0.y - clip.bounds.minY - position }
+        precondition(after?.n == before.n && abs(moved ?? .infinity) <= 1,"위를 보는 중에 화면이 움직임: \(before.n) → \(String(describing:after?.n)), \(String(describing:moved))")
+        scrollToBottom()
+        precondition(wait { follows(65) },"맨 아래로 돌아가지 못함: \(gap())")
+        // 스크롤 막대처럼 단계를 알리지 않는 스크롤로 올렸다가 맨 아래 가까이 돌아온다.
+        func move(to y:CGFloat) { clip.scroll(to:NSPoint(x:0,y:y)); scroll.reflectScrolledClipView(clip); pause(0.3) }
+        move(to:clip.bounds.minY - 500)
+        move(to:clip.documentRect.maxY - clip.bounds.height - 40)
+        show(feed(66,tail:"\n둘째 줄\n셋째 줄\n넷째 줄",more:"\n둘째 줄\n셋째 줄\n넷째 줄"))
+        precondition(wait { abs(gap()) <= 1 },"단계 없이 돌아온 뒤 따라 내려가지 않음: \(gap())")
+        show(feed(66,tail:"\n둘째 줄\n셋째 줄\n넷째 줄"))
+        precondition(wait { follows(65) },"맨 아래로 돌아가지 못함: \(gap())")
+        var seen = Set<Int>(), shown = [Int]()
+        for _ in 0..<100 {
+            precondition(wait {
+                shown = visible().map(\.n)
+                return !shown.isEmpty && zip(shown,shown.dropFirst()).allSatisfy { $1 == $0 + 1 }
+            },"항목이 빠지거나 순서가 바뀜: \(shown)")
+            seen.formUnion(shown)
+            if clip.bounds.minY <= 0.5 { break }
+            let y = clip.bounds.minY
+            wheel(100); wait { clip.bounds.minY < y - 1 }
+        }
+        precondition(seen == Set(0..<66),"보이지 않은 항목: \(Set(0..<66).subtracting(seen).sorted())")
+        // 맨 아래에서 "추론 과정"을 눌러 펼친다.
+        scrollToBottom()
+        precondition(wait { follows(65) },"맨 아래로 돌아가지 못함: \(gap())")
+        let collected = document.frame.height
+        show(feed(66,tail:"\n둘째 줄\n셋째 줄\n넷째 줄",thought:true))
+        precondition(wait { document.frame.height > collected && abs(gap()) <= 1 },"추론 과정을 따라 내려가지 않음: \(gap())")
+        pause(0.5)
+        guard let top = visible().first else { preconditionFailure("보이는 항목이 없음") }
+        let place = top.y - clip.bounds.minY, closed = document.frame.height, area = scroll.convert(scroll.bounds,to:nil)
+        // 아래에서 63 = 여백 26 + 진행 표시 17 + 간격 12 + 줄 높이의 절반 8
+        let point = NSPoint(x:area.minX + 110,y:area.minY + 63)
+        // NSControl은 마우스를 떼는 이벤트를 계속 기다리므로 누르지 않는다.
+        guard let target = host.hitTest(host.superview!.convert(point,from:nil)), !(target is NSControl) else { preconditionFailure("누를 뷰가 없음") }
+        func mouse(_ type:NSEvent.EventType) -> NSEvent {
+            NSEvent.mouseEvent(with:type,location:point,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:window.windowNumber,context:nil,eventNumber:0,clickCount:1,pressure:type == .leftMouseDown ? 1 : 0)!
+        }
+        target.mouseDown(with:mouse(.leftMouseDown)); RunLoop.main.run(until:Date().addingTimeInterval(0.03)); target.mouseUp(with:mouse(.leftMouseUp))
+        precondition(wait { document.frame.height > closed },"펼쳐지지 않음")
+        pause(0.5)
+        let kept = visible().first, shift = kept.map { $0.y - clip.bounds.minY - place }
+        precondition(kept?.n == top.n && abs(shift ?? .infinity) <= 1 && gap() > 100,"펼칠 때 화면이 움직임: \(top.n) → \(String(describing:kept?.n)), \(String(describing:shift)), \(gap())")
+    }
+}
+#endif

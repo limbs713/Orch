@@ -745,6 +745,7 @@ private struct AccountEditor: View {
         precondition(legacy.root == nil && legacy.todo == nil && legacy.tools.isEmpty && legacy.rules == nil && legacy.directory == FileManager.default.temporaryDirectory.appendingPathComponent("orch-\(legacy.id)"))
         try AnalysisJob.check()
         try streams(tooling:tooling,todo:todo)
+        MainActor.assumeIsolated { Workspace.checkFeed() }
     }
     /// 진행 상황 표시: 요약과 진행 설명의 구분, 끝나지 않은 항목, 이어 읽기, 지금 하는 일, 결과 JSON 추출, 공통 안내.
     static func streams(tooling:String,todo:[String]) throws {

@@ -157,10 +157,29 @@ struct AnalysisJob: Codable, Identifiable {
     @MainActor private static var readers:[UUID:(reader:EventReader,offset:UInt64)] = [:]
     /// 화면이 1초마다 부르므로 지난번에 읽은 위치 뒤만 읽는다.
     @MainActor func events() -> [Event] {
+        let state = read(Self.readers[id])
+        keep(state)
+        return state.reader.events
+    }
+    /// 기록을 한 번이라도 읽었는지. 읽었으면 `events()`가 늘어난 부분만 읽는다.
+    @MainActor var isRead:Bool { Self.readers[id] != nil }
+    /// 처음 여는 작업의 기록을 메인 스레드 밖에서 해석한다. 그동안 다른 화면이 먼저 읽었으면 그 결과를 그대로 쓴다.
+    @MainActor func load() async {
+        let state = await Task.detached(priority:.userInitiated) { read(nil) }.value
+        if Self.readers[id] == nil { keep(state) }
+    }
+    private func read(_ last:(reader:EventReader,offset:UInt64)?) -> (reader:EventReader,offset:UInt64) {
+        // 순서를 기다리는 동안 에이전트가 바뀌면(`renewed`) 같은 id에 이전 CLI의 해석기가 남아 있다.
+        var (reader,offset) = last.flatMap { $0.reader.cli == agent.cli ? $0 : nil } ?? (EventReader(cli:agent.cli),0)
+        guard let output = try? FileHandle(forReadingFrom:file("stdout")) else { return (reader,offset) }
         defer { try? output.close() }
         if let size = try? output.seekToEnd(), size < offset { reader = EventReader(cli:agent.cli); offset = 0 }
         if (try? output.seek(toOffset:offset)) != nil, let data = try? output.readToEnd() { reader.read(data); offset += UInt64(data.count) }
+        return (reader,offset)
+    }
+    @MainActor private func keep(_ state:(reader:EventReader,offset:UInt64)) {
         if Self.readers[id] == nil { Self.readers = Self.readers.filter { FileManager.default.fileExists(atPath:Self.folder($0.key).path) } }
+        Self.readers[id] = state
     }
 }
 
@@ -181,7 +200,10 @@ struct EventReader {
     }
     private func relative(_ path:String) -> String { !cwd.isEmpty && path.hasPrefix(cwd + "/") ? String(path.dropFirst(cwd.count + 1)) : path }
     private func line(_ command:String) -> String { command.split(whereSeparator:\.isNewline).joined(separator:" ") }
+    /// 도구의 결과는 수만 자일 수 있으므로 보여 줄 앞부분만 줄로 나눈다.
     private func clip(_ text:String,lines:Int = .max) -> String {
+        let head = text.prefix(1500).split(separator:"\n",omittingEmptySubsequences:false).prefix(lines).joined(separator:"\n")
+        return head.utf8.count == text.utf8.count ? head : head + "\n… (\(text.count - head.count)자 생략)"
     }
     private mutating func add(_ o:[String:Any]) {
         if cli == "Claude Code", let e = o["event"] as? [String:Any] {
@@ -535,6 +557,33 @@ extension AnalysisJob {
             let other = try make(rules:nil); defer { try? fm.removeItem(at:other.directory) }
             try Data().write(to:other.file("stdout")); _ = other.events()
             precondition(other.directory.deletingLastPathComponent().path == fm.temporaryDirectory.path && readers[job.id] != nil)
+        }
+        // 도구의 결과는 앞의 1500자 안에서 12줄까지만 남긴다.
+        func shown(_ result:String) throws -> [String] {
+            let lines:[[String:Any]] = [["type":"assistant","message":["content":[["type":"tool_use","id":"t","name":"Read","input":["file_path":"/a"]]]]],["type":"user","message":["content":[["type":"tool_result","tool_use_id":"t","content":result]]]]]
+            let raw = try lines.map { String(decoding:try JSONSerialization.data(withJSONObject:$0),as:UTF8.self) }.joined(separator:"\n")
+            return AnalysisJob.events(cli:"Claude Code",raw:raw).map(\.text)
+        }
+        let rows = (1...20).map { "\($0)번 줄" }, short = rows.prefix(12).joined(separator:"\n"), tall = rows.joined(separator:"\n"), wide = String(repeating:"한",count:2000), full = String(repeating:"한",count:1500), crlf = rows.joined(separator:"\r\n")
+        for (result,expected) in [(short,short),(full,full),(crlf,crlf),(tall,short + "\n… (\(tall.count - short.count)자 생략)"),(wide,String(repeating:"한",count:1500) + "\n… (500자 생략)")] {
+            let found = try shown(result); precondition(found == [expected],"\(found)")
+        }
+        // 화면 밖에서 읽어도 결과가 같고, 그 뒤에는 늘어난 부분을 이어 읽는다.
+        try MainActor.assumeIsolated {
+            let unread = try make(rules:nil); defer { try? fm.removeItem(at:unread.directory) }
+            func line(_ path:String) -> String { #"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"\#(path)","name":"Read","input":{"file_path":"\#(path)"}}]}}"# + "\n" }
+            try Data(line("/a").utf8).write(to:unread.file("stdout")); precondition(!unread.isRead)
+            var done = false; Task { @MainActor in await unread.load(); done = true }
+            let limit = Date().addingTimeInterval(5); while !done && Date() < limit { RunLoop.main.run(until:Date().addingTimeInterval(0.01)) }
+            precondition(done && unread.isRead && unread.events() == events(cli:agent.cli,raw:line("/a")))
+            let handle = try FileHandle(forWritingTo:unread.file("stdout")); try handle.seekToEnd(); try handle.write(contentsOf:Data(line("/b").utf8)); try handle.close()
+            precondition(unread.events().map(\.title) == ["/a","/b"])
+            // 폴더가 없을 때 읽은 작업의 에이전트가 바뀌면 새 CLI의 출력을 읽는다.
+            let queued = try make(rules:nil,create:false); precondition(queued.events().isEmpty)
+            let renewed = queued.renewed(Analyst(account:UUID(),cli:"Codex",model:"m",effort:"High",server:"",api:false))
+            try fm.createDirectory(at:renewed.directory,withIntermediateDirectories:false); defer { try? fm.removeItem(at:renewed.directory) }
+            try Data((#"{"type":"item.completed","item":{"type":"agent_message","text":"확인했습니다."}}"# + "\n").utf8).write(to:renewed.file("stdout"))
+            precondition(renewed.id == queued.id && renewed.events().count == 1)
         }
         try fm.removeItem(at:copy.directory); precondition(!exists(kept) && copy.directory == fm.temporaryDirectory.appendingPathComponent("orch-\(job.id)"))
 
