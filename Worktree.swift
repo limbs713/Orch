@@ -130,8 +130,15 @@ struct ProjectConfig: Codable {
         added = added?.map { $0 == path ? name : $0 }
     }
     /// 설정 화면에서 고치고 있는 값에 자동으로 바뀐 저장소 목록을 반영한다. 자동으로 바꿀 때는 순서를 유지하고 끝에만 추가하므로 같은 위치의 폴더끼리 비교한다.
+    /// 새로 합친 저장소의 경로를 돌려준다. 그 저장소는 분석 문서와 명령이 지워지지 않도록 저장된 값을 가져온다.
+    @discardableResult mutating func merge(from old:Self,to new:Self) -> [String] {
         let before = old.folders.map(\.path), after = new.folders.map(\.path)
         for (path,name) in zip(before,after) where path != name && !folders.contains(where:{ $0.path == name }) { rename(path,to:name) }
+        guard parent == new.parent else { return [] }   // 그 사이 화면에서 상위 폴더를 바꾸었거나 해제했다.
+        let shown = Set(folders.map(\.path))
+        add(after.dropFirst(before.count).filter { excluded?.contains($0) != true },automatic:true); added = new.added
+        let fresh = folders.map(\.path).filter { !shown.contains($0) }
+        _ = restore(fresh,from:new); return fresh
     }
     /// 상위 폴더에서 찾은 저장소로 설정과 스토리를 고친 결과. added는 새로 추가한 저장소이고, 이름만 바뀐 저장소는 넣지 않는다.
     /// 디스크에 없는 폴더는 그 폴더를 쓰던 스토리의 남은 worktree를 모두 가진 저장소를 새로 하나만 찾았을 때 이름이 바뀐 것으로 본다. 분리한 디스크의 폴더는 바꾸지 않는다. 근거가 없으면 폴더를 그대로 두고 새 저장소를 따로 추가한다.
@@ -1678,6 +1685,11 @@ enum Worktree {
         // 설정 화면에서 입력하고 있는 값은 그대로 두고 저장소 목록만 반영한다
         var draft = one, renamed = one; draft.build = "typed"; draft.exclude(path("app")); renamed.folders[3].path = path("ads"); _ = renamed.connect(outside.path); renamed.added = [outside.path]
         var changed = draft; changed.release(); draft.merge(from:one,to:renamed); precondition(names(draft) == ["web","api","ads","outside"] && draft.build == "typed" && draft.excluded == [path("batch"),path("app")] && draft.added == [outside.path],"\(names(draft))")
+        // 새로 합친 저장소는 저장된 분석 문서와 명령을 가져오고, 그 경로만 돌려준다
+        let base = ProjectConfig(path:"/w/app"); var next = base, screen = base; next.add(["/w/new"]); next.set(ProjectConfig(path:"/w/new",build:"make",document:"문서"))
+        let fresh = screen.merge(from:base,to:next); precondition(fresh == ["/w/new"] && screen.folder("/w/new").build == "make" && screen.folder("/w/new").document == "문서","\(fresh) \(screen.folder("/w/new"))")
+        precondition(screen.merge(from:base,to:next).isEmpty)
+        var hidden = base; hidden.excluded = ["/w/new"]; precondition(hidden.merge(from:base,to:next).isEmpty && hidden.folders.map(\.path) == ["/w/app"],"화면에서 제외한 저장소를 되살렸습니다.")
         changed.merge(from:one,to:renamed); precondition(changed.folders.isEmpty && changed.parent == nil && changed.added == nil,"화면에서 해제한 상위 폴더의 저장소를 추가했습니다: \(names(changed))")
 
         // 연결을 해제할 때 영향을 받는 스토리

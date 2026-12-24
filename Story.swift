@@ -629,6 +629,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         try checkNoAPI(); print("API가 없는 태스크 확인 완료")
         try checkChanges(); print("API 변경 안내와 분리된 태스크 확인 완료")
         try checkSpec(); try checkMissing(); print("되풀이되는 명세의 줄, 만드는 태스크가 없는 API의 안내 확인 완료")
+        try await checkAsking(); print("명령 승인 요청의 상태와 답, 항상 허용의 저장과 삭제, 알림을 눌렀을 때의 화면 확인 완료")
         try checkEditing(); print("확인 창과 자동 승인, 다시 나누기와 태스크 추가의 조건, 질문 목록, 상대 태스크에 요청하는 API 확인 완료")
         checkRemoval(); print("삭제할 수 있는 조건과 삭제한 뒤의 화면, 확인 문구 확인 완료")
         try checkUnits(); print("태스크를 부르는 말과 승인 단계 설정 확인 완료")
@@ -1508,6 +1509,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         _ = renderers.last?.cgImage; return screen!
     }
     /// 명령 승인 요청의 상태와 답하기, "항상 허용"의 저장과 삭제, 알림에 대한 응답. 작업 폴더는 임시 위치에 만든다.
+    @MainActor static func checkAsking() async throws {
         let fm = FileManager.default, a = story(), project = UUID().uuidString, renamed = UUID().uuidString, elsewhere = UUID().uuidString
         defer { for name in [project,renamed,elsewhere] { ProjectConfig.remove(name) }; try? fm.removeItem(at:AnalysisJob.jobs) }
         var items = [piece(a.id,"backend"),piece(a.id,"frontend"),Feature.samples[2],Feature.samples[2]]; for i in items.indices { items[i].project = i == 3 ? elsewhere : project }
@@ -1543,6 +1545,12 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         commit(project,as:project) { precondition(w.answer(.always,to:late)) }; precondition(allowed(project) == [["mvn b","mvn c","mvn late"],nil],"\(allowed(project))")
         commit(project,as:renamed) { ProjectConfig.allow("mvn c",false,project:project,folder:back) }; precondition(allowed(renamed) == [["mvn b","mvn late"],nil] && allowed(project).isEmpty && w.items[0].project == renamed,"\(allowed(renamed))")
 
+        // 화면이 열려 있는 동안 저장소가 추가되고 분석까지 끝났으면, 저장해도 저장소와 문서가 남고 그 저장소만 새로 포함한 것으로 표시한다.
+        let opened = ProjectConfig.load(renamed), extra = "/w/added-\(renamed)"; var now = opened; now.add([extra]); now.set(ProjectConfig(path:extra,build:"make",document:"문서")); now.added = [extra]; now.save(renamed)
+        w.saveProject(renamed,as:renamed,opened,from:opened)
+        let merged = ProjectConfig.load(renamed); precondition(merged.folders.map(\.path) == opened.folders.map(\.path) + [extra] && merged.folder(extra).document == "문서" && merged.folder(extra).build == "make" && merged.added == [extra],"\(merged.folders.map(\.path)) \(merged.added ?? [])")
+        now = merged; now.folders = now.folders.filter { $0.path != extra }; now.added = nil; now.save(renamed)
+
         // 지우면 저장된 값과 같은 폴더를 쓰는 실행 중인 작업에서 지운다. 다른 폴더와 다른 프로젝트의 작업은 그대로이다.
         w.forget("mvn b",project:renamed,folder:back); let rules = try dirs.map { try Command.rules(in:$0).allowed }
         precondition(allowed(renamed) == [["mvn late"],nil] && rules == [["mvn b ","mvn late"],["mvn b","mvn b "],["mvn b ","mvn c"],["mvn b","mvn b "]],"\(allowed(renamed)) \(rules)")
@@ -1557,6 +1565,12 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         let side = try ask(1,"t3","npm test"); precondition(w.answer(.always,to:side) && allowed(renamed) == [["mvn late"],["npm test"]] && allowed(elsewhere) == [nil],"\(allowed(renamed))")
         // 작업이 끝나 jobs에서 빠지면 요청도 사라진다.
         _ = try ask(1,"t2","mvn d"); w.readRequests(); precondition(w.requests.count == 1); w.jobs = [:]; w.readRequests(); precondition(w.requests.isEmpty)
+
+        // 저장소 분석만 실행 중이어도 App Nap을 막는다. 검사 프로그램에는 에이전트 설정이 없어서 실제 분석은 시작하지 않고 끝난다.
+        let idle = live(items), queue = AnalysisQueue.shared; idle.checkNotices(); precondition(notifier.activity == nil)
+        queue.add(["/없는 저장소 \(project)"]); idle.checkNotices(); precondition(queue.busy && notifier.activity != nil)
+        for _ in 0..<2000 where queue.busy { try await Task.sleep(for:.milliseconds(1)) }
+        idle.checkNotices(); precondition(!queue.busy && notifier.activity == nil)
     }
     }
     @MainActor static func checkEditing() throws {

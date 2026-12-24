@@ -371,6 +371,12 @@ extension Workspace {
                 let next = f.project == old ? 0 : items[..<index].filter { $0.project != old }.count
     }
     /// 프로젝트 설정 화면의 내용을 저장한다. old는 화면을 열 때의 이름이고 새 프로젝트이면 비어 있다.
+    /// opened는 화면의 값과 마지막으로 맞춘 저장된 설정이다.
+    func saveProject(_ old:String,as name:String,_ config:ProjectConfig,from opened:ProjectConfig? = nil) {
+        var config = config; let saved = ProjectConfig.load(old)
+        // 화면이 열려 있는 동안 저장된 변경을 합친다. 화면에 보여 준 저장소만 확인한 것으로 본다.
+        let new = opened.map { config.merge(from:$0,to:saved) } ?? []
+        config.added = new.isEmpty ? nil : new; config.keepAllowed(from:saved)
         // 화면에서 폴더를 정하지 않았으면, 화면이 열려 있는 동안 자동으로 연결했거나 확인 창에서 사용하지 않기로 한 결과를 유지한다.
         if config.vaultFolder == nil && config.vaultOff == nil { config.vaultFolder = saved.vaultFolder; config.vaultOff = saved.vaultOff }
         if config.vaultOff == false { config.vaultOff = nil }
@@ -435,6 +441,7 @@ extension Workspace {
     let results = PassthroughSubject<(path:String,value:RepositoryAnalysis,renew:Bool),Never>()
     /// 문서를 Obsidian에 저장하지 못한 이유
     @Published private(set) var vaultErrors = [String:String]()
+    var busy:Bool { !running.isEmpty || !waiting.isEmpty }
     /// 끝나지 않은 분석. 중지한 분석도 에이전트가 끝날 때까지 남아 있다.
     private var tasks = [String:Task<Void,Never>]()
     /// 사용자가 다시 분석하게 해서 명령도 새로 반영할 저장소
@@ -663,6 +670,13 @@ private struct ProjectEditor<Settings:View>: View {
     /// 저장된 저장소 목록을 디스크와 맞추고, 화면에서 고치고 있는 값에 반영한다.
     private func rescan() async {
         guard !original.isEmpty else { return }
+        await refresh()
+        sync(); queue.add(queue.pending(saved))
+    }
+    /// 그동안 저장된 변경을 화면에서 고치고 있는 값에 반영한다.
+    private func sync() {
+        guard !original.isEmpty else { return }
+        let now = ProjectConfig.load(original); config.merge(from:saved,to:now); saved = now
     }
     /// 화면에 보여 준 폴더의 명령만 확인한다.
     private func confirmCommands(_ shown:ProjectConfig) { var item = config.folder(shown.path); item.confirmCommands(shown.unconfirmedCommands.map(\.command)); config.set(item) }
@@ -817,6 +831,7 @@ private struct ProjectEditor<Settings:View>: View {
                     let text = Command.visible(list[i])
                     HStack(alignment:.firstTextBaseline,spacing:12) {
                         Text(verbatim:text).textSelection(.enabled).fixedSize(horizontal:false,vertical:true); Spacer(minLength:0)
+                        Button("삭제") { forget(list[i],current); sync() }.buttonStyle(OrchButton(.danger,small:true)).fixedSize().accessibilityLabel("\(text) 삭제")
                     }.padding(.leading,12).padding(.vertical,6).padding(.trailing,4).background(.white,in:RoundedRectangle(cornerRadius:9))
                 }
             }.padding(12).background(mist,in:RoundedRectangle(cornerRadius:12))

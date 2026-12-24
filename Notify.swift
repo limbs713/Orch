@@ -173,6 +173,8 @@ enum NoticeAccess { case unknown, undecided, off, silent, on }
     var stories: [NoticeStory]?   // 마지막으로 확인한 상태. 다음 확인에서 비교할 기준이다.
     private var wanted = [String:Notice](), cleared = Set<String>()
     var missed = MissedNotices()
+    private var asking: Task<Bool,Never>?
+    private(set) var activity: NSObjectProtocol?
     var on: Set<NoticeKind> { enabledNotices(choices) }
 
     // 앱 실행이 끝나기 전에 delegate가 있어야 알림을 눌러 실행한 경우에도 응답을 받는다. 권한은 이유를 알 수 있을 때 묻도록 여기서 묻지 않는다.
