@@ -136,6 +136,7 @@ struct Feature: Codable {
         if managed && step > 0 && !ready { return "설계 전" }
         if step == 7 { return stageTitle }
         if step == 0 && requirements.isEmpty { return "분석 전" }
+        if confirming { return "확인 대기" }
         return waiting ? "승인 대기" : step >= 4 ? "검증 중" : "진행 중"
     }
     /// manual은 자동으로 승인하는 단계가 멈춘 동안 사용자가 직접 승인했는지를 나타낸다.
@@ -854,6 +855,9 @@ class MemoryDefaults: UserDefaults {
             var x = built; x.failed = broken; x.analysisError = broken ? nil : "중단"; x.repairCount = 2; x.goBack()
             assert(x.step == 2 && x.completedTasks == nil && x.implementationNote == nil && !x.failed && x.analysisError == nil && x.repairCount == 0 && !x.hasNextResult)
         }
+        // 상세 설계를 다시 열면 예전 구현의 자동 수정 횟수를 지운다. 다시 구현할 때 첫 번째 실행으로 센다.
+        var redone = built; redone.repairCount = 3; redone.invalidate(after:2); redone.reopen(2,reason:"설계 변경 및 재승인"); redone.advance()
+        assert(redone.step == 3 && (redone.repairCount ?? 0) == 0,"\(redone.step) \(redone.repairCount ?? 0)")
         built.step = 4; built.goBack(); assert(built.step == 4 && built.completedTasks == [0,1])
         // A changed decision drops results even without a design level
         var loose = Feature.samples[0]; loose.step = 0; loose.decisions = [AnalysisDecision(question:"복사한 목록의 이름은?",choices:["원래 이름","이름 뒤에 번호"],requirementIDs:["FR-01-01"])]

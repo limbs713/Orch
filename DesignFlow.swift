@@ -183,6 +183,7 @@ extension Feature {
         }
         if let level = designLevel { designLevel = min(level,stage) }
         completedTasks = nil; implementationNote = nil; unitEvidence = nil; qualityConfirmed = nil; commandChanges = commandChanges?.filter { $0.key == 3 }
+        repairCount = nil   // 예전 설계로 구현할 때 센 횟수이므로, 새 설계의 첫 번째 구현을 자동 수정으로 세지 않게 한다.
         // 빈 목록은 다시 생성해야 한다는 뜻이다. 항목을 지우면 recoverTestFiles가 예전 테스트를 찾아 다시 등록한다.
         results = nil; observations = nil; failed = false; testFiles = (testFiles ?? [:]).mapValues { _ in [] }; testError = nil
         if affected {

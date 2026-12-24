@@ -203,6 +203,8 @@ extension Feature {
     var unreflected:Bool { managed && step == 3 && blocker == nil && revisions[3] != nil }
     /// 구현을 마친 뒤 자동으로 다음 단계로 넘어갈지. 명령이 기존 테스트를 바꿨거나 수정 요청을 반영하지 않았을 수 있으면 사용자가 확인하고 직접 넘어간다.
     var continues:Bool { step == 3 && blocker == nil && (commandChanges?[3] ?? []).isEmpty && !unreflected }
+    /// 구현은 통과했지만 자동으로 넘어가지 않고 사용자의 확인을 기다리는 상태. 명령이 기존 테스트를 바꿨거나 고칠 내용을 반영하지 않았을 수 있다.
+    var confirming:Bool { managed && step == 3 && blocker == nil && analysisError == nil && !continues }
     /// 에이전트가 찾은 구현 결함으로 구현 단계에 돌아간다. 테스트 단계에서 찾은 결함은 빌드로 확인할 수 없으므로 수정 요청으로도 남겨서, 고치지 않고 통과하면 사용자가 확인하게 한다.
     mutating func reopenImplementation(_ message:String,from stage:Int) { reopen(3,reason:message); repairReason = message; if stage > 3 { revisions[3] = message } }
     /// 실패 기록을 받고 자동으로 다시 실행한 에이전트가 아무것도 고치지 않았으면, 반복해도 결과가 같으므로 자동 수정을 멈춘다.

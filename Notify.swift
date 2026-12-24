@@ -95,6 +95,10 @@ struct NoticeStory: Equatable {
                 add(.decision,0,"결정할 사항 \(open.count)건에 답해 주세요","\(stages[0]) · " + brief(open[0]) + (open.count > 1 ? " 외 \(open.count-1)건" : ""))
             } else if f.step < 3 && f.ready && f.waiting && f.blocker == nil {
                 add(.approval,f.step,"\(stages[f.step]) 결과를 승인해 주세요","승인하면 \(stages[f.step+1]) 단계를 시작합니다.")
+            } else if f.confirming {
+                // 알림은 잠금 화면에도 보일 수 있으므로 파일의 이름은 넣지 않는다.
+                let count = f.commandChanges?[3]?.count ?? 0
+                add(.next,3,"구현 결과를 확인해 주세요",(count > 0 ? "명령이 기존 테스트 \(count)개를 바꿨습니다. " : "") + (f.unreflected ? "고칠 내용을 전달했지만 에이전트가 고친 파일이 없습니다. " : "") + "변경 파일을 확인한 뒤 ‘\(stages[f.nextStep])로 이동’을 누르면 이어집니다.",request:"3.confirm")
             } else if let next {
                 // 단계 안에서 상태가 바뀌면 예전 알림을 지우고 새로 알리도록 식별자에 버튼을 넣는다.
                 let name = stages[f.step], (title,body) = switch next {
@@ -455,6 +459,22 @@ func noticeCheck() throws {
     let testing = edited(built) { $0.step = 4 }, files = edited(testing) { $0.testFiles = [4:["a_test.py"],5:["b_test.py"],6:["c_test.py"]] }, tested = passing(files), later = edited(tested) { $0.step = 5 }
     let generate = "\(id).next.4.generate", run = "\(id).next.4.run", move = "\(id).next.4.move"
     assert(files.testRoot == nil && tested.testRoot == nil && [built,testing,files,tested,later].map { todo($0).map(\.id) } == [[],[generate],[run],[move],["\(id).next.5.run"]])
+    // 구현을 통과했지만 자동으로 넘어가지 않으면 이유와 함께 확인을 요청한다. 자동으로 넘어가면 알리지 않는다.
+    let implemented = edited(built) { $0.finishImplementation(["a.swift"],sources:["a.swift"]) }, confirm = "\(id).next.3.confirm", ending = "변경 파일을 확인한 뒤 ‘단위 테스트로 이동’을 누르면 이어집니다."
+    assert(implemented.continues && !implemented.confirming && todo(implemented).isEmpty && implemented.status == "진행 중")
+    let altered = edited(implemented) { $0.commandChanges = [3:["secret_test.py","b_test.py"]] }, ignored = edited(built) { $0.revisions[3] = "고쳐 주세요."; $0.finishImplementation([],sources:["a.swift"]) }, twice = edited(ignored) { $0.commandChanges = altered.commandChanges }
+    let tests = "명령이 기존 테스트 2개를 바꿨습니다. ", request = "고칠 내용을 전달했지만 에이전트가 고친 파일이 없습니다. "
+    for (f,reason) in [(altered,tests),(ignored,request),(twice,tests + request)] {
+        made = change([built],[f],on:all,was:true)
+        assert(made.post.map(\.id) == [confirm] && made.clear.isEmpty && made.post[0].kind == .next && made.post[0].stage == 3 && made.post[0].title == "구현 결과를 확인해 주세요" && made.post[0].body == reason + ending,"\(made)")
+        assert(f.state(busy:false) == .waiting && f.status == "확인 대기" && todo(f) == made.post && openNotices([NoticeStory(f,busy:false)!],on:base).map(\.id) == [confirm],f.status)
+        // 같은 상태의 반복과 보고 있는 스토리는 알리지 않는다. 다시 실행하면 지우고, 다시 멈추면 또 알리고, 다음 단계로 이동하면 지운다.
+        assert(change([f],[f],on:all) == ([],[]) && change([built],[f],viewing:id,was:true).post.isEmpty && change([built],[f],on:quiet,was:true).post.isEmpty)
+        assert(change([f],[f],on:all,busy:true) == ([],[confirm]) && change([f],[f],on:all,was:true).post.map(\.id) == [confirm])
+        let moved = edited(f) { $0.advance() }; made = change([f],[moved],on:all); assert(moved.step == 4 && made.post.map(\.id) == [generate] && made.clear == [confirm],"\(moved.step) \(made)")
+        // 실패하거나 직접 중단했으면 확인을 요청하지 않는다.
+        assert(todo(edited(f) { $0.failed = true }).map(\.id) == ["\(id).problem.3"] && todo(edited(f) { $0.analysisError = "오류" }).map(\.id) == ["\(id).problem.3"] && todo(edited(f) { $0.analysisError = "작업을 중단했습니다." }).isEmpty)
+    }
     // 구현이 끝나면 생성, 파일을 만들면 실행, 통과하면 이동을 알린다. 같은 일을 진행 소식으로 다시 알리지 않는다.
     made = change([built],[testing],on:all,was:true)
     assert(made.post.map(\.id) == [generate] && made.post[0].stage == 4 && made.post[0].title == "단위 테스트를 생성해 주세요" && made.post[0].body == "구현이 끝났습니다. ‘테스트 생성’을 누르면 담당 에이전트가 테스트 파일을 작성합니다.")
