@@ -39,6 +39,11 @@ enum Markdown {
                 text = lines[(end + 1)...].joined(separator:"\n")
             }
         }
+        let body = prepare(text), head = blocks; lazy var lines = body.components(separatedBy:"\n")
+        /// 해석하지 못했거나, 표의 칸이나 인용과 목록의 단계가 너무 많아 그릴 때 화면이 멈추는 문서는 원문을 그대로 표시한다.
+        // ponytail: 표 하나만 넓어도 문서 전체를 원문으로 표시한다. 그 표만 바꾸려면 블록마다 원문의 줄 범위를 구해야 한다.
+        func source() -> [Block] { blocks = head; add(split:literal(text),[],gap:12,then:4) { _,_ in .text }; return blocks }
+        guard let parts = read(body) else { return source() }
         var i = 0
         while i < parts.count {
             let part = parts[i], first = part.path.first; i += 1
@@ -53,11 +58,13 @@ enum Markdown {
                 default: break
                 }
             }
+            if frames.count > 50 { return source() }
             let near = (blocks.last?.frames ?? []).compactMap(\.list), gap = CGFloat(frames.contains { !$0.marker.isEmpty } && frames.contains { f in near.contains { $0 == f.list } } ? 6 : 12)
             if part.html { add(split:literal(trimmed(restore(part.runs[0].text,raw:true))),frames,gap:gap,then:4) { _,_ in .text }; continue }
             if let table = part.path.first(where:{ if case .table = $0.kind { true } else { false } }), case .table(let columns) = table.kind {
                 var cells = [part]; while i < parts.count, parts[i].path.contains(where:{ $0.identity == table.identity }) { cells.append(parts[i]); i += 1 }
                 let rows = grid(cells,columns.count,lines), width = rows.map(\.count).max() ?? 0, full = rows.map { $0 + Array(repeating:AttributedString(),count:width - $0.count) }
+                if width > 60 { return source() }
                 // ponytail: 열 너비를 조각마다 따로 정하므로 50행이 넘는 표는 조각마다 열 너비가 다를 수 있다. 맞춰야 하면 해석할 때 너비를 재서 넘긴다.
                 for start in stride(from:1,to:max(full.count,2),by:50) { add(.table(columns,[full[0]] + full[start..<max(start,min(start + 50,full.count))]),AttributedString(),start == 1 ? frames : frames.map { Frame(id:$0.id,list:$0.list) },gap:start == 1 ? gap : 0) }
                 continue

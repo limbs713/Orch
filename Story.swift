@@ -1521,6 +1521,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         // Agent 화면은 태스크와 태스크를 나누는 스토리를 같은 함수로 읽는다. 나누는 스토리의 id는 items에 없다.
         var plain = Feature.samples[2]; plain.workID = UUID(); let own = Self.story(), board = screen(changed + [plain],stories:[own])
         let task = board.agentInfo(u,1), split = board.agentInfo(own.id,0), usual = board.agentInfo(plain.workID!,0)
+        precondition(split.name == own.title && split.title == "태스크 나누기" && split.work.isEmpty && usual.name == plain.title && usual.title == plain.agentWork(0).title)
         // 나눈 이유가 없으면 어떻게 만든 태스크인지 알린다.
         var part = ui; part.part?.reason = "이유"; precondition(part.partReason == "이유"); part.part?.reason = nil; precondition(part.partReason == "직접 추가한 태스크입니다."); part.part?.origin = s; precondition(part.partReason == "다른 태스크에서 분리한 태스크입니다.")
 

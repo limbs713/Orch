@@ -746,6 +746,7 @@ private struct AccountEditor: View {
         try AnalysisJob.check()
         try streams(tooling:tooling,todo:todo)
         MainActor.assumeIsolated { Workspace.checkFeed() }
+        print("Agent settings round trip, deletion, stale assignments, stream events, tool events, todo cards, live progress, incremental reading, Korean guide, tool selection, command job folders, time limits, restarts without Bash, progress feed scrolling and unread cards passed")
     }
     /// 진행 상황 표시: 요약과 진행 설명의 구분, 끝나지 않은 항목, 이어 읽기, 지금 하는 일, 결과 JSON 추출, 공통 안내.
     static func streams(tooling:String,todo:[String]) throws {

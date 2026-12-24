@@ -87,7 +87,10 @@ extension Workspace {
         let linked = saved.filter { $0.paths.contains(path) }
         return (folderTitle(path,in:queue.running + queue.waiting + linked.flatMap(\.paths)),linked.map(\.name))
     }
+    /// 작업의 이름, 지금 하는 일, 맡은 요구사항의 번호와 이름. 태스크를 나누는 작업의 id는 스토리의 id이다.
+    func agentInfo(_ id:UUID,_ stage:Int) -> (name:String,title:String,work:[(id:String,name:String)]) {
         let item = items[id], (title,ids) = item.agentWork(stage)
+        return (item.agentName,title,zip(ids,item.activeRequirements.map(\.name)).map { (id:$0,name:$1) })
     }
     /// 지금 하는 일 한 줄. 에이전트가 끝났거나 아직 응답이 없으면(current가 nil) 앱이 알린 상태의 마지막 줄을 쓴다.
     func agentStatus(_ id:UUID,_ job:AnalysisJob,_ current:String?) -> String {
@@ -113,6 +116,7 @@ extension Workspace {
         }.padding(.horizontal,26).frame(height:54)
     }
     private func sessionFeed(_ id:UUID,_ job:AnalysisJob,work:[(id:String,name:String)] = []) -> some View {
+        FeedLoader(job:job,wait:Self.working("진행 과정을 불러오고 있습니다.").frame(maxWidth:.infinity,maxHeight:.infinity)) {
             TimelineView(.periodic(from:.now,by:1)) { _ in
                 let events = job.events()
                 EventFeed(events:events,work:work,records:events.contains { $0.call != nil } ? Command.records(in:job.directory) : [],status:agentStatus(id,job,events.isEmpty ? nil : "다음 작업을 준비하고 있습니다."))
@@ -131,6 +135,7 @@ extension Workspace {
         }.background(Color.white)
     }
     func sessionView(_ id:UUID,_ job:AnalysisJob) -> some View {
+        let (name,title,work) = agentInfo(id,job.stage), split = stories[id] != nil
         return VStack(spacing:0) {
             sessionHeader(name,help:name,cut:cut(id),title:title,job:job,queued:queued(id),stop:{ tasks[id]?.cancel() }) {
                 if split { Button("스토리 보기") { focus(index,story:id) } }
@@ -147,6 +152,7 @@ extension Workspace {
     }
     /// 끝나지 않은 일을 알리는 한 줄.
     static func working(_ text:String) -> some View { ProgressView(text).progressViewStyle(OrchSpinner()).font(.callout).foregroundStyle(.secondary).padding(.horizontal,16) }
+    @ViewBuilder static func eventCard(_ e:AnalysisJob.Event,work:[(id:String,name:String)],mark:String?,open:Binding<Bool>) -> some View {
         let text = e.text.trimmingCharacters(in:.whitespacesAndNewlines)
         if e.kind == "진행 설명" {
             HStack(alignment:.firstTextBaseline,spacing:8) {
@@ -256,6 +262,11 @@ extension Workspace {
         }
     }
     private func statusLine(_ id:UUID,_ job:AnalysisJob,work:[(id:String,name:String)] = []) -> some View {
+        FeedLoader(job:job,wait:Text("진행 상황을 불러오고 있습니다.")) {
+            TimelineView(.periodic(from:.now,by:1)) { _ in
+                let status = agentStatus(id,job,AnalysisJob.now(job.events(),work:work))
+                Text(codeText(status)).help(status)
+            }
     }
     func recentCard(_ i:Int) -> some View {
         let tokens = item.runTokens ?? last.map { $0.input + $0.output }
@@ -283,10 +294,14 @@ extension Workspace {
     }
 }
 
+/// 처음 여는 작업의 기록은 메인 스레드 밖에서 해석하고, 그동안 안내(wait)를 보여 준다. 작업이 바뀌면 다시 읽도록 `.id(job.id)`를 붙여서 쓴다.
+struct FeedLoader<Wait:View,Content:View>: View {
+    let job:AnalysisJob, wait:Wait
     @ViewBuilder let content:() -> Content
     @State private var loaded = false
     var body: some View {
         if loaded || job.isRead { content() }
+        else { wait.task { await job.load(); loaded = true } }
     }
 }
 
@@ -596,6 +611,18 @@ extension Workspace {
         pause(0.5)
         let kept = visible().first, shift = kept.map { $0.y - clip.bounds.minY - place }
         precondition(kept?.n == top.n && abs(shift ?? .infinity) <= 1 && gap() > 100,"펼칠 때 화면이 움직임: \(top.n) → \(String(describing:kept?.n)), \(String(describing:shift)), \(gap())")
+        var images = [Data]()
+        for (n,name) in ["가","나","가"].enumerated() {
+            try! fm.createDirectory(at:job.directory,withIntermediateDirectories:false); defer { try? fm.removeItem(at:job.directory) }
+            try! Data((#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"Read","input":{"file_path":"\#(path)"}}]}}"# + "\n").utf8).write(to:job.file("stdout"))
+            let board = Workspace(jobs:[story.id:job],items:[],stories:[story],unread:[],vaultLink:nil,folders:[:])
+            func image() -> Data { let map = view.bitmapImageRepForCachingDisplay(in:view.bounds)!; view.cacheDisplay(in:view.bounds,to:map); return map.tiffRepresentation! }
+            window.contentView = view; view.layoutSubtreeIfNeeded()
+            precondition(!job.isRead,"메인 스레드에서 기록을 해석함: \(n)")
+            let height = view.fittingSize.height; if n < 2 { images.append(image()) }
+            precondition(wait { view.layoutSubtreeIfNeeded(); return job.isRead },"기록을 읽지 않음: \(n)")
+            pause(0.3)
+        }
     }
 }
 #endif

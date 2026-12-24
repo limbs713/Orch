@@ -372,6 +372,12 @@ extension Workspace {
                     ProgressView().progressViewStyle(OrchSpinner())
                     VStack(alignment:.leading,spacing:6) {
                         if !queued {
+                            FeedLoader(job:job,wait:Text("진행 상황을 불러오고 있습니다.")) {
+                                TimelineView(.periodic(from:.now,by:1)) { _ in
+                                    let status = agentStatus(story.id,job,AnalysisJob.now(job.events(),work:[]))
+                                    Text(codeText(status)).lineLimit(2).help(status)
+                                }
+                            }.id(job.id)
                         }
                         Group { if queued { Text(job.agent.summary) } else { elapsedTime(job,prefix:job.agent.summary + " · ") } }.font(.callout).foregroundStyle(.secondary)
                     }

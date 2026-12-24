@@ -1397,6 +1397,10 @@ final class MockVault: @unchecked Sendable {
         check("[![배지](https://a.b/i.svg)](https://a.b)",["![배지](https://a.b/i.svg)"]); check("![`코드`\n글](https://a.b/$x$.png)",["![코드글](https://a.b/$x$.png)"])
         // 깨진 문서와 빈 문서
         check("```js\n닫지 않음 [[a]]\n\n==b==",["code(js) 닫지 않음 [[a]]\n\n==b=="]); check("---",["---"]); check("---\n글",["---","글"]); check("---\n---\n글",["글"]); check("",[]); check(repositoryMarker,[]); check("\n \n",[])
+        // 칸이 60개를 넘는 표나 50단계를 넘는 인용과 목록이 있으면 그릴 때 화면이 멈추므로 글자를 빠뜨리지 않고 문서 전체를 원문으로 표시합니다.
+        func cells(_ count:Int,_ text:String = "칸") -> String { "|" + String(repeating:text + "|",count:count) }
+        for text in ["\(cells(100))\n\(cells(100,"-"))\n\(cells(100,"값"))","|a|b|\n|-|-|\n\(cells(100))",String(repeating:">",count:100) + "글",String(repeating:"- ",count:100) + "글"] { check("---\na: 1\n---\n# 앞\n\n\(text)\n\n뒤 **끝**",["a=1","# 앞\n\n\(text)\n\n뒤 **끝**"]) }
+        check("\(cells(60))\n\(cells(60,"-"))\n\n" + String(repeating:">",count:50) + "글",[String(repeating:"l",count:60) + " " + cells(60).dropFirst().dropLast(),String(repeating:"> ",count:50) + "글"])
         // 긴 문서는 나누어 표시하고, 이어지는 조각에는 기호를 두지 않습니다.
         let rows = (1...100).map(String.init), text = rows.joined(separator:"\n"), long = Markdown.parse("- \(rows.joined(separator:"\n  "))\n\n```\n\(text)\n```\n\n|머리|\n|-|\n\(text)")
         let pieces = long.map { b -> String in
