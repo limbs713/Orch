@@ -430,6 +430,7 @@ extension AnalysisJob {
         func printed() throws -> String { String(decoding:try Data(contentsOf:output).dropFirst(Int(start)),as:UTF8.self) }
         task.standardOutput = writer
         task.standardError = try FileHandle(forWritingTo:file("stderr"))
+        // 앱을 종료해서 남은 분석 에이전트는 다시 실행한 앱이 이어받지 않고 사본을 지우므로, 읽던 사본이 없어지면 스스로 끝낸다.
         guard !stopped() else { throw CancellationError() }
         try task.run()
         // 워커가 먼저 죽으면 앱이 이 기록으로 에이전트를 찾아 끝낸다. 쓰지 못해도 워커가 끝낼 수 있으므로 계속한다.
@@ -676,6 +677,15 @@ extension AnalysisJob {
         precondition(r.calls == [all] && r.error?.contains("종료 코드 15)") == true && text(r.job,"agent") == text(r.job,"expected"),"\(r) \(text(r.job,"agent")) \(text(r.job,"expected"))")
         r = try run("echo $$ > first; \(start); exec sleep 30",second:"echo $$ > self; sleep 0.3; \(start); \(finish)")
         precondition(r.calls == [all,fallback] && r.error == nil && text(r.job,"agent").hasPrefix(text(r.job,"self") + " ") && text(r.job,"first") != text(r.job,"self"),"\(r) \(text(r.job,"agent"))")
+        // 읽기 전용 작업은 실행 중에 읽던 사본이 지워지면 에이전트까지 끝낸다. 파일을 고치는 작업은 폴더가 없어져도 이 이유로 멈추지 않는다.
+        for (writes,sleep,expected) in [(nil,5,"작업을 취소했습니다."),(false,5,"작업을 취소했습니다."),(true,1,nil)] as [(Bool?,Int,String?)] {
+            var job = try make(rules:nil); defer { try? fm.removeItem(at:job.directory) }
+            let place = source.appendingPathComponent(UUID().uuidString), script = job.file("claude"), since = Date(); job.root = place.path; job.writes = writes
+            try fm.createDirectory(at:place,withIntermediateDirectories:false); try Data("#!/bin/sh\n\(start); \(finish); (sleep 0.3; rmdir '\(place.path)') & exec sleep \(sleep)\n".utf8).write(to:script); try fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:script.path)
+            var error:String?; do { try job.execute(job.tools,limit:1200) { _ in AgentCommand(executable:script.path,arguments:[],environment:["PATH":"/usr/bin:/bin"]) } } catch let e { error = e.localizedDescription }
+            let spent = Date().timeIntervalSince(since), agent = text(job,"agent").split(separator:" "), alive = Command.born(Int32(agent[0])!).map(String.init) == String(agent[1])
+            precondition(error == expected && !alive && !exists(place) && exists(job.file("result.txt")) == (writes == true) && (writes == true || spent < 5),"사본이 지워진 작업 \(String(describing:writes)): \(error ?? "정상 종료") \(alive) \(spent)")
+        }
         func sleeper(_ body:String = "") throws -> (process:Process,pid:Int32,born:UInt64) {
             let p = Process(), ready = source.appendingPathComponent(UUID().uuidString); p.executableURL = URL(fileURLWithPath:"/bin/sh"); p.arguments = ["-c",body + "touch '\(ready.path)'; exec sleep 30"]; try p.run()
             for _ in 0..<3000 where !exists(ready) { Thread.sleep(forTimeInterval:0.01) }
