@@ -573,6 +573,7 @@ extension Feature {
     }
 }
 
+#if CHECK
 /// 메모리에만 두는 설정 저장소. `UserDefaults(suiteName:)`는 도메인을 지워도 설정 파일이 남는다.
 class MemoryDefaults: UserDefaults {
     private var values = [String:Any]()

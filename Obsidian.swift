@@ -15,12 +15,16 @@ struct VaultLink: Codable, Equatable {
     static var saved:Self? {
         get { UserDefaults.standard.data(forKey:key).flatMap { try? JSONDecoder().decode(Self.self,from:$0) } }
         set {
+            // 앱에서는 같은 저장소이다. 검사는 register로 연결을 정하므로 읽을 때는 UserDefaults.standard를 쓴다.
+            if let newValue { ProjectConfig.defaults.set(try? JSONEncoder().encode(newValue),forKey:key) } else { ProjectConfig.defaults.removeObject(forKey:key) }
             NotificationCenter.default.post(name:changed,object:nil)
         }
     }
     /// 프로젝트의 문서 폴더를 만들 상위 폴더. nil은 정하지 않은 것이고 빈 글자는 vault의 최상위이다. 다시 연결하면 이어서 쓰도록 연결을 해제해도 지우지 않는다.
     static let parentKey = "orch.obsidian.parent.v1"
     static var parent:String? {
+        get { ProjectConfig.defaults.string(forKey:parentKey) }
+        set { ProjectConfig.defaults.set(newValue,forKey:parentKey) }
     }
     static func open(vault:String?,path:String) -> URL? {
         let query = [("vault",vault),("file",path)].compactMap { name,value in value.map { "\(name)=\(Integration.encoded($0))" } }
@@ -1532,7 +1536,9 @@ final class MockVault: @unchecked Sendable {
         try await Task.sleep(for:.seconds(1.2)); precondition(locked.count == 3 && VaultClient.ready); mock.clear()
         // 폴더를 지정하지 않은 프로젝트에서는 요청하지 않습니다. 연결하지 않은 경우는 위에서 확인했습니다.
         let idle = try await Workspace(items:[topic],unread:["저장 복원 실패"]).consult(topic,stage:1) { text in preconditionFailure(text) }; precondition(idle.isEmpty && mock.with { $0.log }.isEmpty)
+        var linked = ProjectConfig(); linked.vaultFolder = "docs"; linked.save(topic.project)
         let active = try await Workspace(items:[topic],unread:["저장 복원 실패"]).consult(topic,stage:1) { _ in }; precondition(active.contains("주간 예보 정책") && !mock.calls("search_vault_smart").isEmpty); VaultClient.login = nil
+        ProjectConfig.remove(topic.project)
         // 기록: 순서가 바뀌거나 삭제되어도 다른 스토리에 남기지 않고, 문서 내용은 저장하지 않습니다. 새 필드가 없는 데이터도 읽습니다.
         var list = [story("앞"),topic]; let before1 = list[0].history.count
         list.reverse(); list.refer(topic.workID,mixed.references,stage:1)
@@ -1579,6 +1585,7 @@ final class MockVault: @unchecked Sendable {
         let first = name("첫 프로젝트"), repository = "/w/app-\(id)"; precondition(!VaultFolders.wanted(first))
         try await save("",as:first,ProjectConfig(path:repository,build:"make",document:"# 하는 일",analyzedCommit:"c1",analyzedAt:Date(timeIntervalSince1970:1)))
         precondition(folder(first) == nil && shared.states.isEmpty && VaultFolders.wanted(first) && mock.with { $0.log }.isEmpty)
+        VaultLink.parent = "work"
         try await save(first,as:first,draft(first) { $0.unit = "make test" })
         precondition(folder(first) == "Work/\(first)" && made() == ["Work/\(first)"] && ProjectConfig.load(first).unit == "make test" && shared.asking == nil && shared.states.isEmpty,"\(folder(first) ?? "") \(made())")
         let note = "Work/\(first)/저장소 분석/app-\(id).md"; try await wait("분석 문서를 저장하지 않음") { mock.with { $0.files[note] } == repositoryMarker + "# 하는 일" }
@@ -1689,6 +1696,7 @@ final class MockVault: @unchecked Sendable {
         vaults.use(group[2]); precondition(folder(group[2]) == nil && vaults.asking == nil && vaults.prompt == nil); try connect(mock.url)
         weak var released:VaultFolders?; do { let vault = VaultFolders(); released = vault }; precondition(released == nil,"알림을 구독한 인스턴스가 해제되지 않음")
         // 만드는 동안 상위 폴더를 바꾸면 이전 상위 폴더에 연결하지 않는다.
+        clear(); reset(); mock.with { $0.delay = { tool,_ in tool == "search_vault" ? 0.2 : 0 } }; defer { VaultLink.parent = nil }
         many.make(group); try await wait("요청하지 않음") { !mock.calls("search_vault").isEmpty }; many.move(to:"",making:[group[3]]); precondition(many.states == [group[3]:.working]); try await settle(many)
         precondition(group.map(folder) == [nil,nil,nil,"C \(id)"] && made() == ["C \(id)"] && many.states.isEmpty,"\(group.map(folder)) \(made())")
         print("프로젝트 폴더 자동 생성: 경로와 번호, 저장, 같은 이름의 폴더, 지정 해제, 연결 실패, 여러 프로젝트, 도구 없음, 읽을 수 없는 응답, 문서를 불러오는 중인 vault, 만드는 동안의 변경, vault 변경 확인 완료")

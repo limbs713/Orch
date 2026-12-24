@@ -220,6 +220,12 @@ struct ProjectConfig: Codable {
         let kinds = unconfirmedCommands.map { $0.kind + " 명령" }
         return kinds.isEmpty ? nil : "‘\((path as NSString).lastPathComponent)’의 \(kinds.joined(separator:"과 "))은 아직 확인하지 않아서 실행하지 않았습니다. 프로젝트 설정의 ‘빌드 및 테스트’에서 확인해 주세요."
     }
+#if CHECK
+    // 검사 프로그램이 ~/Library/Preferences에 파일을 남기지 않게 한다. 파일을 지워도 cfprefsd가 다시 만든다.
+    static let defaults:UserDefaults = MemoryDefaults()
+#else
+    static let defaults = UserDefaults.standard
+#endif
     private static let namesKey = "orch.project.names"
     static var names: [String] { defaults.stringArray(forKey:namesKey) ?? [] }
     static func load(_ project:String) -> Self {
