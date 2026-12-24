@@ -109,6 +109,7 @@ actor VaultClient {
     @MainActor static var ready:Bool { login != nil && login?.username == VaultLink.saved?.server }   // 키체인을 조회하지 않고 요청할 수 있는지
     /// 단계에서 문서를 찾을 때의 제한 시간. 플러그인이 의미 검색 모델을 처음 불러올 때 오래 걸릴 수 있다.
     static let patience = 45.0
+    // quiet는 단계를 실행할 때 사용합니다. 키체인 조회가 실패한 뒤에는 단계마다 확인 창을 띄우지 않고, 사용자가 직접 다시 시도할 때까지 기다립니다.
     @MainActor static func saved(quiet:Bool = false,timeout:TimeInterval = 15,load:@escaping @Sendable () async throws -> Login? = { try await Login.loadDetached(origin:VaultLink.origin) }) async throws -> VaultClient {
         guard let link = VaultLink.saved else { throw VaultError(.other,"앱 설정의 Obsidian에서 먼저 연결해 주세요.") }
         if login?.username != link.server {
@@ -539,7 +540,11 @@ extension VaultClient {
         // 저장소 분석 문서와 이 스토리의 설계 폴더는 세지 않는다. 남는 문서가 모두 참조할 수 있는 개수이면 검색하지 않고 읽는다.
         // 세지 않는 문서도 읽어서 첫 줄의 표식으로 거르므로, 사용자가 그 폴더에 직접 넣은 문서는 빠지지 않는다.
         let most = 5, story = VaultPath.name(f.vaultName)
+        let aside = named.filter { row in apart.contains { VaultPath.key(row.name).hasPrefix($0) } }, skipped = Set(aside), others = named.filter { !skipped.contains($0) }
         var exact = [String](), similar = [String]()
+        let few = listed?.truncated == false && others.count <= most
+        // ponytail: `저장소 분석` 폴더에 사용자가 직접 넣은 문서가 많으면 관련도와 관계없이 이름순으로 앞의 문서만 고른다. 필요하면 그때 검색으로 바꾼다.
+        if few { exact = (others + aside).map(\.path) }
         else {
             let title = VaultReferences.words([topic[0]])
             var scores = [String:Double](), stop = half()
@@ -578,6 +583,7 @@ extension VaultClient {
             }
             reads -= 1
             guard let body = VaultReferences.safe(raw) else { continue }
+            let part = body.text.unicodeScalars.prefix(min(few && others.count == most ? 4_800 : 6_000,left))
             left -= part.count; omitted = omitted || body.omitted
             let title = path.components(separatedBy:.newlines).joined(separator:" ").replacingOccurrences(of:"<",with:"(").replacingOccurrences(of:">",with:")") + (body.cut || part.count < body.text.unicodeScalars.count ? " · 앞부분" : "")
             text += "\n\n<<<문서 시작 \(mark) · \(title)>>>\n\(String(part))\n<<<문서 끝 \(mark)>>>"
@@ -1761,6 +1767,12 @@ final class MockVault: @unchecked Sendable {
         for (folder,marker) in [("저장소 분석",repositoryMarker),("Orch/주간 예보",docMarker(topic.workID!)),("Orch/" + tagged,docMarker(topic.workID!))] {
             mock.with { m in m.files = ["docs/밖 1.md":"가","docs/밖 2.md":"나","docs/\(folder)/직접.md":"다"]; for i in 0..<20 { m.files["docs/\(folder)/\(i).md"] = marker + "예보" }; m.log = [] }
             let few = try await consult().references; precondition(Set(few.documents.map(\.name)) == ["밖 1.md","밖 2.md",folder + "/직접.md"] && few.notice == nil && mock.calls("search_vault").isEmpty,"\(folder) \(few)")
+        }
+        // 검색하지 않고 읽는 문서가 5개이면 문서당 한도를 줄여 마지막 문서도 빠지지 않는다.
+        for (count,limit) in [(5,4_800),(4,6_000)] {
+            mock.with { m in m.files = Dictionary(uniqueKeysWithValues:(0..<count).map { ("docs/\($0).md",String(repeating:"漢",count:7_000)) }); m.log = [] }
+            let full = try await consult(), sizes = full.text.components(separatedBy:"<<<문서 시작").dropFirst().map { $0.count { $0 == "漢" } }
+            precondition(sizes == Array(repeating:limit,count:count) && full.references.documents.count == count && full.text.components(separatedBy:" · 앞부분>>>").count == count + 1 && mock.calls("search_vault").isEmpty,"\(count) \(sizes)")
         }
         // 목록이 잘리면 세지 않은 문서가 있을 수 있으므로 검색한다.
         mock.with { m in m.files = Dictionary(uniqueKeysWithValues:(0..<1001).map { ("docs/저장소 분석/\($0).md",repositoryMarker) }); m.delay = { _,_ in 0 }; m.similar = []; m.log = [] }
