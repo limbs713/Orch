@@ -708,6 +708,7 @@ struct RelatedDocuments: View {
 // MARK: 문서 보기
 struct DocumentSheet: View {
     let item:VaultDocument, folder:String, vault:String?, close:() -> Void
+    @State private var text:String?
     @State private var truncated = false
     @State private var error = ""
     @State private var tick = 0
@@ -723,13 +724,17 @@ struct DocumentSheet: View {
                 Button("닫기",action:close).keyboardShortcut(.cancelAction)
             }
             Divider()
+            if !error.isEmpty { HStack { Text(verbatim:error).foregroundStyle(.red); Spacer(); if text == nil { Button("다시 시도") { error = ""; tick += 1 } } } }
             if truncated { Text("문서가 길어 앞부분만 표시합니다. 전체 내용은 Obsidian에서 확인해 주세요.").foregroundStyle(amber) }
+            if let text {
+                ScrollView { MarkdownDocument(text:text).padding(18) }.panel()
             } else {
                 Group { if error.isEmpty { ProgressView("문서를 불러오는 중").progressViewStyle(OrchSpinner()) } else { Color.clear } }.frame(maxWidth:.infinity,maxHeight:.infinity)
             }
         }.padding(24).frame(width:760,height:600).foregroundStyle(ink).buttonStyle(OrchButton()).task(id:tick) {
             do {
                 let found = try await VaultClient.saved().read(item.path,in:folder)
+                if !Task.isCancelled { text = found.text; truncated = found.truncated }
             } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
         }
     }
@@ -1283,7 +1288,93 @@ final class MockVault: @unchecked Sendable {
     static func story(_ title:String,_ id:UUID = UUID()) -> Feature {
         var f = Feature.samples[3]; f.title = title; f.workID = id; f.designLevel = 2; f.complete(); precondition(f.completedAt != nil && f.managed); return f
     }
+    /// 문서 보기의 블록을 "바깥 구성, 종류, 글자"로 적는다. 인용은 `>`이고, 기호가 없는 목록 항목은 `-`이다. 모든 글자에서 원격 주소와 고정폭 글꼴의 원인, 남은 표식이 없는지도 확인한다.
+    static func shape(_ text:String,line:UInt = #line) -> [String] {
+        func plain(_ value:AttributedString) -> String {
+            for run in value.runs {
+                precondition(run.imageURL == nil && run.presentationIntent == nil && run.inlinePresentationIntent?.contains(.code) != true && (run.link == nil || ["http","https"].contains(run.link!.scheme!.lowercased())),"\(run)",line:line)
+                precondition(run.link?.absoluteString.contains("%F4%8F%BF") != true,"\(run)",line:line)
+            }
+            let shown = String(value.characters); precondition(!shown.unicodeScalars.contains { $0.value >= 0x10FFF0 },shown,line:line); return shown.replacingOccurrences(of:"\u{a0}",with:"`")
+        }
+        let blocks = Markdown.parse(text); precondition(blocks.first?.gap ?? 0 == 0 && blocks.map(\.id) == Array(blocks.indices),line:line)
+        return blocks.map { block in
+            let frames = block.frames.map { ($0.list == nil ? ">" : $0.marker.isEmpty ? "-" : $0.marker) + " " }.joined(), text = plain(block.text)
+            return frames + { switch block.kind {
+            case .text: text
+            case .heading(let level): "h\(level) " + text
+            case .callout(let kind): "[\(kind)] " + text
+            case .rule: "---"
+            case .code(let language,_,_): "code(\(language ?? "")) " + text
+            case .table(let columns,let rows): columns.map { $0.alignment == .center ? "c" : $0.alignment == .right ? "r" : "l" }.joined() + " " + rows.map { $0.map(plain).joined(separator:"|") }.joined(separator:" / ")
+            case .properties(let list): list.map { $0.name + "=" + $0.value }.joined(separator:"; ")
+            } }()
+        }
+    }
+    /// 문서 보기의 마크다운 해석
+    static func markdown() {
+        func check(_ text:String,_ expected:[String],line:UInt = #line) { let found = shape(text,line:line); precondition(found == expected,"\n\(found)\n\(expected)",line:line) }
+        func styled(_ text:String,_ match:(AttributedString.Runs.Run) -> Bool) -> [String] { Markdown.parse(text).flatMap { b in b.text.runs.filter(match).map { String(b.text[$0.range].characters) } } }
+        check(docMarker(UUID()) + "# 하나 `c`\n## 둘\n### 셋\n#### 넷\n##### 다섯\n###### 여섯\n#태그",["h1 하나 `c`","h2 둘","h3 셋","h4 넷","h5 다섯","h6 여섯","#태그"])
+        check("- 하나\n  - 둘\n    - 셋\n      - 넷\n\n        이어짐\n- [ ] 할 일\n- [x] 한 일\n\n3. 삼\n4. 사\n   ```sh\n   ls\n   ```",["• 하나","- ◦ 둘","- - ▪ 셋","- - - ▪ 넷","- - - - 이어짐","☐ 할 일","☑ 한 일","3. 삼","4. 사","- code(sh) ls"])
+        let gaps = Markdown.parse("- 가\n  - 나\n- 다\n\n글\n# 제목").map(\.gap); precondition(gaps == [0,6,6,12,20],"\(gaps)")
+        // 문서 속성: 읽을 수 없는 형식은 원문을 그대로 표시합니다.
+        check("---\ntags: [가, \"나\"]\nup: \"[[문서|이름]]\"\nlink: [[다른]]\n\nkeys:\n  - 하나\n- '둘'\nempty:\n시간: 10:20\n---\n본문",["tags=가, 나; up=이름; link=다른; keys=하나, 둘; empty=; 시간=10:20","본문"])
+        for text in ["a:\n  b: 1","a: |\n  글","a:\n  - b: 1","# 주석\na: 1","a: [\"b, c\", d]","a: 1\n- b","글"] { check("---\n\(text)\n---\n본문",["code() ---\n\(text)\n---","본문"]) }
+        // 표: 정렬, 칸 안의 |, 파서가 버리는 칸과 행
+        check("글\n\n> | a | b | c |\n> |:-:|--:|---|\n> | `x\\|y` | [[문서\\|이름]] | [[문서|이름]] |\n> | [[문서\\|]] |\n> |  | 빈칸 |\n> | 1 | 2 | 3 | 남는 `칸` | \\| |\n> |  |  |  | 앞이 빔 |\n> ||\n> |  |  |  | 끝 |\n\n글",["글","> crl a|b|c|| / `x|y`|이름|이름|| / 문서|||| / |빈칸||| / 1|2|3|남는 `칸`|\\| / |||앞이 빔| / |||| / |||끝|","글"])
+        check("> [!note]- 제목 **굵게**\n> 내용 [[문서|이름]]\n> - 목록\n>\n> > 안쪽\n\n> 글 [!note]\n\n- > [!tip]\n  > 글",["> [note] 제목 굵게","> 내용 이름","> • 목록","> > 안쪽","> 글 [!note]","• > [tip] ","- > 글"])
+        // 강조는 여러 조각에 걸칠 수 있고 코드와 링크의 =는 세지 않습니다. 앞에 이모지가 있어도 위치가 맞아야 합니다.
+        let marked = "😀==**굵게** 글== ==`a==b` 끝== a == b == c [x==y==z](https://a.b) 👨‍👩‍👧==é=="; check(marked,["😀굵게 글 `a==b` 끝 a == b == c x==y==z 👨‍👩‍👧é"])
+        precondition(styled(marked) { $0.backgroundColor == amber.opacity(0.18) } == ["굵게"," 글","\u{a0}","a==b","\u{a0}"," 끝","é"],"\(styled(marked) { $0.backgroundColor == amber.opacity(0.18) })")
+        let words = "**굵게** *기울임* ~~취소~~ `**코드**` ***둘***"; check(words,["굵게 기울임 취소 `**코드**` 둘"])
+        precondition(styled(words) { $0.inlinePresentationIntent != nil } == ["굵게","기울임","취소","둘"] && styled(words) { $0.foregroundColor == codeSpan("a").foregroundColor }.joined() == "\u{a0}**코드**\u{a0}")
+        // 문법으로 잘못 읽으면 글자나 숫자가 바뀌는 글: 물결표 하나, 괄호가 뒤따르는 위키링크, 머리글의 $, 줄마다 적은 날짜, 비교 연산자, 수식의 부등호
+        for text in ["기간은 10~20일, 비용은 30~40만 원입니다.","서버 A~D, 포트 80~90","a^2^ H~2~O"] { check(text,[text]) }
+        let range = "3~5명, ~~취소~~ 6~7명\n\n```\na ~ b ~ c\n```"; check(range,["3~5명, 취소 6~7명","code() a ~ b ~ c"]); precondition(styled(range) { $0.inlinePresentationIntent == .strikethrough } == ["취소"])
+        check("[[문서]](초안)을 참고합니다. [[문서|이름]](설명) [[문서]](초안 작성 중) [[1]](<https://a.b>)",["문서(초안)을 참고합니다. 이름(설명) 문서(초안 작성 중) [1]"])
+        check("| 금액($) | 단가($) | 비고 |\n|---|---|---|\n| $5 | $x$ | $6 |\n| 원($) | 엔($) | 끝 |",["lll 금액($)|단가($)|비고 / $5|$x$|$6 / 원($)|엔($)|끝"])
+        check("2026. 12. 24. 착수\n2026. 12. 26. 완료\n\n2026.\n\n- 2026. 12. 24. 착수\n\n> - 2026. 12. 27. 확인\n\n999. 목록",["2026. 12. 24. 착수\n2026. 12. 26. 완료","2026.","• 2026. 12. 24. 착수","> • 2026. 12. 27. 확인","999. 목록"])
+        // 날짜는 월이나 두 자리 연도로 시작해도 그대로 두고, 날짜 앞의 목록과 인용은 유지합니다. 날짜를 목록으로 읽어도 한 줄에서는 같은 글자로 보이므로 기호도 비교합니다.
+        for (text,shown,markers) in [("12. 24. 착수\n12. 26. 완료","12. 24. 착수\n12. 26. 완료",[[]]),("26. 12. 24. 착수\n26. 12. 26. 완료","26. 12. 24. 착수\n26. 12. 26. 완료",[[]]),("- 2026. 12. 24. 착수","• 2026. 12. 24. 착수",[["•"]]),("- > 2026. 12. 24. 착수","• > 2026. 12. 24. 착수",[["•",""]]),
+            ("1. 2026. 12. 24. 회의\n2. 2026. 12. 25. 회의","1. 2026. 12. 24. 회의|2. 2026. 12. 25. 회의",[["1."],["2."]]),("1. 하나\n2. 둘","1. 하나|2. 둘",[["1."],["2."]])] as [(String,String,[[String]])] {
+            check(text,shown.components(separatedBy:"|")); let found = Markdown.parse(text).map { $0.frames.map(\.marker) }; precondition(found == markers,"\(text) \(found)")
+        }
+        // 주소가 숫자나 물결표로 끝나는 링크도 링크로 남습니다.
+        let ends = "[ABC-12345](https://a.b/#/x?id=ABC-12345) 글 [가](https://a.b/2026)\n[나](https://a.b/~) (2026) <https://a.b/~x> https://a.b/~user/x [글](https://a.b/~user)"; check(ends,["ABC-12345 글 가\n나 (2026) https://a.b/~x https://a.b/~user/x 글"])
+        precondition(Markdown.parse(ends)[0].text.runs.compactMap(\.link).map(\.absoluteString) == ["https://a.b/#/x?id=ABC-12345","https://a.b/2026","https://a.b/~","https://a.b/~x","https://a.b/~user/x","https://a.b/~user"])
+        let compare = "if a==b && c==d, f(x)==y && `z`==1 && `w`==2, `a`==`b` && `c`==`d`, a==\"x\" && c==\"y\", a==b, c== d ==앞 == 뒤=="; check(compare,[compare])
+        let joined = "이것은==하나==입니다 😀==둘==😀 `코드`==셋== [글](https://a.b)==넷== ==API 다섯==`코드`"; check(joined,["이것은하나입니다 😀둘😀 `코드`셋 글넷 API 다섯`코드`"]); precondition(styled(joined) { $0.backgroundColor == amber.opacity(0.18) } == ["하나","둘","셋","넷","API 다섯"])
+        check("$$\nx\n> 0\n$$\n\n> $$\n> a\n> > 0\n> $$",["$$\nx\n> 0\n$$","> $$\na\n> 0\n$$"])
+        // 줄바꿈 하나도 줄을 바꿉니다.
+        check("첫 줄\n둘째 줄  \n셋째 줄\\\n넷째",["첫 줄\n둘째 줄\n셋째 줄\n넷째"]); check("가\r\n나\r다\r\n\r\n라",["가\n나\n다","라"])
+        // 링크는 http와 https만 열고 이름만 표시합니다.
+        let links = "[상대](./a.md) [자바](javascript:alert(1)) <a@b.co> [파일](file:///etc) [[1]](https://a.b) [웹](HTTPS://A.b/?q=[[x]]) https://a.b/?q=[[x]]"
+        check(links,["상대 자바 a@b.co 파일 [1] 웹 https://a.b/?q=[[x]]"]); precondition(styled(links) { $0.link != nil } == ["[1]","웹","https://a.b/?q=[[x]]"])
+        // 코드와 HTML 안의 글자는 하나도 바뀌지 않습니다.
+        let odd = #"[[a|b]] ==c== ![x](https://a.b "t") [r]: u ^[z](q: 1) $$ \frac{a}{b} $$ $x_1$ \$5 [](u) [^1] \\ \[[d]] ![[e_f]] &amp; \"#
+        check("```\n\(odd)\n```\n\n    \(odd)\n\n> - ~~~\n>     \(odd)\n>\n>   ~~~\n\n`` \(odd) ``\n\n<div>\(odd)</div>\n\n글 <b title='\(odd)'>",["code() " + odd,"code() " + odd,"> • code()   " + odd + "\n","`" + odd + "`","<div>\(odd)</div>","글 <b title='\(odd)'>"])
+        // 파서가 버리는 문법도 원문으로 남습니다.
+        for text in ["<!-- 주석 -->","앞 <!-- 안쪽 --> <b>태그</b><br>","<div>\n  글\n</div>","![](https://a.b/c.png)","![그림](https://a.b/c.png \"제목\")","![그림][a]","![[그림_1_|100]]","[글][a] [a] 각주[^1]","[a]: https://a.b \"숨은\"\n[^1]: https://a.b","글 [](https://a.b) [ ](x) 끝","^[글](a: 1)","$$\na_1 \\\\ b*c*d \\{x\\}\n= y\n$$","값 $a*b*c$은 $x$, $5와 $6, $\\alpha$",
+                     "**닫지 않음 [[문서 ==강조 ~~취소 `코드","[[ ]] [[|]] [[a]","a ==b","`"] { check(text,[text]) }
+        check("[![배지](https://a.b/i.svg)](https://a.b)",["![배지](https://a.b/i.svg)"]); check("![`코드`\n글](https://a.b/$x$.png)",["![코드글](https://a.b/$x$.png)"])
+        // 깨진 문서와 빈 문서
+        check("```js\n닫지 않음 [[a]]\n\n==b==",["code(js) 닫지 않음 [[a]]\n\n==b=="]); check("---",["---"]); check("---\n글",["---","글"]); check("---\n---\n글",["글"]); check("",[]); check(repositoryMarker,[]); check("\n \n",[])
+        // 긴 문서는 나누어 표시하고, 이어지는 조각에는 기호를 두지 않습니다.
+        let rows = (1...100).map(String.init), text = rows.joined(separator:"\n"), long = Markdown.parse("- \(rows.joined(separator:"\n  "))\n\n```\n\(text)\n```\n\n|머리|\n|-|\n\(text)")
+        let pieces = long.map { b -> String in
+            let marker = b.frames.map(\.marker).joined(), lines = String(b.text.characters).components(separatedBy:"\n").count
+            return switch b.kind { case .code(_,let first,let last): "code\(first ? "<" : "")\(last ? ">" : "") \(lines) \(b.gap)"; case .table(_,let rows): "\(String(rows[0][0].characters)) \(String(rows[1][0].characters))-\(String(rows.last![0].characters)) \(b.gap)"; default: "\(marker) \(lines) \(b.gap)" }
+        }
+        precondition(pieces == ["• 40 0.0"," 40 4.0"," 20 4.0","code< 40 12.0","code 40 0.0","code> 20 0.0","머리 1-50 12.0","머리 51-100 0.0"],"\(pieces)")
+        for (name,unit) in [("여러 블록","## 제목\n\n본문 **굵게** `코드` [링크](https://a.b)\n둘째 줄 [[문서|이름]]\n\n- 하나\n  - 둘\n\n| a | b |\n|--|--|\n| 1 | 2 |\n\n```\n  code\n```\n\n"),("빈 줄이 없는 문단","본문 **굵게** `코드` [링크](https://a.b) ==강조== [[문서|이름]] 10~20일\n"),("짧은 줄","줄 하나\n"),("닫지 않은 강조","==b ")] {
+            let whole = String(repeating:unit,count:300_000 / unit.utf8.count), start = Date(), count = Markdown.parse(whole).count
+            print("\(name) \(whole.utf8.count / 1000)KB를 블록 \(count)개로 나누는 데 \(String(format:"%.2f",Date().timeIntervalSince(start)))초")
+        }
+        print("문서 보기의 마크다운 해석 확인 완료")
+    }
     static func main() async throws {
+        markdown()
         let mock = try MockVault(); defer { mock.stop() }
         func client(_ timeout:TimeInterval = 15,token:String? = nil) throws -> VaultClient { try VaultClient(server:mock.url,token:token ?? mock.token,timeout:timeout) }
 
@@ -1389,6 +1480,7 @@ final class MockVault: @unchecked Sendable {
         // 저장소 분석 문서: Orch가 저장한 문서만 새 내용으로 덮어씁니다.
         mock.with { $0.files = ["docs/a.md":"사용자"]; $0.log = [] }
         let notes = try client(); try await notes.store("이전 문서",repository:"book/search",in:"docs"); try await notes.store("# 하는 일\n본문",repository:"book/search",in:"docs")
+        precondition(mock.with { $0.files } == ["docs/a.md":"사용자","docs/저장소 분석/book-search.md":repositoryMarker + "# 하는 일\n본문"] && shape(repositoryMarker + "# 하는 일\n본문") == ["h1 하는 일","본문"])
         mock.with { $0.files["docs/저장소 분석/Web.md"] = "직접 작성한 문서" }
         _ = await expect(.conflict) { try await notes.store("문서",repository:"web",in:"docs") }; precondition(mock.with { $0.files["docs/저장소 분석/Web.md"] == "직접 작성한 문서" && $0.files.count == 3 })
         // 완료한 스토리 저장

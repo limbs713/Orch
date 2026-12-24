@@ -225,6 +225,7 @@ struct ProjectSource: View {
                 }
             }
             if let text = item.document {
+                MarkdownDocument(text:text).id(path).padding(16).panel()
             }
         }
     }

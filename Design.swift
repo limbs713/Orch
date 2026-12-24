@@ -820,8 +820,15 @@ func codeText(_ text:String) -> AttributedString {
     return parts.indices.reduce(into:AttributedString()) { out, i in
         let inside = i % 2 == 1, open = inside && i == parts.count - 1
         var piece = AttributedString(open ? "`" + parts[i] : inside && parts[i].isEmpty ? "``" : parts[i])
+        if inside && !open && !parts[i].isEmpty { piece = codeSpan(parts[i]) }
         out += piece
     }
+}
+func codeSpan(_ text:String) -> AttributedString {
+    var pad = AttributedString("\u{a0}"); pad.kern = 1
+    var piece = pad + AttributedString(text) + pad
+    piece.backgroundColor = ink.opacity(0.08); piece.foregroundColor = Color(red:49/255,green:130/255,blue:246/255)
+    return piece
 }
 
 /// 기본 글꼴은 공백이 좁아 들여쓰기가 보이지 않으므로 표시할 때만 줄 앞 공백을 세 배로 늘립니다. 복사할 때는 원문을 씁니다.
