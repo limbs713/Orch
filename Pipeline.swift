@@ -121,6 +121,7 @@ extension Workspace {
                     items[id].invalidate(after:target); items[id].revisions[target] = message
                     items[id].gates[target] = true; items[id].analysisError = "설계를 다시 검토해 주세요. \(message)" + undone
                 } else if !cancelled && error is ImplementationDefect {
+                    items[id].reopenImplementation(message,from:stage)
                 }
             }
             // 여기부터는 await가 없으므로 위치를 한 번만 다시 구한다.
@@ -251,6 +252,7 @@ extension Workspace {
             if stage == 2 { updated.designFolders = current.folders }
         }
         guard let root else { throw PaneError(broken ?? "작업 폴더를 확인해 주세요.") }
+        let files:[String:String], edited:[String]   // edited는 이번 작업에서 실제로 바뀐 파일이다.
         if current.writes == true {
             do {
                 guard let snapshot = current.snapshot else { throw PaneError("작업 전 상태를 찾지 못했습니다. 변경 내역을 확인한 뒤 다시 실행해 주세요.") }
@@ -287,7 +289,12 @@ extension Workspace {
             originals = try JSONDecoder().decode([String:String].self,from:Data(contentsOf:job.file("originals")))
         }
         try Data().write(to:checkpoint,options:.atomic)
+        // 3단계는 existing이 비어 있어서, 같은 내용을 그대로 돌려준 파일은 전달한 원본과 비교해서 뺀다.
+        edited = changed.filter { stage != 3 || originals[$0.key] != $0.value }.keys.sorted()
+        if !changed.isEmpty { try Worktree.apply(changed,root:root,originals:originals) }
         }
+        if edited.isEmpty { items[id].history.append("\(stages[stage]) · " + (stage == 3 ? "에이전트가 새로 쓰거나 고친 파일이 없습니다. 이 \(original.unit)에서 이미 바꾼 소스를 빌드하고 함수를 대조합니다." : "에이전트가 예전 테스트를 확인하고 변경 없이 사용했습니다.")) }
+        if !files.isEmpty { items[id].history.append("\(stages[stage]) · " + files.keys.sorted().joined(separator:", ")) }
         if stage >= 4 {
             items[id].registerTests(files.keys.sorted(),stage:stage)
             return
@@ -299,7 +306,9 @@ extension Workspace {
         if evidence.passed {
             let missing = try await Task.detached { try Worktree.verifyFunctions(original.plans,root:root,base:base) }.value
             try Task.checkCancellation()
+            if !missing.isEmpty { items[id].haltsRepair(edited); throw ImplementationDefect(errorDescription:"변경된 소스에서 설계한 함수를 찾지 못했습니다: " + missing.joined(separator:", ")) }
             items[id].history.append("설계 대조 · 변경된 소스에서 함수 이름 \(original.plans.count)건 확인")
+            items[id].finishImplementation(edited,sources:made)
         } else {
             items[id].failed = true; items[id].repairReason = String(evidence.log.suffix(6000))
         }

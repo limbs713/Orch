@@ -671,6 +671,15 @@ private struct AccountEditor: View {
         b.models = [:]; s.update(b); precondition(s.rows[1] == Assignment())
         let cc = #"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking"}}}"#+"\n"+#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Che"}}}"#+"\n"+#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"ck"}}}"#+"\n"+#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text"}}}"#+"\n"+#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"{\"a\":"}}}"#+"\n"+#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"1}"}}}"#+"\n"+#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text"}}}"#+"\n"+#"{"type":"result","is_error":false,"result":"안녕","total_cost_usd":0.01}"#
         precondition(AnalysisJob.minutes(0,tools:true) == 30 && AnalysisJob.minutes(0,tools:false) == 10 && AnalysisJob.minutes(45,tools:false) == 45 && AnalysisJob.minutes(3,tools:true) == 30 && AnalysisJob.minutes(999,tools:false) == 10)
+        // 실행하는 동안 시간 제한을 줄여도 시작할 때의 값을 쓴다. 이 값이 없는 예전 작업은 지금 설정을 쓴다. 설정 파일을 남기지 않도록 메모리에만 있는 영역에 값을 넣는다.
+        do {
+            let defaults = UserDefaults.standard, domain = UserDefaults.argumentDomain, original = defaults.volatileDomain(forName:domain)
+            func setting(_ minutes:Int) { defaults.setVolatileDomain(original.merging([AnalysisJob.minutesKey:minutes]) { $1 },forName:domain) }
+            defer { defaults.setVolatileDomain(original,forName:domain) }
+            setting(60); let job = AnalysisJob(agent:Analyst(account:UUID(),cli:tools[0],model:"test",effort:"High",server:"",api:false)), started = job.limited(); precondition(job.minutes == 60)
+            setting(10); let read = try JSONDecoder().decode(AnalysisJob.self,from:JSONEncoder().encode(started)); precondition(started.minutes == 60 && read.minutes == 60 && read.id == job.id)
+            let old = try JSONEncoder().encode(job); precondition(!String(decoding:old,as:UTF8.self).contains("limit")); let restored = try JSONDecoder().decode(AnalysisJob.self,from:old); precondition(restored.minutes == 10 && restored.limited().minutes == 10)
+        }
         let ev = AnalysisJob.events(cli:"Claude Code",raw:cc)
         precondition(ev.count == 2 && ev[0].kind == "생각" && ev[0].text == "Check" && ev[1].kind == "응답" && ev[1].text == #"{"a":1}"# && !ev.contains(where:\.live))
         precondition(AnalysisJob.final(cc)?["result"] as? String == "안녕" && AnalysisJob.final(#"{"response":"ok"}"#)?["response"] as? String == "ok" && AnalysisJob.final("{\n\"response\":\"ok\"\n}")?["response"] as? String == "ok")

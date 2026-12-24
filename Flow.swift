@@ -159,6 +159,7 @@ struct Feature: Codable {
     mutating func revise(_ note: String) {
         guard waiting || running else { return }   // 자동으로 승인하는 단계도 승인을 멈춘 동안 수정을 요청할 수 있다.
         revisions[step] = note
+        jobInstructions?[step] = nil   // 예전 지시가 새 요청과 함께 전달되지 않게 한다.
         history.append("\(stages[step]) · 수정 요청: \(note)")
 
     }
@@ -415,6 +416,7 @@ extension Feature {
                            expected:"", source:source, gates:gates, history:["\(fullTitle)에서 분리 · \(note)"], isModification:isModification)
         item.drafted = rows; item.decisions = decisions; item.answers = picked; item.deferred = []
         item.nonfunctional = nonfunctional; item.analysisSummary = rows[0].detail
+        item.workID = UUID(); item.designLevel = 0; item.sourceFolder = sourceFolder
         // 태스크에서 분리하면 같은 스토리의 태스크이다. 상대 태스크의 명세는 설계할 때 새로 받는다.
         item.part = part.map { StoryPart(story:$0.story,storyTitle:$0.storyTitle,quotes:rows.flatMap(\.references),needs:$0.needs,loose:$0.loose,origin:workID) }
         if item.unansweredCount == 0 { item.step = 1 }
@@ -676,6 +678,7 @@ class MemoryDefaults: UserDefaults {
         h.decide("정렬 기준은?",answer:"날짜"); assert(h.answers?["정렬 기준은?"] == "이름")
         // (1) last hold answered: split once into a separate feature; this pipeline is untouched
         h.decide("정렬 방향은?",answer:"내림차순")
+        h.sourceFolder = "/w/app"; let spun = h.spinOff(number:3)!; assert(spun.sourceFolder == "/w/app" && spun.workPath == nil)
         assert(h.step == 2 && h.requirements.map(\.name) == scope && h.designFields == fields && h.designLevel == 1 && h.plans.count == 1)
         assert(spun.step == 1 && !spun.ready && spun.status == "설계 전" && spun.managed && spun.hasAnalysis && spun.workID != nil && spun.workID != h.workID)
         assert(spun.requirements.map(\.name) == ["정렬"] && spun.answers == ["정렬 기준은?":"이름","정렬 방향은?":"내림차순"] && spun.deferred?.isEmpty == true)

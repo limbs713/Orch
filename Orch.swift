@@ -683,6 +683,7 @@ struct Workspace: View {
         case "요구사항 추가":
             // Keep the request only when the analysis job can start; startAnalysis drops it if no agent is set.
             guard tasks[f.workID] == nil else { break }
+            items[index].amendmentError = nil; items[index].jobInstructions?[0] = nil   // 예전 지시가 새 요청과 함께 전달되지 않게 한다.
             items[index].amendments = (items[index].amendments ?? []) + [note.trimmingCharacters(in:.whitespacesAndNewlines)]
             startAnalysis(index,stage:0)
         case "저장 복원 실패", "스토리 복원 실패":

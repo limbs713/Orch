@@ -144,12 +144,16 @@ extension Feature {
 
     /// written: 에이전트 방식에서 디스크에 직접 쓴 파일. 있으면 JSON의 files 대신 이 내용을 같은 기준으로 검증한다. JSON 방식의 files도 existing과 합친다.
     /// existing: 이미 등록된 테스트 파일이나 oldTests로 찾은 예전 테스트. 일부만 고쳐도 나머지와 합쳐 요건을 판단하고 함께 등록한다.
+    /// sources: 3단계에서 이 스토리가 이미 바꾼 소스(changedSources). 있으면 이번에 바꾼 파일이 없어도 실패가 아니며 빈 목록을 돌려준다.
+    func generatedFiles(_ text:String, stage:Int, written:[String:String]? = nil, existing:[String:String] = [:], sources:[String] = []) throws -> [String:String] {
         struct Output: Decodable { let files:[String:String]?; let designDefect,implementationDefect:String? }
         let invalid = AutomationError(errorDescription:"파일 형식이나 경로를 확인해 주세요. 이번 단계에서 수정할 파일만 받을 수 있습니다.")
         guard (3...6).contains(stage), text.utf8.count <= 4_000_000,
               let output = try? JSONDecoder().decode(Output.self,from:Data(text.utf8)) else { throw invalid }
         if let reason = output.designDefect, !reason.isEmpty { throw DesignDefect(errorDescription:reason) }
         if let reason = output.implementationDefect, !reason.isEmpty, stage > 3 { throw ImplementationDefect(errorDescription:reason) }
+        // 구현은 끝났는데 빌드를 마치지 못했거나 사용자가 소스를 직접 고쳤으면 에이전트가 고칠 것이 없다. 빈 목록을 돌려주고 빌드와 함수 대조로 판정하게 한다.
+        if stage == 3, !sources.isEmpty, (written ?? output.files)?.isEmpty == true { return [:] }
         // 설계를 바꿔 등록 목록을 비운 경우에는 예전 테스트가 그대로 맞을 수 있다. 등록된 테스트나 고쳐야 할 결함(repairReason)이 있으면 변경이 있어야 한다.
         if written?.isEmpty == true && (existing.isEmpty || testFiles?[stage]?.isEmpty == false || repairReason != nil) { throw AutomationError(errorDescription:"에이전트가 파일을 변경하지 않았습니다.") }
         guard let files = written.map({ existing.merging($0) { $1 } }) ?? output.files.map({ existing.merging($0) { $1 } }), (1...80).contains(files.count), Set(files.keys.map{$0.lowercased()}).count == files.count else { throw invalid }
@@ -178,6 +182,9 @@ extension Feature {
     }
     /// 잠금 파일과 실행 결과. 이런 파일만 바뀌었으면 구현하거나 테스트를 작성한 것이 아니다.
     private static func isOutput(_ path:String) -> Bool { path.lowercased().range(of:#"(-lock\.(json|ya?ml)|\.(lock|lockb|sum|out|log))$"#,options:.regularExpression) != nil }
+    /// 이 스토리가 바꾼 소스. 테스트, 앱이 저장한 문서, 잠금 파일과 실행 결과는 넣지 않는다. 기준선 측정과 테스트 명령이 만든 결과 폴더도 뺀다.
+    static func changedSources(_ root:URL,base:String?) -> [String] {
+    }
     /// 명령이 바꾼 기존 파일 가운데 이 단계에서 고치면 안 되는 파일을 저장하고 이력에 적는다. 3단계에서는 테스트, 4~6단계에서는 구현이다. 실패로 처리하지 않는다.
     /// `git diff <번호> -- <경로>`는 아직 커밋하지 않은 파일을 지워진 것으로 보여 주므로, 작업 전의 파일(<번호>:<경로>)과 지금의 파일을 비교하게 한다.
     mutating func noteCommandChanges(_ paths:[String],stage:Int,since snapshot:String) {
@@ -192,6 +199,23 @@ extension Feature {
     }
     /// 단계의 결과에 [변경 파일 보기]가 이미 있는지. 3단계는 "구현한 항목"의 옆에, 4~6단계는 테스트 파일이 있으면 그 옆에 있다.
     func linksChanges(_ stage:Int) -> Bool { stage == 3 ? managed : testFiles?[stage]?.isEmpty == false }
+    /// 수정 요청이 있었는데 에이전트가 아무것도 바꾸지 않고 검증을 통과한 상태. 요청을 반영하지 않았을 수 있으므로 사용자가 확인하고 직접 넘어간다.
+    var unreflected:Bool { managed && step == 3 && blocker == nil && revisions[3] != nil }
+    /// 구현을 마친 뒤 자동으로 다음 단계로 넘어갈지. 명령이 기존 테스트를 바꿨거나 수정 요청을 반영하지 않았을 수 있으면 사용자가 확인하고 직접 넘어간다.
+    var continues:Bool { step == 3 && blocker == nil && (commandChanges?[3] ?? []).isEmpty && !unreflected }
+    /// 에이전트가 찾은 구현 결함으로 구현 단계에 돌아간다. 테스트 단계에서 찾은 결함은 빌드로 확인할 수 없으므로 수정 요청으로도 남겨서, 고치지 않고 통과하면 사용자가 확인하게 한다.
+    mutating func reopenImplementation(_ message:String,from stage:Int) { reopen(3,reason:message); repairReason = message; if stage > 3 { revisions[3] = message } }
+    /// 실패 기록을 받고 자동으로 다시 실행한 에이전트가 아무것도 고치지 않았으면, 반복해도 결과가 같으므로 자동 수정을 멈춘다.
+    @discardableResult mutating func haltsRepair(_ edited:[String]) -> Bool { guard edited.isEmpty, (repairCount ?? 0) > 0 else { return false }; repairCount = 3; return true }
+    /// 빌드와 함수 대조를 통과한 구현을 기록한다. edited는 이번 작업에서 바뀐 파일이고, 비어 있으면 수정 요청을 지우지 않는다(unreflected). sources는 이 스토리가 바꾼 소스 전체이다.
+    mutating func finishImplementation(_ edited:[String],sources:[String]) {
+        completedTasks = Set(requirements.indices); failed = false
+        repairCount = 0   // 남겨 두면 다음에 사용자가 직접 실행한 첫 번째 실행을 자동 수정으로 보고 멈춘다(haltsRepair).
+        implementationNote = (sources.isEmpty ? edited.sorted() : sources).joined(separator:"\n")
+        if !edited.isEmpty { revisions[3] = nil }
+        // 실행하는 동안 추가한 지시만 있었던 경우에도 반영하지 않았을 수 있으므로, 수정 요청으로 남겨서 사용자가 확인하게 한다.
+        else if revisions[3] == nil { revisions[3] = jobInstructions?[3]?.trimmingCharacters(in:.whitespacesAndNewlines).nonEmpty }
+    }
     /// 명령이 바꾼 파일을 결과에 넣을 파일과 그 밖의 파일로 나눈다. 명령은 잠금 파일이나 실행 결과도 만들므로, 조건에 맞지 않아도 단계를 실패로 처리하지 않는다.
     /// files는 이미 결과에 들어갈 파일이고, 개수와 크기의 제한을 함께 적용한다. shared는 사용자도 고쳤을 수 있어 결과에 새로 넣지 않는다.
     func commandFiles(_ paths:[String],stage:Int,root:URL,with files:[String:String],shared:[String] = []) -> (accepted:[String:String],others:[String]) {
@@ -627,6 +651,33 @@ enum Automation {
         grouped.testFiles = [4:["test_app.py"],5:[]]; precondition((3...6).map(grouped.linksChanges) == [true,true,false,false])
         noted.advance(); precondition(noted.step == 4 && noted.commandChanges?[3]?.count == 4)
         noted.reopen(3,reason:"구현 결함"); finish([]); precondition(noted.continues && noted.commandChanges?[3] == nil)   // 이미 확인한 이름 때문에 다시 멈추지 않는다.
+        // 수정 요청이 있는데 바꾼 파일이 없으면 통과해도 사용자가 확인하고 직접 넘어간다. 구현 기록에는 마지막에 고친 파일이 아니라 이 스토리가 바꾼 소스 전체가 남는다.
+        for (asked,edited) in [(true,[]),(true,["b.py"]),(false,[]),(false,["b.py"])] as [(Bool,[String])] {
+            var x = kept; x.step = 3; x.commandChanges = nil; x.completedTasks = nil; x.implementationNote = nil; x.revisions[3] = asked ? "고쳐 주세요." : nil
+            x.finishImplementation(edited,sources:["a.py","b.py"]); let stays = asked && edited.isEmpty
+            precondition(x.blocker == nil && x.unreflected == stays && x.continues == !stays && (x.revisions[3] != nil) == stays && x.implementationNote == "a.py\nb.py","\(asked) \(edited) \(x.blocker ?? "")")
+            x = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(x)); precondition(x.unreflected == stays)
+            x.advance(); precondition(x.step == 4 && x.revisions[3] == nil && !x.unreflected)
+        }
+        var alone = kept; alone.step = 3; alone.finishImplementation(["b.py","a.py"],sources:[]); precondition(alone.implementationNote == "a.py\nb.py" && !alone.failed)
+        // 테스트 단계에서 찾은 구현 결함은 빌드로 확인할 수 없으므로, 고친 파일이 없으면 자동으로 넘어가지 않는다. 구현 단계의 결함은 빌드와 함수 대조가 판정한다.
+        for stage in 3...6 {
+            var x = kept; x.step = stage; x.commandChanges = nil; x.revisions = [:]; x.reopenImplementation("빈 목록에서 오류가 납니다.",from:stage)
+            precondition(x.step == 3 && x.repairReason == "빈 목록에서 오류가 납니다." && x.revisions[3] == (stage > 3 ? x.repairReason : nil) && x.completedTasks == [],"\(stage)")
+            var same = x, fixed = x; same.finishImplementation([],sources:["a.py"]); fixed.finishImplementation(["a.py"],sources:["a.py"])
+            precondition(same.unreflected == (stage > 3) && same.continues == (stage == 3) && fixed.continues && fixed.revisions[3] == nil,"\(stage)")
+        }
+        // 실행하는 동안 추가한 지시만 있었던 경우도 수정 요청과 같다. 지시와 수정 요청이 모두 있으면 수정 요청을 남긴다.
+        for (told,asked,edited,left) in [("\n더 빠르게 고쳐 주세요.\n",nil,[],"더 빠르게 고쳐 주세요."),(" \n",nil,[],nil),("더 빠르게",nil,["a.py"],nil),("더 빠르게","고쳐 주세요.",[],"고쳐 주세요.")] as [(String,String?,[String],String?)] {
+            var x = kept; x.step = 3; x.commandChanges = nil; x.jobInstructions = [3:told]; x.revisions[3] = asked; x.finishImplementation(edited,sources:["a.py"])
+            precondition(x.revisions[3] == left && x.unreflected == (left != nil) && x.continues == (left == nil),"\(told) \(x.revisions)")
+        }
+        // 실패 기록을 받고 자동으로 다시 실행했는데 고친 것이 없으면 멈춘다. 사용자가 직접 실행한 첫 번째 실행은 한 번 더 시도한다.
+        for (count,edited,halts) in [(nil,[],false),(0,[],false),(1,[],true),(1,["a.py"],false),(3,[],true)] as [(Int?,[String],Bool)] {
+            var x = kept; x.repairCount = count; let result = x.haltsRepair(edited); precondition(result == halts && x.repairCount == (halts ? 3 : count),"\(count ?? -1) \(edited)")
+        }
+        // 자동 수정을 거쳐 통과한 뒤에 사용자가 다시 실행하면 첫 번째 실행이다.
+        var rerun = kept; rerun.step = 3; rerun.repairCount = 2; rerun.finishImplementation(["a.py"],sources:["a.py"]); let halted = rerun.haltsRepair([]); precondition(!halted && rerun.repairCount == 0)
         noted.advance(); noted.commandChanges = [3:["a"],5:["b"]]; noted.invalidate(after:1); precondition(noted.commandChanges == [3:["a"]]); noted.reopen(1,reason:"설계 변경"); precondition(noted.commandChanges?[3] == nil)
         // 이 값이 없는 예전 기록도 읽는다.
         var trimmed = try JSONSerialization.jsonObject(with:JSONEncoder().encode(loaded)) as! [String:Any]; precondition(trimmed.removeValue(forKey:"commandChanges") != nil)
@@ -636,6 +687,18 @@ enum Automation {
         let numbered = (0..<100).map { "many/test_\($0).py" }; for name in numbered { try write(name,one) }
         let limited = f.commandFiles(numbered,stage:4,root:root,with:["MANY/test_0.py":one,"test_made.py":one]); precondition(limited.accepted.count == 78 && limited.others.count == 22 && limited.others[0] == "many/test_0.py")
         for name in ["test_made.py","package-lock.json","coverage.out","test_large.py","test_data.py","test_link.py","node_modules","many"] { try fm.removeItem(at:path(name)) }
+        // 이 스토리가 바꾼 소스만 찾고 테스트, 앱이 저장한 문서, 잠금 파일과 실행 결과는 뺀다. 커밋한 변경도 찾는다.
+        func sourcesNow() -> Set<String> { Set(Feature.changedSources(root,base:f.baseCommit)) }
+        let origin = sourcesNow(), added = ["src/made.py","src/coverage/keep.py"], others = ["tests/a.py","src/made_test.py","docs/orch-\(id.uuidString.lowercased())/LLD.md","yarn.lock","run.log","coverage/index.html","test-results/a.xml","playwright-report/index.html"]
+        precondition(origin.contains("app.py") && !origin.contains("test_new.py") && origin.isDisjoint(with:added),"\(origin)")
+        for name in added + others { try write(name,"x\n") }; var found = sourcesNow().subtracting(origin); precondition(found == Set(added),"\(found)")
+        try git([["add","src/made.py"],["commit","-qm","made"]]); found = sourcesNow().subtracting(origin); precondition(found == Set(added),"\(found)")
+        try git([["reset","-q","HEAD~1"]]); for name in ["src","docs","coverage","test-results","playwright-report","tests/a.py","yarn.lock","run.log"] { try fm.removeItem(at:path(name)) }; precondition(sourcesNow() == origin)
+        // 구현은 끝났는데 빌드를 마치지 못했으면 다시 실행한 에이전트는 바꿀 것이 없다. 이미 바꾼 소스가 있으면 실패로 처리하지 않고, 설계 문제를 알린 결과는 그대로 전달한다.
+        let own = origin.sorted(), nothing = #"{"files":{}}"#
+        let idleAgent = try f.generatedFiles(nothing,stage:3,written:[:],sources:own), idleAnswer = try f.generatedFiles(nothing,stage:3,sources:own); precondition(idleAgent.isEmpty && idleAnswer.isEmpty)
+        precondition(fails { _ = try f.generatedFiles(nothing,stage:3,written:[:]) } == idle && fails { _ = try f.generatedFiles(nothing,stage:3) }?.hasPrefix("파일 형식이나 경로를 확인해 주세요.") == true)
+        for written in [[:],nil] as [[String:String]?] { do { _ = try f.generatedFiles(#"{"designDefect":"근거"}"#,stage:3,written:written,sources:own); fatalError("design defect") } catch { precondition(error is DesignDefect,"\(error)") } }
         // 설계를 바꾼 뒤 다시 생성할 때는 등록 목록이 비어 있어도 작업 공간에 남은 예전 테스트를 함께 검증하고 등록한다. 앱이 저장한 문서는 테스트로 보지 않는다.
         var again = redesigned; again.repairReason = nil
         let unchanged = #"{"files":{}}"#, base = again.baseCommit

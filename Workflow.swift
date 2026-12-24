@@ -176,6 +176,7 @@ extension Feature {
         reopen(target,reason:cause+" · "+note)
         guard managed else { return }
         if target < 3 { invalidate(after:target) }
+        repairCount = 0; repairReason = keep ? nil : note; if !keep { revisions[target] = note; jobInstructions?[target] = nil }   // 예전 지시가 새 조치 내용과 함께 전달되지 않게 한다.
         if target >= 4 { if !keep { testFiles?[target] = [] }; analysisError = nil }
     }
     var reviewing: Bool { step == 7 && completedAt == nil }
@@ -186,6 +187,8 @@ extension Feature {
         classify(source.isEmpty ? 4 : 3,cause:"리뷰 의견 반영",note:[source.isEmpty ? nil : "소스: " + source,tests.isEmpty ? nil : "테스트: " + tests].compactMap { $0 }.joined(separator:" · "))
         repairReason = nil
         guard managed else { return }
+        // 처음 구현할 때의 추가 지시가 남아 있으면 새 의견과 함께 전달되고, 둘이 서로 다르면 에이전트가 예전 지시를 따를 수 있다.
+        for stage in 3...6 { jobInstructions?[stage] = nil }
         // classify가 이력용 문구를 넣은 단계까지 덮어쓰고, 지난 리뷰의 의견은 지운다.
         revisions[3] = source.isEmpty ? nil : source
         for stage in 4...6 {
@@ -193,5 +196,8 @@ extension Feature {
             revisions[stage] = note
             if note != nil { if testFiles == nil { testFiles = [:] }; testFiles?[stage] = [] }
         }
+        // 리뷰하는 동안 테스트를 옮겨서 커밋했으면 예전 경로가 남아 있어 oldTests가 옮긴 파일을 찾지 않고, 에이전트가 테스트를 중복해서 만든다.
+        guard let root = workPath.map({ URL(fileURLWithPath:$0) }) else { return }
+        for (stage,paths) in testFiles ?? [:] where !Worktree.present(paths,root:root) { testFiles?[stage] = [] }
     }
 }

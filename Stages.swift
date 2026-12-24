@@ -39,6 +39,10 @@ extension Workspace {
         let groups = f.commandGroups.filter { $0.stage == selected }
         // 단계가 실패했거나 다시 실행하고 있으면 넘어갈 수 없으므로 안내하지 않는다.
         commandFiles(groups,link:!f.linksChanges(selected),note:selected == 3 && f.step == 3 && tasks[f.workID] == nil && f.blocker == nil && f.analysisError == nil ? "명령이 기존 테스트를 바꿔서 자동으로 넘어가지 않았습니다. 확인했으면 다음 단계로 이동해 주세요." : nil)
+        if selected == 3 && tasks[f.workID] == nil && f.analysisError == nil && f.unreflected {
+            Text("고칠 내용을 전달했지만 에이전트가 고친 파일이 없어서 자동으로 넘어가지 않았습니다. 변경 파일을 확인했으면 다음 단계로 이동해 주세요.").lineSpacing(3).fixedSize(horizontal:false,vertical:true)
+                .padding(12).frame(maxWidth:.infinity,alignment:.leading).background(amber.opacity(0.07),in:RoundedRectangle(cornerRadius:12))
+        }
     }
     /// 명령으로 바뀐 기존 파일의 이름. 리뷰 현황에서는 여러 단계의 것을 함께 보여 주므로(named) 단계의 이름도 적는다. 같은 화면에 [변경 파일 보기]가 있으면 link를 false로 한다.
     @ViewBuilder func commandFiles(_ groups:[(stage:Int,title:String,files:[String])],named:Bool = false,link:Bool = true,note:String? = nil) -> some View {

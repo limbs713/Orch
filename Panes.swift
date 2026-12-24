@@ -26,6 +26,8 @@ struct AnalysisJob: Codable, Identifiable {
     var folders:[String]?
     /// 태스크를 나눈 결과의 형식이 틀려서 자동으로 다시 실행한 작업인지. 앱을 다시 실행해 이어받아도 한 번만 다시 실행하도록 작업과 함께 저장한다.
     var retried:Bool?
+    /// 작업을 시작할 때의 시간 제한(분). 실행하는 동안 설정을 바꿔도 이 값을 쓴다.
+    var limit:Int?
     var tools:String {
         guard agent.cli == "Claude Code" else { return "" }
         guard root != nil else { return todo == true ? "TaskCreate,TaskUpdate" : "" }
@@ -77,6 +79,8 @@ struct AnalysisJob: Codable, Identifiable {
     static let minutesKey = "orch.env.agentMinutes"
     /// 설정한 값이 5~120분이면 그 값, 아니면 명령 실행을 허용한 작업 60분, 도구를 쓰는 작업 30분, 그 밖의 작업 10분.
     static func minutes(_ saved:Int,tools:Bool,commands:Bool = false) -> Int { (5...120).contains(saved) ? saved : commands ? 60 : tools ? 30 : 10 }
+    var minutes: Int { limit ?? Self.minutes(UserDefaults.standard.integer(forKey:Self.minutesKey),tools:!tools.isEmpty,commands:rules != nil) }
+    func limited() -> AnalysisJob { var job = self; job.limit = minutes; return job }
     static func object(_ text:String) -> [String:Any]? { (try? JSONSerialization.jsonObject(with:Data(text.utf8))) as? [String:Any] }
     static func final(_ raw:String) -> [String:Any]? {
         if let whole = object(raw), whole["type"] as? String ?? "result" == "result" { return whole }
@@ -311,6 +315,7 @@ actor AgentPanes {
         try tmux(["new-session","-d","-s","Orch","-n","Agents","-x","220","-y","100","/bin/cat","-u"])
     }
     func run(_ job:AnalysisJob,prompt:String,originals:[String:String] = [:],resuming:Bool = false,report:@Sendable (String) async -> Void) async throws -> String {
+        let job = resuming ? job : job.limited()   // 작업 폴더에 저장하는 값과 아래에서 기다리는 시간이 같아야 한다.
         // 오류로 끝내기 전에 워커를 멈추고 끝날 때까지(최대 10초, 명령 실행을 허용한 작업은 15초) 기다린다. 그래야 되돌리기가 에이전트의 쓰기와 겹치지 않는다.
         // 워커가 먼저 죽었으면 done이 생기지 않으므로 남은 에이전트를 직접 끝낸다.
         func stop() async {

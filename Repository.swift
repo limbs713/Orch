@@ -1696,6 +1696,10 @@ struct Lab {
                 // 다음 리뷰에서는 지난 의견을 다시 전달하지 않는다.
                 var next = review; next.rework(source:"SOURCE-NOTE",tests:note); next.step = 7; next.rework(source:"SECOND",tests:""); precondition(!carried(next) && next.revisions[3] == "SECOND")
                 next.step = 7; next.rework(source:"",tests:"THIRD"); precondition(next.revisions[3] == nil)
+                // 리뷰하는 동안 테스트를 옮겨서 커밋했으면, 소스 의견만 반영해도 옮긴 파일을 찾아서 중복해서 만들지 않는다.
+                let moved = "tests/moved_test.py"; Lab.git(lab.folder,["mv",names[4]!,moved]); Lab.git(lab.folder,["commit","-qm","move"])
+                var shifted = review; shifted.rework(source:"SOURCE-NOTE",tests:""); precondition(shifted.testFiles == [4:[],5:[names[5]!],6:[names[6]!]] && shifted.reviewNote(4) == nil,"\(shifted.testFiles ?? [:])")
+                shifted.step = 4; let kept = shifted.oldTests(4,root:lab.folder,base:shifted.baseCommit); precondition(kept == [moved:texts[4]!],"\(merged) \(kept.keys)")
             }
         }),
         ("16a 직접 완료한 뒤 확인 결과가 와도 유지하고, 지금 확인으로 merge를 찾음",{
