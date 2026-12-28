@@ -154,7 +154,10 @@ func noticeWaits(_ saved:[String:Date]?,_ todo:[Notice],known:Set<String>?,now:D
     for notice in todo where notice.kind != .command { waits[notice.id] = saved?[notice.id] ?? (known?.contains(notice.id) == false ? now : nil) }
     return waits.isEmpty ? nil : waits
 }
+/// "확인이 필요한 것"의 줄. 한 태스크의 명령은 가장 오래된 것 하나로 합치고 나머지의 수를 more에 넣는다. 오래 기다린 것이 먼저이다.
+/// 시각을 모르는 것은 앱을 켜기 전부터 기다려 가장 오래 멈췄을 수 있으므로 맨 앞에 원래 순서대로 놓는다. 명령은 요청에 시각이 있으므로 해당하지 않는다.
 func noticeRows(_ stories:[NoticeStory],since:[String:Date]) -> [(notice:Notice,since:Date?,more:Int)] {
+    func date(_ notice:Notice) -> Date { since[notice.id] ?? (notice.kind == .command ? .distantFuture : .distantPast) }
     let rows = stories.flatMap { story in
         let commands = story.todo.filter { $0.kind == .command }, first = commands.min { date($0) < date($1) }
         return (first.map { [($0,commands.count - 1)] } ?? []) + story.todo.filter { $0.kind != .command }.map { ($0,0) }
@@ -730,11 +733,15 @@ func noticeCheck() throws {
         let again = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(kept)), story = try JSONDecoder().decode(Story.self,from:JSONEncoder().encode(whole)), before = try (old(kept),old(whole))
         assert(again.waits == waits && noticeWaits(again.waits,open,known:nil,now:t2) == waits && story.waits == waits && before.0.waits == nil && before.0.workID == id && before.1.waits == nil && before.1.id == whole.id)
 
+        // 목록. 시각을 모르는 것을 맨 앞에 원래 순서대로 놓고, 나머지는 오래 기다린 것이 먼저이다. 명령은 태스크마다 가장 오래된 것 하나로 합친다.
         func other(_ f:Feature) -> NoticeStory { NoticeStory(edited(f) { $0.workID = UUID() },busy:false)! }
         let unknown = [other(ready),other(failed),other(ready)], recent = other(asked), same = [other(ready),other(ready)], tools = both.todo.map(\.id)
         let times = [tools[0]:t1,tools[1]:t0,recent.todo[0].id:t2,same[0].todo[0].id:t1,same[1].todo[0].id:t1], rows = noticeRows([unknown[0],recent,unknown[1],same[0],both,same[1],unknown[2]],since:times)
+        let order: [String] = unknown.map { $0.todo[0].id } + [tools[1]] + (same + [recent]).map { $0.todo[0].id }, dates: [Date?] = [nil,nil,nil,t0,t1,t1,t2]
+        assert(rows.map(\.notice.id) == order && rows.map(\.since) == dates && rows.map(\.more) == [0,0,0,1,0,0,0])
         assert(noticeRows([],since:times).isEmpty && noticeRows([both],since:[:]).map(\.notice.id) == [tools[0]] && noticeRows([left],since:times).map(\.more) == [0])
         // 명령과 함께 있는 다른 할 일은 따로 나온다.
+        let review = NoticeStory(ready,busy:false,commands:[first,last])!; assert(noticeRows([review],since:[tools[0]:t0]).map { "\($0.notice.kind) \($0.more)" } == ["approval 0","command 1"])
         assert([-5,0,20,59,60,119,180,3_599,3_600,6_059].map { waitText(since:t0,now:t0.addingTimeInterval($0)) } == ["0초","0초","20초","59초","1분","1분","3분","59분","1시간","1시간 40분"].map { $0 + "째 기다림" })
     }
 }

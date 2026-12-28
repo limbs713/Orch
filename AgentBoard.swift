@@ -360,6 +360,7 @@ extension Workspace {
             }.lineLimit(1)
             Spacer(minLength:0)
             if let since { TimelineView(.periodic(from:.now,by:1)) { Text(waitText(since:since,now:$0.date)).monospacedDigit() }.font(.callout).foregroundStyle(.secondary).fixedSize() }
+            else if !command { Text("앱을 켜기 전부터 기다림").font(.callout).foregroundStyle(.secondary).fixedSize() }
             Button(action) { openAsking(notice) }.buttonStyle(OrchButton(.primary,small:true)).fixedSize().help(command ? "실행하려는 명령을 확인하고 답합니다." : "할 일이 있는 화면을 엽니다.").accessibilityLabel("\(name) \(action)")
         }.contentShape(Rectangle()).onTapGesture { openAsking(notice) }
     }

@@ -2444,6 +2444,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         var failed = empty, approval = Feature(project:"P",title:"backend",spec:"원문",endpoint:"",expected:"",gates:[true,true,true]); failed.splitError = "실패"; approval.workID = UUID(); approval.analysisSummary = "요약"
         approval.drafted = [Requirement("요구","내용",Scenario("a","b","c"))]; let w = approval.workID!, since = Date(timeIntervalSince1970:1_000); approval.waits = ["\(w).approval.0":since]
         let mixed = Workspace(jobs:jobs,requests:[jobs[y]!.id:[record]],items:items + [approval],stories:[failed,b,a],unread:[],vaultLink:nil,folders:[:]), rows = mixed.askingRows
+        precondition(rows.map(\.notice.id) == ["\(failed.id).problem.0","\(w).approval.0","\(y).command.\(jobs[y]!.id)/t"] && rows.map(\.since) == [nil,since,record.asked] && rows.map { mixed.askingTitle($0.notice.story) } == ["빈","backend","A"],"\(rows)")
         // 저장소 분석은 저장된 프로젝트의 순서로 묶는다. 두 프로젝트에 연결한 저장소는 한 번만 나오고, 연결한 프로젝트가 없으면 맨 뒤이다.
         let saved = [(name:"P",paths:["/a","/shared"]),(name:"Q",paths:["/shared","/b"]),(name:"R",paths:["/c"])]
         func repositories(_ paths:[String]) -> [[[String]]] { analysisGroups(paths,waiting:[],in:saved).map { [$0.projects,$0.paths] } }
