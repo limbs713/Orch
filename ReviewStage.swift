@@ -1130,10 +1130,34 @@ import Network
         f.stageNotes?[3] = .init(unverified:["서버를 실행하지 못했습니다."]); let one = height(); f.stageNotes?[4]?.unverified = ["기존 테스트를 고쳤습니다."]; expect(one > bare + 40 && height() > one + 30,"\(bare) \(one) \(height())")
         expect(f.unverifiedNotes.map(\.title) == ["구현 · 확인하지 못한 것","단위 테스트 · 확인하지 못한 것"])
     }
+    /// 결정할 사항 카드에서 질문의 둘째 줄부터 직접 입력 칸까지 모두 같은 왼쪽 선에서 시작하는지 그림에서 확인한다.
+    @MainActor static func cards() {
+        /// 카드의 바탕과 다른 점이 있는 줄을 묶어서, 묶음마다 가장 왼쪽의 위치를 구한다.
+        func edges(_ image:NSBitmapImageRep) -> [CGFloat] {
+            let scale = CGFloat(image.pixelsWide) / image.size.width; func at(_ x:Int,_ y:Int) -> CGFloat { let c = image.colorAt(x:x,y:y)!.usingColorSpace(.deviceRGB)!; return c.redComponent + c.greenComponent + c.blueComponent }
+            let plain = at(image.pixelsWide / 2,Int(6 * scale)); var found = [CGFloat](), open = false
+            for y in Int(9 * scale)..<image.pixelsHigh - Int(9 * scale) {
+                let left = (Int(3 * scale)..<image.pixelsWide - Int(3 * scale)).first { abs(at($0,y) - plain) > 0.05 }.map { CGFloat($0) / scale }
+                if let left { if open { found[found.count-1] = min(found.last!,left) } else { found.append(left) } }; open = left != nil
+            }
+            return found
+        }
+        let question = "예약을 취소하면 이미 보낸 알림도 함께 취소하고, 받은 사람에게 취소되었다는 사실을 다시 알려야 합니까? 다시 알린다면 누구에게 보내야 합니까? 예약한 사람에게만 보낼 수도 있습니다."
+        var lines = [CGFloat]()
+        for (width,count,answer,held,editing,unmapped) in [(560,12,nil,false,false,false),(900,1,nil,true,false,false),(900,12,"알림",false,false,false),(560,1,nil,false,true,false),(560,1,nil,false,false,true)] as [(CGFloat,Int,String?,Bool,Bool,Bool)] {
+            let card = DecisionCard(question:question,related:(1...count).map { (String(format:"FR-%02d-01",$0),"요구 \($0)") },unmapped:unmapped,choices:["알림","그대로"],answer:answer,held:held,locked:false,holdable:true,commit:{ _,_ in },editing:editing)
+            // ImageRenderer는 입력란을 노란 칸으로 그리지만 자리는 같다. NSHostingView는 여러 개 만들면 WindowServer에 부담이 되므로 쓰지 않는다.
+            guard let picture = ImageRenderer(content:card.foregroundStyle(ink).buttonStyle(OrchButton()).frame(width:width)).cgImage else { expect(false,"카드를 그리지 못했습니다."); return }
+            // 첫 묶음에는 배지가 있다.
+            let found = edges(NSBitmapImageRep(cgImage:picture)).dropFirst(); expect(found.count >= 2 && found.allSatisfy { $0 > 60 } && found.max()! - found.min()! < 4,"\(width) \(count) \(found)"); lines.append(found.min()!)
+        }
+        expect(lines.max()! - lines.min()! < 1.1,"\(lines)")
+    }
     static func main() async throws {
         setvbuf(stdout,nil,_IONBF,0)
         let home = Lab.root.appendingPathComponent("home"); try FileManager.default.createDirectory(at:home,withIntermediateDirectories:true); setenv("HOME",home.path,1); unsetenv("XDG_CONFIG_HOME")
         defer { clean() }
+        values(); notes(); cards(); try await gerrit(); try await gitlab(); try await github(); try await failures(); try await store(); try await regressions()
         print("Review checks passed")
     }
 

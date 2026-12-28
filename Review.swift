@@ -113,6 +113,7 @@ extension Workspace {
             let (question,choices) = f.questions[i]
             let unmapped = f.decisions?.first(where:{ $0.question == question })?.requirementIDs == nil
             let held = f.deferred?.contains(question) == true, answer = f.answers?[question]
+            let ids = Set(f.relatedIDs(for:question)), related = f.allRequirements.enumerated().map { (id:f.requirementID(at:$0.offset),name:$0.element.name) }.filter { ids.contains($0.id) }
             // A held question takes one answer (after review it splits the feature); other questions are fixed after review.
                 items[index].decide(question,answer:value,hold:hold)
                 save(); splitHeld(index)
@@ -255,20 +256,54 @@ private struct ScenarioList: View {
     }
 }
 
+struct DecisionCard: View {
     let question: String
+    let related: [(id:String,name:String)]   // 요구사항의 번호와 이름
     let unmapped: Bool
     let choices: [String]
     let answer: String?
     let held, locked, holdable: Bool
     let commit: (String?,Bool) -> Void
+    @State var editing = false
     @State private var draft = ""
     private var custom: String? { answer.flatMap { choices.contains($0) ? nil : $0 } }
 
     var body: some View {
+        // 배지의 폭은 상태가 바뀌어도 같으므로 오른쪽 열은 언제나 같은 선에서 시작한다.
+        HStack(alignment:.firstTextBaseline,spacing:10) {
+            ZStack { ForEach(["결정 완료","보류 중","검토 필요"],id:\.self) { Text($0).opacity($0 == (answer != nil ? "결정 완료" : held ? "보류 중" : "검토 필요") ? 1 : 0) } }.font(.system(size:11,weight:.semibold)).foregroundStyle(answer == nil ? amber : green).padding(.horizontal,9).padding(.vertical,4).background((answer == nil ? amber : green).opacity(0.1),in:Capsule()).fixedSize()
+            VStack(alignment:.leading,spacing:10) {
+                Text(question).bold().fixedSize(horizontal:false,vertical:true)
+                if unmapped {
+                    Text("관련 요구사항이 지정되지 않아 보류하면 모든 요구사항이 보류됩니다.").foregroundStyle(amber)
+                } else {
+                    VStack(alignment:.leading,spacing:4) {
+                        Text("관련 요구사항").font(.caption)
+                        // pills와 같은 배치이고, 번호마다 요구사항의 이름을 알린다.
+                        LazyVGrid(columns:[GridItem(.adaptive(minimum:78),spacing:6,alignment:.leading)],alignment:.leading,spacing:6) {
+                            ForEach(related,id:\.id) { item in pill(item.id,purple).fixedSize().help(item.name).accessibilityLabel("\(item.id) \(item.name)") }
+                        }
                     }
                 }
+                if let custom, !editing { Text(custom).foregroundStyle(purple) }
                 HStack {
+                    ForEach(choices,id:\.self) { choice in
+                        Button { editing = false; commit(answer == choice ? nil : choice,false) } label: {
+                            Label(choice,systemImage:answer == choice ? "checkmark.circle.fill" : "circle").foregroundStyle(answer == choice ? purple : ink)
+                        }
+                    }
+                    if holdable { Button(held ? "보류 해제" : "보류") { editing = false; commit(nil,!held) } }
+                    Button(custom == nil ? "직접 입력" : "답변 수정") { draft = custom ?? ""; editing = true }
+                }.disabled(locked || editing)
+                if editing && !locked {
+                    HStack {
+                        OrchInput(hint:"결정한 내용을 입력하세요.",text:$draft,axis:.vertical,lineLimit:1...5)
+                        Button("취소") { editing = false }
+                        Button("저장") { commit(draft,false); editing = false }.buttonStyle(OrchButton(.primary))
+                            .disabled(draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+                    }
                 }
+            }.frame(maxWidth:.infinity,alignment:.leading)
         }.padding(13).frame(maxWidth:.infinity,alignment:.leading).background(mist,in:RoundedRectangle(cornerRadius:9))
     }
 }
