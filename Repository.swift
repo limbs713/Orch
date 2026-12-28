@@ -693,6 +693,7 @@ extension Workspace {
     func checkMerges(only ids:Set<UUID>? = nil) {
         if mergeRun.active { mergeRun.waiting.formUnion(ids ?? []); return }
         guard !locked, ids != nil || Date().timeIntervalSince(mergeRun.last) > 30 else { return }
+        let stories = items.indices.filter { !busy(items[$0]) && items[$0].workPath != nil && (ids == nil || items[$0].workID.map { ids!.contains($0) } == true) }.map { items[$0] }
         guard !stories.isEmpty else { return }
         let configs = Dictionary(stories.compactMap { story in story.workID.map { ($0,story.config) } }) { $1 }, integrations = Integration.load()
         mergeRun.active = true

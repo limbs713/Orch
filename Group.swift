@@ -84,8 +84,26 @@ extension Feature {
         f.results = joined(results,slice.results) { base.owns(own,test:$0) }; f.observations = joined(observations,slice.observations) { base.owns(own,test:$0) }; f.retries = joined(retries,slice.retries) { base.owns(own,test:$0) }
         let known = history.count; f.history = history + slice.history.dropFirst(known).map { "‘\(group.name)’ · " + $0 }
     }
+    /// 작업 폴더와 브랜치, 문서를 가진 태스크의 id
+    var home: UUID? { taskID ?? workID }
+    /// 이 태스크에서 실행하는 작업의 키. 태스크와 기능이 모두 들어 있다.
+    var workIDs: [UUID] { [workID].compactMap { $0 } + (groups ?? []).map(\.id) }
+    /// 이어서 할 작업의 번호. 앱을 다시 실행할 때 지우지 않을 것을 고르는 데 쓴다.
+    var pendingJobs: [UUID] { [pendingJob].compactMap { $0 } + (groups ?? []).compactMap { $0.state?.pendingJob } }
+    /// 기능에 연결된 질문 가운데 답하지 않은 것
+    func openQuestions(_ group:WorkGroup) -> [String] { let own = Set(group.ids); return questions.map(\.0).filter { answers?[$0] == nil && !own.isDisjoint(with:relatedIDs(for:$0)) } }
+    /// 요구사항을 승인할 수 있는 기능. 답하지 않은 질문이 있는 기능만 빠진다.
+    var openGroups: [UUID] { grouped ? (groups ?? []).filter { $0.state == nil && openQuestions($0).isEmpty }.map(\.id) : [] }
+    /// 승인할 수 있는 기능을 모두 승인하고 그 id를 돌려준다. 답하지 않은 질문은 보류한 것으로 두어, 승인한 뒤에도 답을 받는다.
+    mutating func approveGroups() -> [UUID] {
+        let ready = openGroups; guard !ready.isEmpty else { return [] }
+        if step == 0 { let left = questions.map(\.0).filter { answers?[$0] == nil }; if !left.isEmpty { deferred = (deferred ?? []).union(left) } }
+        for id in ready { approveGroup(id) }
+        return ready
+    }
     /// 기능의 요구사항을 승인해서 설계를 시작할 수 있게 한다.
     mutating func approveGroup(_ id:UUID) {
+        guard grouped, let i = groups?.firstIndex(where:{ $0.id == id }), groups?[i].state == nil else { return }   // 분리한 요구사항은 기능에서 뺀 뒤에 부른다.
         history.append("‘\(groups![i].name)’ · \(roles[0]) · \(stages[0]) 직접 승인"); settleGroups()
     }
     /// 기능들의 단계에서 태스크의 단계를 정하고, 모두 마쳤으면 합친다.
@@ -205,6 +223,7 @@ enum GroupCheck {
         let g = made.map(\.id); f.groups = made; f.deferred = ["기준은?"]; precondition(f.grouped && f.slice(g[0]) == nil)
         f.approveGroup(g[0]); f.approveGroup(g[1]); precondition(f.step == 1 && f.groups?.map(\.step) == [1,1,nil])
         var a = f.slice(g[0])!, b = f.slice(g[1])!
+        precondition(a.requirements.map(\.name) == ["요구 1","요구 3"] && a.agentWork(1).ids == [ids[0],ids[2]] && b.requirements.map(\.name) == ["요구 2"] && a.checks(6).map(\.id) == ["FR.01.STC.001","FR.03.STC.001"] && a.workID == g[0] && a.home == f.workID && a.designPrompt(1).contains("작성하세요: FR-01-01, FR-03-01.") && !a.designPrompt(1).contains("요구 2"))
         // 한 기능의 설계는 다른 기능의 값을 바꾸지 않는다. 다른 기능에 답하지 않은 질문이 있어도 승인할 수 있다.
         b = f.slice(g[1])!; b.part?.held = true; f.absorb(b,g[1])
         precondition(f.step == 1 && f.plans.isEmpty && f.workPath == "/w" && f.part?.held == nil && f.part?.apis == nil && f.edits?.keys.sorted() == [0,2] && f.slice(g[1])!.held && !f.slice(g[0])!.held && f.slice(g[0])!.plans.count == 2 && f.spunOff == nil && f.deferred == ["기준은?"])

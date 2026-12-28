@@ -108,6 +108,8 @@ extension Feature {
         if held { return "다른 태스크의 API 설계가 승인되면 시작합니다." }
         if requirements.isEmpty { return "요구사항을 먼저 작성해 주세요." }
         if unreviewed { return "검토할 요구사항 변경이 있습니다." }
+        if unansweredCount > 0 && openGroups.isEmpty { return "아직 선택하지 않은 항목이 \(unansweredCount)개 있습니다." }
+        if step == 0 && activeRequirements.isEmpty && openGroups.isEmpty { return "진행할 요구사항이 없습니다. 결정할 사항에서 답을 정하거나 보류를 해제해 주세요." }
         if !ready { return "해당 단계의 설계를 먼저 완료해 주세요." }
         if step > 0 && plans.count != requirements.count { return "연결되지 않은 API가 있습니다." }
         if step == 3 {

@@ -381,6 +381,7 @@ extension Workspace {
             }, commit:{ if busy(old) { saveCommands(old,$1,opened:$2) } else { saveProject(old,as:$0,$1,from:$2) } },appSettings:{ appSettings("Obsidian",close:$0) }).id(old)
     }
     /// 프로젝트에 실행 중이거나 순서를 기다리는 작업이 있는지
+    func busy(_ project:String) -> Bool { items.contains { $0.project == project && $0.workIDs.contains { tasks[$0] != nil } } || stories.contains { $0.project == project && tasks[$0.id] != nil } }
     /// 실행 중이거나 순서를 기다리는 작업이 쓰는 저장소의 경로
     func usedFolders(_ project:String) -> Set<String> {
         let first = ProjectConfig.load(project).path

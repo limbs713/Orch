@@ -238,6 +238,7 @@ extension Workspace {
     /// 요구사항을 추가할 수 없는 이유. "요구사항 추가" 버튼이 나오는 조건과 같다.
     func amendBlock(_ f:Feature) -> String? {
         if locked { return "저장되지 않는 상태여서 요구사항을 추가할 수 없습니다." }
+        if busy(f) { return "‘\(f.title)’의 작업이 실행 중입니다. 끝나면 요구사항을 추가할 수 있습니다." }
         if f.proposal != nil { return "‘\(f.title)’에 검토할 요구사항 변경이 있습니다. 검토를 마치면 요구사항을 추가할 수 있습니다." }
         return f.amendable ? nil : "‘\(f.title)’의 요구사항을 승인하면 요구사항을 추가할 수 있습니다."
     }
@@ -296,7 +297,12 @@ private struct AnalysisWait: View {
 extension Workspace {
     /// 사용하는 API가 바뀌었거나 기다리는 API를 만드는 태스크가 없으면 사용자가 정할 일이 있으므로 실행 중이거나 완료한 것이 아니면 확인 필요로 본다.
     func workState(_ i:Int) -> StoryState {
+        let state = items[i].grouped ? groupState(i) : items[i].state(busy:tasks[items[i].workID] != nil,asking:!commandRequests(items[i].workID).isEmpty)
         return [.asking,.working,.done,.attention].contains(state) || items.changedAPIs(for:items[i]).isEmpty && items.missingAPIs(for:items[i]) == nil ? state : .attention
+    }
+    /// 기능별로 진행하는 태스크의 상태. 사용자가 할 일이 있는 기능이 먼저이다. 결정을 기다리는 기능도 할 일로 본다.
+    func groupState(_ i:Int) -> StoryState {
+        return tasks[items[i].workID] != nil ? .working : Story.order.first(where:own.contains) ?? .waiting
     }
     /// 사이드바의 도움말과 스토리 화면의 카드에 쓰는 자세한 상태. state는 workState의 값이다.
     func workStatus(_ i:Int,_ state:StoryState) -> String {

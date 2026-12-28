@@ -331,6 +331,7 @@ struct Workspace: View {
     @State var requests: [UUID:[Command.Record]] = [:]   // 실행 중인 작업의 번호별로 답을 기다리는 명령. checkNotices()가 1초마다 확인한다.
     @State var openWaits = Set<AnyHashable>()   // Agent 화면에서 대기 중인 작업을 펼친 묶음. 진행 과정을 보고 돌아와도 그대로이다.
     @State var testing: [UUID:Bool] = [:]   // 실행하는 테스트 명령. 값은 시작했는지이고, 자동으로 실행하는 테스트는 자리가 날 때까지 false이다.
+    @State var preparing = Set<UUID>()   // 작업 폴더를 준비하는 태스크
     @State var paneError = ""
     @State var settingsProject = ""
     @State var editIndex = 0
@@ -505,12 +506,15 @@ struct Workspace: View {
             while !Task.isCancelled {
                 // 기다리는 동안 위치가 바뀔 수 있어 workID로 기억한다. 실행한 적이 없는 예전 스토리의 workID는 nil이다.
                 let active = items.indices.filter { canAdvance($0) && undisturbed }.map { items[$0].workID }
+                let ready = undisturbed ? items.indices.flatMap { i in (items[i].grouped ? items[i].groups ?? [] : []).filter { canAdvance(i,group:$0.id) }.map { (i,$0.id) } } : []
                 do { try await Task.sleep(for:.seconds(2)) } catch { return }
                 for i in items.indices where active.contains(items[i].workID) && canAdvance(i) && undisturbed {
                     advance(i)
                 }
+                for (i,id) in ready where items.indices.contains(i) && canAdvance(i,group:id) && undisturbed { advance(i,group:id) }
                 // 요청한 작업을 이어서 하는 것이므로 창이 열려 있어도 시작한다.
                 for i in items.released { startAnalysis(i) }
+                for (i,id) in items.releasedGroups { startAnalysis(i,group:id) }
                 splitNew()
             }
         }

@@ -405,6 +405,7 @@ extension Story {
     /// 빠진 내용을 배정할 때도 쓰며, then은 막는 일이 끝나면 할 수 있는 일이다.
     func resplitBlock(in items:[Feature],running:Set<UUID>,analyzing:[String],then:String = "태스크를 다시 나눌") -> String? {
         if running.contains(id) { return assigning == true ? "이미 빠진 내용을 배정하고 있습니다." : "이미 태스크를 나누고 있습니다." }
+        let busy = items.filter { f in f.part?.story == id && f.workIDs.contains(where:running.contains) }
         if !busy.isEmpty { return "\(busy.names) 태스크가 실행 중이거나 순서를 기다리고 있습니다. 끝나면 \(then) 수 있습니다." }
         return analyzing.isEmpty ? nil : analyzing.map { "‘\(folderTitle($0,in:analyzing))’" }.joined(separator:", ") + " 저장소를 분석하고 있습니다. 끝나면 \(then) 수 있습니다."
     }
@@ -917,11 +918,20 @@ func apiChanges(_ old:[String],_ new:[String]) -> [APIChange] {
 }
 extension Feature {
     /// 다른 태스크가 이 태스크의 API를 사용해도 되는지. 1단계로 돌아가면 다시 승인할 때까지 false이다.
+    /// 기능별로 진행하면 요구사항을 승인한 기능의 API가 모두 승인되었는지이다. 결정을 기다리는 기능은 지금의 보류한 요구사항처럼 기다리지 않는다.
+    var apiApproved: Bool {
+        if grouped { let started = (groups ?? []).compactMap { slice($0.id) }; return !started.isEmpty && started.allSatisfy(\.apiApproved) }
+        return step > 1 && (designLevel ?? 0) >= 1
+    }
     /// 다른 태스크의 API 설계를 기다리는 중인지
     var held: Bool { part?.held == true }
     /// 이 태스크가 만들거나 바꾸는 API의 명세. API가 없는 요구사항은 endpoint가 비어 있어 넣지 않는다.
     /// 다른 태스크에서 받은 API를 호출하는 요구사항도 뺀다. 넣으면 서로의 API를 사용하는 태스크에 상대의 API가 이 태스크의 API로 되돌아간다.
     var apiSpec: Spec {
+        if grouped {
+            let specs = (groups ?? []).compactMap { slice($0.id) }.filter(\.apiApproved).map(\.apiSpec)
+            return Spec(text:specs.reduce(into:[:]) { $0.merge($1.text) { a,b in a == b ? a : a + "\n\n" + b } },shape:Set(specs.flatMap(\.shape)).sorted())
+        }
         let given = Set((part?.apis ?? [:]).values.flatMap(\.text.keys)), rows = plans.filter { !$0.endpoint.isEmpty && !given.contains($0.endpoint) }
         guard !rows.isEmpty else { return Spec(text:[:],shape:[]) }
         // APIParam.place는 알 수 없는 위치를 body로 돌려주므로 위치를 아는 필드에만 붙인다.
@@ -987,6 +997,7 @@ extension [Feature] {
     /// 지울 항목의 위치. story를 넘기면 분리된 태스크까지 그 스토리의 태스크를 모두 넣는다. 지울 것 가운데 하나라도 실행 중이거나 순서를 기다리면 결과를 저장할 곳이 없어지므로 nil이다.
     func removal(_ rows:Set<Int>,story:UUID?,running:Set<UUID>) -> Set<Int>? {
         let all = indices.filter { rows.contains($0) || story != nil && self[$0].part?.story == story }
+        return running.isDisjoint(with:all.flatMap { self[$0].workIDs } + [story].compactMap { $0 }) ? Set(all) : nil
     }
     /// 함께 지울 Git 작업 폴더와 브랜치의 안내. 구현을 시작했는지는 저장된 값으로만 확인한다. Git이나 디스크를 읽으면 확인 창이 늦게 뜬다.
     private var folderNotice: String? {
@@ -1053,6 +1064,11 @@ extension [Feature] {
         return wait
     }
     /// 기다리던 API가 모두 승인되어 설계를 시작할 태스크의 위치. 검토할 요구사항 변경이 있으면 검토를 마친 뒤에 시작한다.
+    var released: [Int] { indices.filter { !self[$0].grouped && self[$0].step == 1 && self[$0].held && self[$0].proposal == nil && awaited(by:self[$0]).isEmpty } }
+    /// released와 같은 조건의 기능. 태스크의 위치와 기능의 id이다.
+    var releasedGroups: [(task:Int,id:UUID)] { indices.flatMap { i in self[i].grouped && self[i].proposal == nil ? (self[i].groups ?? []).compactMap { g in self[i].slice(g.id).flatMap { $0.step == 1 && $0.held && awaited(by:$0).isEmpty ? (i,g.id) : nil } } : [] } }
+    /// 태스크나 기능이 있는 위치
+    func place(_ id:UUID?) -> Int? { id.flatMap { id in firstIndex { $0.workIDs.contains(id) } } }
     /// 자동으로 승인해도 되는지
     func autoApproves(_ f:Feature) -> Bool { !f.held && pauseNotice(f) == nil }
     /// 구현 전 단계의 자동 승인을 멈춘 이유. 설계에 쓴 API가 바뀌었거나, 상대가 다시 검토하는 중이거나, 기다리는 API가 정해지지 않았으면 멈춘다. 요구사항은 다른 태스크의 API를 쓰지 않으므로 멈추지 않는다.
@@ -1087,6 +1103,9 @@ extension [Feature] {
     func changedAPIs(for f:Feature) -> [Feature] {
             // 설계를 유지한 뒤에 상대의 명세가 설계할 때 받은 명세로 돌아오면 설계와 맞으므로 안내하지 않는다.
             let shape = other.apiSpec.shape
+            func same(_ given:[String]?) -> Bool {
+            }
+            return !(part.seen?[id] != nil && same(part.seen?[id])) && !same(part.apis?[id]?.shape)
         }
     }
     /// 바뀐 API를 확인하고 지금 설계를 유지한다. 구현에는 계속 설계할 때 받은 명세를 쓰므로 apis는 바꾸지 않는다.
@@ -1115,6 +1134,7 @@ extension [Feature] {
         var ready = [Approval](), blocked = [(task:Int,reason:String)]()
         for i in rows {
             let f = self[i]
+            guard let id = f.workID, f.managed, f.step < 3, !f.grouped || f.step == 0, f.ready, !f.failed, f.analysisError == nil, !f.held, !running.contains(id) else { continue }
             let pause = pauseNotice(f)
             guard f.waiting || pause != nil else { continue }   // 저절로 승인하는 태스크이다.
             if f.unansweredCount > 0 && !f.unreviewed { blocked.append((i,"결정할 사항 \(f.unansweredCount)개")); continue }
@@ -1149,6 +1169,7 @@ extension [Feature] {
         if design {
             if let provides = part.provides, !provides.isEmpty { lines.append("이 태스크가 만들기로 한 API: " + json(provides)) }
             let users = compactMap { user in
+                let wanted = (user.part?.needs ?? []).filter { $0.workID == f.home }.map(\.api)
                 return wanted.isEmpty ? nil : "- \(user.title): \(json(wanted))"
             }
             if !users.isEmpty { lines += ["이 태스크의 API를 사용할 태스크와 필요한 API:"] + users + ["필요한 API는 요청으로만 전달합니다. 이름과 형식은 이 태스크가 자기 저장소의 규칙에 맞게 정하세요."] }
@@ -1170,6 +1191,15 @@ extension [Feature] {
                 #"예: "noAPI":{"waiting":"‘backend’의 도서 조회 API","reason":"도서 목록을 이 API에서 받아 화면에 표시합니다.","targets":[{"kind":"화면","name":"src/pages/BookPage.tsx","change":"조회한 도서를 목록으로 보여 줍니다."}]}"#]
         }
         return lines.isEmpty ? "" : "\n\n" + (["이 스토리는 소스 폴더별 태스크로 나누어 진행합니다. 다음은 다른 태스크와 주고받는 API입니다."] + lines).joined(separator:"\n")
+    }
+    /// 기능 하나를 설계하는 프롬프트 뒤에 붙이는, 같은 태스크의 다른 기능에서 승인된 API와 함수. 같은 것을 다시 만들지 않게 한다.
+    func siblings(of f:Feature,stage:Int) -> String {
+        guard let home = f.taskID, let task = first(where:{ $0.workID == home }), (1...2).contains(stage) else { return "" }
+        let lines = (task.groups ?? []).filter { $0.id != f.workID }.compactMap { g -> String? in
+            guard let own = task.slice(g.id), own.apiApproved else { return "- \(g.name): 아직 설계하지 않음" }
+            return "- \(g.name): " + json(own.plans.map { [$0.noAPI == nil ? $0.endpoint : $0.noAPI!.label,$0.name] + (own.step > 2 ? [$0.function] : []) })
+        }
+        return lines.isEmpty ? "" : "\n\n" + (["이 태스크는 기능별로 나누어 설계합니다. 이번에는 ‘\(task.groups?.first { $0.id == f.workID }?.name ?? "")’ 기능만 설계하세요. 다음은 같은 저장소에서 따로 설계하는 기능과 이미 승인된 API입니다. 이미 있는 API나 함수가 필요하면 새로 만들지 말고 그대로 쓰세요."] + lines).joined(separator:"\n")
     }
     /// 요구사항 분석 프롬프트 뒤에 붙이는 태스크의 범위. 다른 태스크의 구절이 필요해서 Feature가 아니라 여기에서 만든다. 기존 스토리에는 붙이지 않는다.
     func scope(of f:Feature) -> String {
@@ -2612,6 +2642,36 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         }
     }
 
+    /// 기능별로 진행하는 태스크의 실행. 검사에는 에이전트가 없으므로 시작하면 "설정 필요"로 표시된다.
+        let s = story(), ids = ["FR-01-01","FR-02-01","FR-03-01"], question = "기준은?"
+        var f = piece(s.id,"backend",3); f.step = 0; f.gates = [true,true,true]; f.decisions = [AnalysisDecision(question:question,choices:["a","b"],requirementIDs:[ids[2]])]
+        f.groups = zip(["조회","등록","집계"],ids).map { WorkGroup(name:$0,ids:[$1]) }; let g = f.groups!.map(\.id), user = piece(s.id,"frontend",uses:[f])
+        func path(_ i:Int) -> String { "GET /g\(i)" }
+        func started(_ w:Workspace,_ i:Int) -> Bool { w.items[0].slice(g[i])?.analysisState == "설정 필요" }
+        // 답하지 않은 질문이 있어도 승인할 수 있고, 답할 것이 없는 기능만 시작한다. 별도 태스크로 떼어 내지 않는다.
+        precondition(f.blocker == nil && f.openGroups == [g[0],g[1]] && f.waiting); let w = live([f,user],[s],locked:false); w.advance(0)
+        precondition(w.items.count == 2 && w.items[0].step == 1 && started(w,0) && started(w,1) && w.items[0].slice(g[2]) == nil && w.items[0].deferred == [question] && w.workState(0) == .attention)
+        // 보류한 질문에 답하면 같은 태스크에서 그 기능을 시작한다.
+        w.items[0].decide(question,answer:"a"); w.splitHeld(0); precondition(w.items.count == 2 && started(w,2) && w.items[0].slice(g[2])!.requirements.map(\.name) == ["요구 2"])
+        // 두 기능이 번갈아 끝나도 서로의 결과를 지우지 않는다. 상대 태스크는 세 API가 모두 승인되어야 설계를 시작한다.
+        for i in 0..<3 { w.items[g[i]].analysisError = nil; w.items[g[i]].analysisState = nil }
+        let tasks = [1,0].map { i in Task { @MainActor in for _ in 0..<3 { w.items[g[i]].history.append("기록 \(i)"); await Task.yield() }; try! w.items[g[i]].acceptDesign(design(w.items[g[i]],[path(i)]),stage:1) } }; for t in tasks { await t.value }
+        precondition(w.items[0].edits?.keys.sorted() == [0,1] && w.items[0].history.count { $0.hasSuffix("기록 0") } == 3 && w.items[0].history.count { $0.hasSuffix("기록 1") } == 3)
+        precondition(w.canAdvance(0) == false && w.canAdvance(0,group:g[0]) == false && w.items.awaited(by:user).count == 1)
+        for i in 0..<2 { w.advance(0,group:g[i],manual:true) }; precondition(w.items[0].slice(g[0])!.step == 2 && !w.items[0].apiApproved && w.items[0].slice(g[0])!.analysisState == "설정 필요")
+        w.items[g[2]].gates = [false,false,false]; try w.items[g[2]].acceptDesign(design(w.items[g[2]],[path(2)]),stage:1); w.items[g[2]].gates = [false,false,false]; precondition(w.canAdvance(0,group:g[2])); w.advance(0,group:g[2])
+        precondition(w.items[0].apiApproved && w.items.awaited(by:user).isEmpty && w.items[0].apiSpec.shape.contains(path(0)) && w.items[0].apiSpec.shape.contains(path(2)) && w.items.siblings(of:w.items[0].slice(g[0])!,stage:2).contains(path(1)))
+        // 상대가 설계한 뒤에 다른 기능의 API가 늘어난 것은 알리지 않고, 받은 API가 바뀌면 알린다.
+        var other = user; other.part?.apis = [w.items[0].workID!:Spec(text:[:],shape:w.items[0].slice(g[0])!.apiSpec.shape)]; other.designLevel = 1; precondition(w.items.changedAPIs(for:other).isEmpty)
+        other.part?.apis?[w.items[0].workID!]?.shape.append(path(0) + " 409"); precondition(w.items.changedAPIs(for:other).count == 1)
+        // 실행 중인 기능이 있으면 태스크를 지울 수 없고, 앱을 다시 실행할 때 작업을 지우지 않고 기능마다 다시 시작한다.
+        precondition(live(w.items,[s],tasks:[g[1]]).removable([0]) == nil && live(w.items,[s]).removable([0]) == [0])
+        let pending = UUID(); w.items[g[1]].pendingJob = pending; w.items[g[1]].analysisState = "순서 대기"; w.items[g[1]].analysisError = nil; precondition(w.items[0].pendingJobs == [pending])
+        let again = live(try JSONDecoder().decode([Feature].self,from:JSONEncoder().encode(w.items)),[s],locked:false); again.resumeAgent(0); again.unread = ["저장 복원 실패"]
+        precondition(again.items[0].pendingJobs.isEmpty && again.items[0].slice(g[1])!.analysisState == "설정 필요" && again.items[0].slice(g[0])!.step == 2)
+        for i in 0..<3 {
+        }
+    }
     /// 구현을 마치면 단위 테스트를 실행하고 통과하면 넘어간다. 실패하면 한 번만 실행하고 멈춘다.
     @MainActor static func checkUnitFlow() async throws {
         let fm = FileManager.default, source = Worktree.home.appendingPathComponent("unit"), project = UUID().uuidString
