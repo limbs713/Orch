@@ -1155,7 +1155,9 @@ extension [Feature] {
             guard let id = other.workID else { return false }
             // 설계를 유지한 뒤에 상대의 명세가 설계할 때 받은 명세로 돌아오면 설계와 맞으므로 안내하지 않는다.
             let shape = other.apiSpec.shape
+            // 기능이 하나씩 승인되면 상대의 명세가 늘어난다. 설계할 때 받은 API가 그대로이면 바뀐 것으로 보지 않는다. 기다리는 API가 있으면 늘어난 API가 그것일 수 있으므로 전체를 비교한다.
             func same(_ given:[String]?) -> Bool {
+                guard other.groups != nil, f.awaitedAPIs.isEmpty, let given, !given.isEmpty else { return shape == given ?? [] }
                 let known = Set(given.map(apiEndpoint)); return shape.filter { known.contains(apiEndpoint($0)) } == given
             }
             return !(part.seen?[id] != nil && same(part.seen?[id])) && !same(part.apis?[id]?.shape)
@@ -2843,6 +2845,9 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         var more = both; var output = try JSONSerialization.jsonObject(with:Data(design(more[h[0]],["GET /ui"]).utf8)) as! [String:Any], rows = output["contracts"] as! [[String:Any]]
         rows[0]["endpoint"] = nil; rows[0]["noAPI"] = ["waiting":"‘backend’의 신청 API","reason":"이유","targets":[["kind":"화면","name":"a.tsx","change":"표시"]]] as [String:Any]; output["contracts"] = rows
         try more[h[0]].acceptDesign(String(decoding:JSONSerialization.data(withJSONObject:output),as:UTF8.self),job:got.job); precondition(more[h[0]].awaitedAPIs.count == 1 && waits(more)[0])
+        try approve(&more,g[2],"GET /c"); precondition(!waits(more)[0] && more.changedAPIs(for:more[h[0]]).map(\.workID) == [s] && more.missingAPIs(for:more[h[0]]) == nil)
+        var stay = more; stay.keepDesign(h[0]); precondition(quiet(stay) && stay.missingAPIs(for:stay[h[0]]) == nil)
+        precondition(more.redesign(h[0]) && !more.hold(h[0],stage:1)); let all = deliver(more,h[0])
         precondition(["GET /a","PUT /b","GET /c"].allSatisfy { all.prompt.contains("\"\($0)\":\"") }); try more[h[0]].acceptDesign(design(more[h[0]],["GET /ui"]),job:all.job); precondition(quiet(more))
         // 하나라도 짝을 찾지 못하면 모든 기능을 기다린다. 만드는 기능이 아직 시작하지 않았으면 그 기능을 기다린다.
         let alone:[(String,(inout [Feature]) -> Void)] = [
