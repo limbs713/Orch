@@ -216,7 +216,11 @@ extension Feature {
     }
     /// 요구사항을 편집하는 창에서 저장할 수 없는 이유. opened는 창을 열 때의 drafted이다. 창을 연 동안 분석이 끝나 요구사항이 바뀌었으면, 예전 목록으로 저장할 때 새 요구사항이 알리지 않고 사라진다.
     func draftBlock(since opened:[Requirement]?) -> String? {
+        drafted?.map(\.bare) == opened?.map(\.bare) ? nil : "창을 연 동안 요구사항이 바뀌어 지금 고친 내용은 저장할 수 없습니다. 창을 닫았다가 다시 열어 주세요."
     }
+    /// opened는 창을 열 때의 drafted이다. 그 뒤에 연결하거나 뺀 화면을 유지한다.
+    mutating func saveDraft(_ rows:[Requirement],opened:[Requirement]? = nil) {
+        let now = drafted ?? [], rows = rows.map { r in var r = r; if let i = opened?.firstIndex(of:r), now.indices.contains(i) { r.designs = now[i].designs }; return r }
         snapshot("요구사항 직접 수정 전"); invalidate(after:0); designLevel = 0
         // A pending proposal addresses requirements by number, which this edit can shift.
         if adding != nil { dropRequest() }

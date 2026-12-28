@@ -440,6 +440,7 @@ struct Workspace: View {
                     save(); syncDocuments(index); modal = ""
                 }
             } else if modal == "요구사항 변경 검토" { amendmentReview
+            } else if modal == "디자인 화면 추가" { designPicker
             } else if modal == "요구사항 작성" {
                 DraftReview(feature:f,running:runningBlock) { saveDraft($0,opened:$1) }
             } else { sheet }
@@ -468,6 +469,8 @@ struct Workspace: View {
             }
             if !locked { ProjectConfig.nameVaults(); resume() }
             save()
+                // 요구사항이 있는 스토리가 없으면 설정이 없어져서 빈 목록으로 다시 시작한 것일 수 있다. 근거로만 쓰는 이미지를 지우지 않는다.
+                if items.contains(where:{ $0.drafted != nil }) { DesignStore.shared.sweep(items:items,backups:UserDefaults.standard.dictionaryRepresentation().filter { $0.key.hasPrefix(key + ".backup.") }.compactMap { $0.value as? Data }) } }
             if let notice = unread.first { modal = notice }
             focus(index)
         }
@@ -690,6 +693,7 @@ struct Workspace: View {
     /// 편집한 요구사항을 저장한다. 창을 연 동안 작업이 시작되었거나 요구사항이 바뀌었으면 저장하지 않는다. opened는 창을 열 때의 drafted이다.
     func saveDraft(_ rows:[Requirement],opened:[Requirement]?) {
         guard runningBlock == nil, f.draftBlock(since:opened) == nil else { return }
+        items[index].saveDraft(rows,opened:opened)
         save(); syncDocuments(index); tab = 1; modal = ""
     }
     /// 창을 연 동안 작업이 시작되어 고친 내용을 적용할 수 없는 이유. 적용해도 작업의 결과가 덮어쓰거나 요청이 전달되지 않는다.

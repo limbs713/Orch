@@ -288,9 +288,19 @@ struct Requirement: Codable, Equatable {
     let name, detail: String
     let cases: [Scenario]
     var references: [String]
+    var designs: [DesignLink]? = nil   // 근거로 연결한 디자인 화면
+    /// 연결한 화면을 뺀 내용. 화면만 바뀐 것은 요구사항이 바뀐 것이 아니고, 화면의 이름과 해시는 지시문에 넣지 않는다.
+    var bare: Requirement { var r = self; r.designs = nil; return r }
     init(_ name:String, _ detail:String, references:[String] = [], _ cases: Scenario...) {
         self.references = references
         self.name = name; self.detail = detail; self.cases = cases
+    }
+    init(from decoder:Decoder) throws {
+        let c = try decoder.container(keyedBy:CodingKeys.self)
+        name = try c.decode(String.self,forKey:.name); detail = try c.decode(String.self,forKey:.detail)
+        cases = try c.decode([Scenario].self,forKey:.cases); references = try c.decode([String].self,forKey:.references)
+        let links = (try? c.decode([Lossy<DesignLink>].self,forKey:.designs))?.compactMap(\.value) ?? []   // 에이전트가 이 이름으로 다른 형식을 넣어도 분석을 실패시키지 않고, 한 항목이 틀려도 나머지를 읽는다.
+        designs = links.isEmpty ? nil : links
     }
 }
 extension Feature {
@@ -360,6 +370,10 @@ extension Feature {
         }
         designLevel = 0
         analysisSummary = result.summary
+        drafted = result.requirements.map { r in
+            var r = r; let kept = previous.filter { $0.name == r.name }.flatMap(\.links).reduce(into:[DesignLink]()) { links,link in if !links.contains(where:{ $0.screen == link.screen }) { links.append(link) } }
+            r.designs = kept.isEmpty ? nil : kept; return r
+        }
         nonfunctional = result.nonfunctional
         decisions = result.decisions
         func cited(_ rows:Lossy<[QualityRequirement]>?) -> [QualityRequirement]? {
@@ -371,6 +385,7 @@ extension Feature {
         answers = answers?.filter { prompts.contains($0.key) }
         edits = nil; proposal = nil; addedIDs = nil; unusedLines = nil; amendmentError = nil   // 전체를 다시 분석했으면 앞의 요청을 더하지 못했다는 안내는 필요 없다.
         history.append("Analyst · 기능 요구사항 \(result.requirements.count)건과 사용자 시나리오 \(scenarioCount)건 분석 완료")
+        if lost > 0 { history.append("이름이 바뀌거나 없어진 요구사항의 디자인 근거 \(lost)개를 이어 주지 못했습니다. 필요하면 다시 추가해 주세요.") }
     }
     var shortTitle: String { title }
     /// 문서의 제목과 파일 이름. 태스크의 이름은 폴더 이름이라 다른 스토리와 겹치므로 스토리 이름을 붙인다. 폴더 이름이 VaultPath.name의 80자 제한에서 잘리지 않도록 스토리 이름은 45자까지만 쓴다.
@@ -524,7 +539,12 @@ extension Feature {
               resolved.allSatisfy({ r in holds.first { $0.question == r.question }?.choices.contains(r.answer) == true && present(r.reference) && amendments?.last?.contains(r.reference) == true }) else {
             throw Invalid(errorDescription:"보류 결정 형식이 맞지 않거나 추가 요청에 없는 근거가 있습니다. 다시 요청해 주세요.")
         }
+        // An unchanged copy of an existing requirement is not a modification. The answer has no design links, so they are copied before comparing.
+        let modified = zip(links.modified.map(\.fr),result.modified).compactMap { fr,r in
+            let old = rows[ids.firstIndex(of:fr)!]; var r = r; r.designs = old.designs
+            return (try? encoder.encode(r)) != (try? encoder.encode(old)) ? (fr,r) : nil
         }
+        proposal = Amendment(added:result.added.map { var r = $0; r.designs = nil; return r },decisions:links.added.map { $0.decisions ?? [] },modified:Dictionary(uniqueKeysWithValues:modified),resolved:resolved.isEmpty ? nil : resolved)
     }
     mutating func applyAmendment(number:Int) -> (added:Feature?, reopened:Bool) {
         guard let proposal, var rows = drafted else { return (nil,false) }
@@ -537,6 +557,7 @@ extension Feature {
         let changed = rows.indices.filter { proposal.modified[requirementID(at:$0)] != nil && spunOff?.contains(requirementID(at:$0)) != true }
         for i in skipped { history.append("\(requirementID(at:i))는 별도 \(unit)로 분리되어 수정을 반영하지 않았습니다.") }
         noteUnused(askedLines,used:proposal.added + changed.map { proposal.modified[requirementID(at:$0)]! })
+        for i in changed { let designs = rows[i].designs; rows[i] = proposal.modified[requirementID(at:i)]!; rows[i].designs = designs }   // 제안을 받은 뒤에 연결하거나 뺀 화면을 유지한다.
         drafted = rows
         let ids = changed.map { requirementID(at:$0) }.joined(separator:", ")
         let reopened = step >= 1 && changed.contains(where:active.contains)

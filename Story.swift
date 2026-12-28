@@ -871,6 +871,7 @@ extension Feature {
             if r.references.isEmpty { r.references = lines }
             return r
         }
+        for i in changed { let designs = rows[i].designs; rows[i] = cited(proposal.modified[requirementID(at:i)]!); rows[i].designs = designs }   // 제안을 받은 뒤에 연결하거나 뺀 화면을 유지한다.
         rows += proposal.added.map(cited)
         // 사용자가 지운 요구사항의 번호가 질문에 남아 있으면 같은 번호를 받는 새 항목이 관계없는 질문의 보류를 따르게 되므로 먼저 지운다.
         let known = Set((0..<first).map { requirementID(at:$0) })

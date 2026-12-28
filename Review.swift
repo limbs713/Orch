@@ -188,6 +188,10 @@ extension Workspace {
                 VStack(alignment:.leading,spacing:9) {
                     requirementTitle(i,r.name)
                     Text(r.detail).lineSpacing(3)
+                    Evidence(feature:f,references:r.references,links:r.designs ?? [],edit:f.drafted == nil || modal == "설계와 테스트 비교" ? nil : (
+                        add:{ editIndex = i; show("디자인 화면 추가",page:r.name) },
+                        remove:{ items[index].unlink(i,$0); save() },
+                        renew:{ items[index].renewLink(i,$0); save() }))
                     ScenarioList(index:i,cases:r.cases)
                 }
                 Divider()
@@ -308,13 +312,35 @@ struct DecisionCard: View {
     }
 }
 
+/// 글을 읽는 동안 저장소가 계속 바뀌므로 요구사항 화면에서는 이 버튼만 저장소를 관찰한다.
+private struct DesignAddButton: View {
+    let project: String
+    let add: () -> Void
+    @ObservedObject private var store = DesignStore.shared
+
+    var body: some View {
+        if store.library(project)?.sources.isEmpty == false { Button(action:add) { Label("화면 추가",systemImage:"plus") }.accessibilityLabel("디자인 화면 추가") }
+    }
+}
+
 private struct Evidence: View {
     let feature: Feature
     let references: [String]
+    var links = [DesignLink]()
+    var edit: DesignEdit? = nil   // 화면을 추가하거나 뺄 수 있는 요구사항에만 있다.
     @State private var expanded = false
+    @State private var designs = false
 
     var body: some View {
         VStack(alignment:.leading,spacing:10) {
+            HStack(spacing:18) {
+                Button { expanded.toggle() } label: { Label(expanded ? "원문 근거 접기" : "원문 근거 보기",systemImage:expanded ? "chevron.up" : "text.quote") }
+                if !links.isEmpty {
+                    Button { designs.toggle() } label: { Label((designs ? "디자인 근거 접기" : "디자인 근거 보기") + (links.count > 1 ? " \(links.count)" : ""),systemImage:designs ? "chevron.up" : "photo") }
+                        .accessibilityLabel((designs ? "디자인 근거 접기" : "디자인 근거 보기") + ", 화면 \(links.count)장")
+                }
+                if let edit { DesignAddButton(project:feature.project,add:edit.add) }
+            }.font(.callout.bold()).foregroundStyle(purple).buttonStyle(.plain).textSelection(.disabled)
             if expanded {
                 let quotes = feature.excerpts(for:references)
                 VStack(alignment:.leading,spacing:10) {
@@ -333,5 +359,7 @@ private struct Evidence: View {
                     }
                 }.padding(14).frame(maxWidth:.infinity,alignment:.leading).background(mist,in:RoundedRectangle(cornerRadius:9))
             }
+            if designs { DesignEvidence(links:links,project:feature.project,edit:edit) }
+        }.task(id:feature.project) { if edit != nil || !links.isEmpty { await DesignStore.shared.load(feature.project) } }
     }
 }

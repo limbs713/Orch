@@ -372,10 +372,12 @@ extension Workspace {
         let old = settingsProject
         return ProjectEditor(original:old, names:projects, count:storyCount(old), canDelete:tasks.isEmpty && !locked,
             busy:busy(old), used:usedFolders(old), locked:locked,
+            page:page == "관련 문서" ? 3 : page == "디자인" ? 4 : 0, forget:{ forget($0,project:old,folder:$1) }, using:{ items.using($0,project:old,first:ProjectConfig.load(old).path) }, refresh:{ await refreshFolders(old) },
             close:{ modal = ""; AnalysisQueue.shared.prune() }, remove:{
                 guard tasks.isEmpty, !locked else { return }
                 let remaining = items.filter { $0.project != old }
                 let next = f.project == old ? 0 : items[..<index].filter { $0.project != old }.count
+                ProjectConfig.remove(old); DesignStore.shared.remove(old); folders = moving(folders,old,to:nil); save(); settingsProject = ""; modal = ""; AnalysisQueue.shared.prune()
             }, commit:{ if busy(old) { saveCommands(old,$1,opened:$2) } else { saveProject(old,as:$0,$1,from:$2) } },appSettings:{ appSettings("Obsidian",close:$0) }).id(old)
     }
     /// 프로젝트에 실행 중이거나 순서를 기다리는 작업이 있는지
@@ -402,6 +404,7 @@ extension Workspace {
         if !old.isEmpty { items.moveProject(old,to:name,folder:saved.path,next:config.path,before:saved.folders.map(\.path),after:config.folders.map(\.path)) }
         config.save(name)
         if !old.isEmpty && name != old {
+            ProjectConfig.remove(old); DesignStore.shared.rename(old,to:name); folders = moving(folders,old,to:name); stories = stories.moving(old,to:name)
         }
         settingsProject = name; save(); reconnect(name); modal = ""; AnalysisQueue.shared.prune()
         // 프로젝트를 저장하기 전에 분석이 끝났거나 Obsidian 폴더를 바꾸었으면 아직 저장하지 않은 문서가 있다.
@@ -734,6 +737,7 @@ private struct ProjectEditor<Settings:View>: View {
     let appSettings:(@escaping ()->Void)->Settings
     @ObservedObject private var queue = AnalysisQueue.shared
     @ObservedObject private var vault = VaultFolders.shared
+    @ObservedObject private var designs = DesignStore.shared
     @State private var name = ""
     @State private var config = ProjectConfig()
     @State private var saved = ProjectConfig()   // 저장된 설정. 허용한 명령은 고치고 있는 config가 아니라 여기에서 읽는다.
@@ -741,6 +745,8 @@ private struct ProjectEditor<Settings:View>: View {
     @State private var confirm = false
     @State private var browse = false
     @State private var browseVault = false
+    @State private var browseDesign = false
+    @State private var designTarget:UUID?   // 폴더의 화면으로 바꿀 디자인 묶음
     @State private var showSettings = false
     @State private var asking:(title:String,message:String,button:String,action:()->Void)?
     @State private var selected = ""
@@ -794,9 +800,12 @@ private struct ProjectEditor<Settings:View>: View {
                 FolderBrowser(path:config.parent.map { ($0 as NSString).deletingLastPathComponent } ?? (config.path as NSString).deletingLastPathComponent,connected:Set(paths),parent:config.parent,cancel:{ browse = false },select:connect)
             } else if browseVault {
                 VaultBrowser(path:config.vaultFolder ?? VaultLink.parent ?? "",cancel:{ browseVault = false }) { config.linkVault($0); config.vaultOff = nil; browseVault = false }
+            } else if browseDesign {
+                FolderBrowser(path:"",git:false,cancel:{ browseDesign = false }) { designs.add([URL(fileURLWithPath:$0,isDirectory:true)],to:original,replacing:designTarget); browseDesign = false }
             } else if confirm {
                 VStack(alignment:.leading,spacing:20) {
                     Text("‘\(original)’ 프로젝트를 삭제할까요?").font(.title2.bold())
+                    Text("스토리 \(count)개와 검토 기록, 프로젝트 설정, 등록한 디자인을 삭제합니다. 소스 폴더와 Git 작업 폴더는 그대로 남습니다.").lineSpacing(4)
                     HStack { Spacer(); Button("취소") { confirm = false }.keyboardShortcut(.cancelAction)
                         Button("프로젝트 삭제",action:remove).buttonStyle(OrchButton(.danger)).disabled(!canDelete) }
                 }
@@ -825,7 +834,9 @@ private struct ProjectEditor<Settings:View>: View {
                 Spacer()
                 Button(action:close) { Image(systemName:"xmark").font(.system(size:14,weight:.semibold)).frame(width:30,height:30).background(mist,in:Circle()) }.buttonStyle(.plain).accessibilityLabel("닫기")
             }
+            field("프로젝트 이름","프로젝트 이름",$name).disabled(busy || locked && !original.isEmpty || designs.progress[original] != nil)
             HStack(spacing:26) {
+                tab(0,"소스 폴더","folder"); tab(1,"빌드 및 테스트","terminal",count:config.folders.reduce(0) { $0 + $1.unconfirmedCommands.count }); tab(2,"저장소","arrow.triangle.branch"); tab(3,"관련 문서","doc.text"); tab(4,"디자인","photo.on.rectangle"); Spacer()
             }.background(alignment:.bottom) { Rectangle().fill(ink.opacity(0.12)).frame(height:1) }
             ScrollView {
                 if page == 0 { ProjectSource(config:config,path:current,browse:{ browse = true },rescan:{ Task { await rescan() } },cards:cards,queue:queue).disabled(busy) }
@@ -836,6 +847,7 @@ private struct ProjectEditor<Settings:View>: View {
                     VaultFolderSetting(config:$config,path:VaultLink.parent.map { title.isEmpty ? "" : VaultFolders.path(title,in:$0,used:VaultFolders.used(except:original)) },state:title == original ? vault.states[original] : nil,
                         browse:{ browseVault = true },retry:{ vault.make([original]) },openSettings:{ showSettings = true }).disabled(busy)
                 }
+                else if page == 4 { DesignSetting(project:original,browse:{ designTarget = $0; browseDesign = true },ask:{ asking = ($0,$1,$2,$3) }) }   // 스토리의 값을 바꾸지 않으므로 작업이 실행되는 동안에도 쓸 수 있다.
                 else {
                     VStack(alignment:.leading,spacing:10) {
                         confirmation(names)
