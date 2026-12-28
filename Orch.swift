@@ -503,6 +503,7 @@ struct Workspace: View {
             }
             if !locked { ProjectConfig.nameVaults(); resume() }
             save()
+            if !locked { let kept = Set(items.flatMap(\.pendingJobs) + stories.compactMap(\.pendingJob) + items.pendingHelps.map(\.job)); Worktree.clean(keeping:kept); AnalysisJob.clean(keeping:kept)
                 // 요구사항이 있는 스토리가 없으면 설정이 없어져서 빈 목록으로 다시 시작한 것일 수 있다. 근거로만 쓰는 이미지를 지우지 않는다.
                 if items.contains(where:{ $0.drafted != nil }) { DesignStore.shared.sweep(items:items,backups:UserDefaults.standard.dictionaryRepresentation().filter { $0.key.hasPrefix(key + ".backup.") }.compactMap { $0.value as? Data }) } }
             if let notice = unread.first { modal = notice }

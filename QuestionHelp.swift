@@ -168,6 +168,7 @@ extension Workspace {
         var current = run.job, prompt = ""
         if !resuming {
             outputs[id] = "다른 작업이 끝나면 시작합니다."
+            try await waitTurn(id,in:$waiting) { works.stages }
             current = current.renewed(Analyst.current(0)); helps[id] = HelpRun(work:work,question:question,job:current,task:helps[id]?.task)
             guard let f = items.first(where:{ $0.workID == work }) else { throw CancellationError() }
             await report("소스 폴더의 사본을 준비하고 있습니다.")

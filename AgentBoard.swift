@@ -100,8 +100,11 @@ extension Workspace {
     func openedAnalysis(_ queue:AnalysisQueue) -> (path:String,job:AnalysisJob)? { queue.jobs.first { $0.value.id == session }.map { ($0.key,$0.value) } }
     /// 동시에 실행하는 수를 넘어 순서를 기다리는 작업이나 테스트인지
     func queued(_ id:UUID?) -> Bool { id.map { waiting.contains($0) || testing[$0] == false } == true }
+    /// 에이전트의 작업, 질문 설명, 테스트를 합친 작업별 단계와 순서를 기다리는 작업. 설명은 분석과 설계의 동시 실행 수에 넣는다.
+    var works: (stages:[UUID:Int],waiting:[UUID]) { allWorks(jobs.mapValues(\.stage).merging(helps.mapValues { _ in 0 }) { stage,_ in stage },testing,waiting:waiting) }
     /// 순서를 기다리는 작업을 뺀, 실행 중인 작업의 수. 테스트도 센다.
     var runningJobs: Int { let all = works; return Set(all.stages.keys).subtracting(all.waiting).count }
+    /// 실행 중인 작업과 순서를 기다리는 작업의 수. 단계별 작업, 테스트, 태스크 나누기, 질문 설명, 저장소 분석을 모두 센다.
     func agentCounts(_ queue:AnalysisQueue) -> (running:Int,waiting:Int) { (runningJobs + queue.running.count,works.waiting.count + queue.waiting.count) }
     /// 저장된 프로젝트의 이름과 저장소의 경로. 카드마다 모든 프로젝트의 설정을 읽지 않도록 화면을 그릴 때 한 번만 읽는다.
     var savedProjects: [(name:String,paths:[String])] { ProjectConfig.names.map { ($0,ProjectConfig.load($0).folders.map(\.path)) } }
@@ -302,6 +305,11 @@ extension Workspace {
             agentGroup(group.projects,group.projects.isEmpty ? "저장소 분석" : group.projects.joined(separator:", "),cards:group.paths,waits:group.waits) { analysisRow(queue,$0,saved) }
         }
         if !helps.isEmpty {
+            let ids = helps.keys.sorted { $0.uuidString < $1.uuidString }
+            agentGroup("질문 설명","질문 설명",cards:ids.filter { !queued($0) },waits:ids.filter { queued($0) }) { id in
+                if let run = helps[id] {
+                    let name = items.contains { $0.workID == run.work } ? cardName(run.work,0) : "삭제된 태스크"
+                    AgentRow(name:name,help:run.question,kind:"질문 설명",job:run.job,queued:queued(id),stop:{ run.task?.cancel() },open:{ session = id }) { statusLine(id,run.job) }
                 }
             }
         }

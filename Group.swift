@@ -221,6 +221,7 @@ extension WorkGroup {
 #if ANALYSIS_CHECK
 enum GroupCheck {
     /// 모든 기능이 함께 쓰는 값. Feature에 값을 추가하면 여기나 groupLinks 가운데 한 곳에 넣어야 한다.
+    static let shared: Set<String> = ["project","title","spec","endpoint","expected","source","history","isModification","deferred","answers","questionHelp","spunOff","amendments","proposal","amendmentError","adding","addedIDs","unusedLines","edits","drafted","analysisSummary",
         "workID","workPath","baselineCoverage","agentUsage","docsError","writtenDocs","completedAt","baseCommit","sourceBranch","sourceFolder","mergeCheck","mergedTip","vaultSavedAt","vaultError","vaultTitle","part",
     static func design(_ ids:[String],_ field:String) -> String {
         let rows = ids.map { #"{"fr":"\#($0)","endpoint":"GET /\#($0)","input":"{}","auth":"사용자","model":"제약","responses":[{"status":200,"condition":"성공","body":"{}","object":"Item"},{"status":400,"condition":"오류","body":"{}"}]}"# }
@@ -276,6 +277,9 @@ enum GroupCheck {
         cut.saveDraft([rows[2],Requirement("새 요구","내용",Scenario("a","b","c"))]); precondition(cut.groups == nil && !cut.grouped)
         // 승인한 뒤에 한 요구사항이 바뀌면 그 기능만 다시 설계하고 다른 기능의 상세 설계는 그대로이다.
         var edit = again; edit.restoreProgress(); var ready = edit.slice(g[1])!; try ready.acceptDesign(design([ids[1]],"name"),stage:1); ready.advance(); try ready.acceptDesign(detail([ids[1]]),stage:2); edit.absorb(ready,g[1])
+        // 요구사항에 디자인 화면을 연결하거나 빼도 기능의 단계와 설계는 그대로이고, 기능의 결과를 합쳐도 연결과 질문의 설명이 남는다.
+        let screen = DesignScreen(name:"화면",image:"a.png",ratio:1.6); var plain = edit, shown = edit; plain.restoreProgress(); shown.link(0,[screen]); shown.questionHelp = ["기준은?":QuestionHelp(choices:["a","b"])]; shown.absorb(shown.slice(g[0])!,g[0]); shown.restoreProgress()
+        precondition(shown.groups?.map(\.step) == plain.groups?.map(\.step) && shown.undesigned == plain.undesigned && shown.slice(g[0])!.ready && shown.drafted?[0].designs?.map(\.screen) == [screen.id] && shown.questionHelp?.count == 1 && shown.slice(g[0])!.questionHelp?.count == 1); shown.unlink(0,screen.id); precondition(shown.groups?.map(\.step) == plain.groups?.map(\.step) && shown.drafted == plain.drafted)
         edit.proposal = Amendment(added:[],decisions:[],modified:[ids[0]:Requirement("요구 1","바뀐 내용",references:["원문"],Scenario("a","b","c"))]); edit.amendments = ["추가"]
         let applied = edit.applyAmendment(number:9); precondition(applied.reopened && edit.groups?.map(\.step) == [1,2,nil] && edit.undesigned == [g[0]] && edit.slice(g[1])!.plans[0].function == "run()" && edit.slice(g[1])!.ready && edit.edits?[0] == nil && edit.edits?[2] != nil)
         // 기능이 참조한 문서는 그 기능에 남고, 내보내는 문서에서는 기능의 이름이 앞에 있어도 문서의 경로를 가린다.

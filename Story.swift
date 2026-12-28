@@ -1832,6 +1832,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
 
         // 단계의 작업이 도는 동안에도 설명할 수 있고, 설명은 단계의 작업과 승인을 막지 않는다. 같은 질문은 하나만 실행한다. 분석과 설계의 실행 수에는 센다.
         let run = AnalysisJob(agent:agent), w = live(items,[s],jobs:[id],locked:false); w.helps = [run.id:HelpRun(work:id,question:question,job:run,task:nil)]
+        precondition(w.helpRun(id,question)?.job.id == run.id && w.helpRun(id,"얼마나 보관합니까?") == nil && w.works.stages == [id:0,run.id:0] && w.runningJobs == 2); w.waiting = [run.id]; precondition(w.runningJobs == 1 && w.queued(run.id))
         let alone = live(items,[s],locked:false); alone.helps = w.helps; precondition(alone.watching && !live(items,[s]).watching && alone.runningIDs.isEmpty && alone.runningBlock == nil && alone.canAdvance(0) == live(items,[s],locked:false).canAdvance(0) && alone.removable([0]) != nil)
         var waiting = [UUID](), stages = Dictionary(uniqueKeysWithValues:(0..<4).map { _ in (UUID(),0) }); stages[run.id] = 0; let sixth = UUID(); stages[sixth] = 0; var passed = false
         let turn = Task { @MainActor in try await waitTurn(sixth,in:Binding(get:{ waiting },set:{ waiting = $0 })) { stages }; passed = true }
