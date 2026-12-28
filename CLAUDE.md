@@ -46,5 +46,6 @@ Orch 앱의 화면에는 macOS가 기본으로 그려 주는 컨트롤 모양을
 
 ## 빌드와 검사
 
+- 자체 검사: `zsh build.sh -D CHECK -D <FLAG> -o <출력 파일> && <출력 파일>` (`AGENT_CHECK`, `AGENT_API_CHECK`, `AGENT_COMMAND_CHECK`, `ANALYSIS_CHECK`, `AUTOMATION_CHECK`, `DESIGN_CHECK`, `DESIGN_SOURCE_CHECK`, `EXPORT_CHECK`, `OBSIDIAN_CHECK`, `PROJECT_CHECK`, `REPOSITORY_CHECK`, `REVIEW_CHECK`, `STORY_CHECK`, `TICKET_CHECK`, `WORKTREE_CHECK`). 기본 검사는 `zsh build.sh -D CHECK Check.swift -o <출력 파일>`로 빌드한다. 검사를 실행할 때는 `CFFIXED_USER_HOME`을 임시 폴더로 지정한다. 지정하지 않으면 `AUTOMATION_CHECK`가 실제 앱 폴더에 작업 공간을 만든다. `PANE_CHECK`, `LOGIN_CHECK`, `CLAUDE_SESSION_CHECK`는 tmux, 키체인, 로그인이 필요하다. `TICKET_CHECK`는 ego lite가 켜져 있어야 하며, 꺼져 있으면 브라우저 검사를 하지 못하고 종료 코드 2로 끝난다.
 - 앱 반영: `zsh install.sh` 후 Orch를 다시 실행한다. 사용자의 작업을 방해하지 않도록 반드시 백그라운드로 연다: `open -g Orch.app`.
 - 화면 확인용 임시 프로그램도 창을 앞에 띄우지 않는다(활성화 정책 `.prohibited`, 창을 화면에 올리지 않고 비트맵으로만 저장). `CFFIXED_USER_HOME`을 임시 폴더로 지정해서 앱이 만드는 파일을 실제 사용자 폴더와 분리한다. UserDefaults는 분리되지 않고 실제 홈의 `~/Library/Preferences/<실행 파일 이름>.plist`에 저장된다. 따라서 실행 파일 이름을 앱의 번들 ID(`local.orch.vmodel.demo`)와 같게 짓지 않고, 끝나면 자신이 만든 설정 파일을 지운다.
