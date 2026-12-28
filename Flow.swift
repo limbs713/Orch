@@ -71,6 +71,8 @@ struct Feature: Codable {
     var commandChanges: [Int:[String]]?
     /// 단계별로 에이전트가 요청했지만 실행하지 않은 명령. 단계를 다시 실행하면 지운다.
     var refused: [Int:[Command.Refused]]?
+    /// 단계별로 에이전트가 결과와 함께 적은 "확인하지 못한 것"과 "제안"
+    var stageNotes: [Int:StageNote]?
     var testError: String?
     var repairCount: Int?
     var repairReason: String?
@@ -236,6 +238,27 @@ struct QualityRequirement: Codable {
     let references: [String]
 }
 struct Lossy<T:Decodable>: Decodable { let value: T?; init(from d:Decoder) throws { value = try? T(from:d) } }
+/// 에이전트가 결과와 함께 적은 "확인하지 못한 것"과 "제안". 단계 화면에 보여 주고 설계와 내보내는 문서에는 넣지 않는다. 다음 단계에는 구현 단계의 "확인하지 못한 것"만 단위 테스트의 지시문으로 전달한다.
+struct StageNote: Codable, Equatable {
+    var unverified, suggestions: [String]?
+    static let rule = "JSON의 최상위에 unverified와 suggestions를 문자열 배열로 추가할 수 있습니다. 확인하지 못해서 사용자가 알아야 할 것은 unverified에, 요청하지 않았지만 하면 좋을 일은 직접 하지 말고 suggestions에 각각 3개 이하로 한 문장씩 적으세요. 적을 것이 없으면 빼세요."
+    var sections: [(title:String,lines:[String])] { [("확인하지 못한 것",unverified ?? []),("제안",suggestions ?? [])].filter { !$0.1.isEmpty } }
+}
+extension StageNote {
+    init?(answer:String) {
+        struct Lines: Decodable {   // 문자열 하나로 와도 받는다.
+            let value:[String]
+            init(from d:Decoder) throws { let c = try d.singleValueContainer(); value = try (try? c.decode([Lossy<String>].self))?.compactMap(\.value) ?? [c.decode(String.self)] }
+        }
+        struct Output: Decodable { let unverified, suggestions: Lossy<Lines>? }
+        guard let output = try? JSONDecoder().decode(Output.self,from:Data(answer.utf8)) else { return nil }
+        func clean(_ lines:Lossy<Lines>?) -> [String]? {
+            let kept = (lines?.value?.value ?? []).compactMap { $0.trimmingCharacters(in:.whitespacesAndNewlines).nonEmpty }
+        }
+        self.init(unverified:clean(output.unverified),suggestions:clean(output.suggestions))
+        if sections.isEmpty { return nil }
+    }
+}
 struct AnalysisDecision: Codable {
     let question: String
     let choices: [String]
@@ -522,6 +545,7 @@ extension Feature {
     /// 1단계를 다시 연다. 요구사항별 설계(edits)는 지우지 않으므로 designPrompt가 다시 설계할 때 참고 자료로 전달한다.
     mutating func reopenDesign(_ reason:String,note:String) {
         reopen(1,reason:reason)
+        invalidate(after:1); designLevel = 0; stageNotes = nil
         revisions[1] = note
     }
     struct HistoryRow {
@@ -972,6 +996,7 @@ class MemoryDefaults: UserDefaults {
         let prompts = [Feature.samples[0].analysisPrompt,Feature.samples[0].amendmentPrompt]
         assert(prompts.allSatisfy { $0.contains(#""~합니다"로 끝내고 "~한다"로 끝내지 마세요. references는 인용이므로 원문의 말투를 그대로 두세요."#) })
         assert(prompts.map { $0.contains("말투만 다른 기존 항목은 modified에 넣지 마세요.") } == [false,true])
+        // 어긋나는 내용을 질문으로 넣고 양쪽의 내용을 적게 한다. 요구사항 추가의 지시문에는 넣지 않는다.
         print("Analysis checks passed")
     }
     /// 작업을 기다리는 동안 앞의 스토리를 삭제하고 새 스토리를 추가해도 결과는 자기 `workID`의 스토리에만 저장된다.

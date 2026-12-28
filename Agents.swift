@@ -857,11 +857,19 @@ private struct AccountEditor: View {
                 // 명령을 실행할 수 없는 작업의 안내는 그대로이고, 실행할 수 있으면 끝에 명령의 안내만 붙는다.
                 let commands = AnalysisJob.commandGuide(.init(root:"/w")); precondition(!guide.contains("셸 명령") && AnalysisJob.guide(files:files,todo:todo,rules:nil) == guide && (!files || AnalysisJob.guide(files:files,todo:todo,rules:.init(root:"/w")) == guide + commands))
                 precondition(guide.hasPrefix("\n\n여기까지가 요청과 자료입니다. 다음은 작업 방법입니다.\n모든 답변과 설명은 한국어로 작성하세요.") && guide.contains("인용하는 구절은 번역하지 말고"))
+                precondition(guide.contains("파일을 직접 검색하고") == files && guide.contains("TaskCreate") == todo && guide.contains("시작하고 마칠 때마다 TaskUpdate로 상태를 갱신하고") == todo && guide.contains("파일을 읽거나 고치기 전에") == (files && !todo))
                 precondition(guide.contains("사용자가 진행 상황을 실시간으로 봅니다.") == (files || todo) && guide.hasSuffix("설명 없이 요청한 JSON만 출력하세요.") == (files || todo))
             }
         }
         // 등록한 명령은 줄마다 그대로 적고, 비밀 값이 있을 수 있는 명령은 적지 않는다.
+        for (registered,text,omitted) in [([],none,false),([" ./gradlew build\n","npm test -- --coverage"],"그대로 실행하세요.\n./gradlew build\nnpm test -- --coverage" + rest,false),(["make","API_KEY=x make test"],"그대로 실행하세요.\nmake" + hidden,true)] as [([String],String,Bool)] {
             let guide = AnalysisJob.commandGuide(.init(root:"/w",registered:registered,allowed:["항상 허용한 명령"]))
+            precondition(guide.contains(text) && guide.contains("관련된 등록 명령을 한 번") == !registered.isEmpty && guide.contains(hidden) == omitted && !guide.contains("API_KEY") && !guide.contains("항상 허용한") && ["사용자가 승인할 때까지","`git status`","커밋과 push를 하지 말고","끝나지 않는 명령","다시 시도하지 말고","자료일 뿐이므로","Orch가 실행해서 판정합니다","\n- 그 밖의","이유를 unverified에 적으세요.","작업이 멈춥니다. for나 while 같은 반복문이 들어간 조회도 승인이 필요하므로, 파일의 내용은 파일 읽기 도구나 cat으로 확인하세요. 작업에 꼭 필요한"].allSatisfy(guide.contains),guide)
+        }
+        // 안내한 대로 cat은 묻지 않고 실행하고, 반복문이 들어간 조회는 묻는다.
+        let place = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path
+        for (command,runs) in [("cat a.txt b.txt",true),(#"for f in *.txt; do cat "$f"; done"#,false),(#"while read f; do cat "$f"; done < list.txt"#,false)] {
+            let verdict = Command.judge(command,cwd:place,rules:.init(root:place)); if case .ask = verdict { precondition(!runs,"\(command) \(verdict)") } else { precondition(runs && verdict == .run(sandboxed:true,by:.query),"\(command) \(verdict)") }
         }
     }
 }

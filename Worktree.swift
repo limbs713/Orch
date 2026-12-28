@@ -611,7 +611,10 @@ enum Worktree {
     }
         let parts = path.lowercased().components(separatedBy:"/")
         return path.utf8.count < 1024 && !path.contains("\\") && !path.unicodeScalars.contains(where:CharacterSet.controlCharacters.contains) &&
+            parts.allSatisfy { !$0.isEmpty && !$0.hasPrefix(".") && !$0.contains(":") && !excluded.contains($0) } &&
     }
+    /// 읽거나 고치지 않는 폴더. 구현과 단위 테스트의 지시문도 이 목록과 아래의 목록을 쓴다.
+    static let excluded = ["node_modules","vendor","build","dist","target","pods","deriveddata","__pycache__","venv"]
     private static func target(_ path:String,_ root:URL) throws -> URL {
         guard allowed(path) else { throw Problem("허용하지 않는 경로이거나 민감한 파일입니다: \(path.prefix(150))") }
         var url = root

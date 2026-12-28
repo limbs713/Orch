@@ -44,6 +44,17 @@ extension Workspace {
                 .padding(12).frame(maxWidth:.infinity,alignment:.leading).background(amber.opacity(0.07),in:RoundedRectangle(cornerRadius:12))
         }
     }
+            VStack(alignment:.leading,spacing:16) {
+                    VStack(alignment:.leading,spacing:8) {
+                        Text(section.title).font(.headline)
+                        ForEach(section.lines.indices,id:\.self) { i in
+                            HStack(alignment:.firstTextBaseline,spacing:6) { Text("·"); Text(codeText(section.lines[i])).fixedSize(horizontal:false,vertical:true) }
+                        }
+                    }
+                }
+            }.padding(12).frame(maxWidth:.infinity,alignment:.leading).background(mist,in:RoundedRectangle(cornerRadius:12))
+        }
+    }
     /// 명령으로 바뀐 기존 파일의 이름. 리뷰 현황에서는 여러 단계의 것을 함께 보여 주므로(named) 단계의 이름도 적는다. 같은 화면에 [변경 파일 보기]가 있으면 link를 false로 한다.
     @ViewBuilder func commandFiles(_ groups:[(stage:Int,title:String,files:[String])],named:Bool = false,link:Bool = true,note:String? = nil) -> some View {
         if !groups.isEmpty {
