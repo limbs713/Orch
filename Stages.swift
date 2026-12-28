@@ -17,6 +17,7 @@ extension Workspace {
             Text("요구사항을 정리하면 연결된 설계와 테스트 항목을 확인할 수 있습니다.").foregroundStyle(.secondary)
             Button("요구사항 보기") { selected = 0; tab = 0 }.buttonStyle(OrchButton())
         } else {
+            if tab == 0 { commandResults; noteCard(f.stageNotes?[selected]?.sections ?? []) }
             if selected > f.step { Label("미리 보기 · 현재 단계에서 승인하거나 결과를 기록할 수 있습니다.",systemImage:"eye").foregroundStyle(.secondary) }
             if selected <= 2 {
                 design(selected,tab)
@@ -44,7 +45,11 @@ extension Workspace {
                 .padding(12).frame(maxWidth:.infinity,alignment:.leading).background(amber.opacity(0.07),in:RoundedRectangle(cornerRadius:12))
         }
     }
+    /// 에이전트가 결과와 함께 적은 "확인하지 못한 것"과 "제안". 리뷰 현황에서는 단계별로 확인하지 못한 것을 보여 준다.
+    @ViewBuilder func noteCard(_ sections:[(title:String,lines:[String])]) -> some View {
+        if !sections.isEmpty {
             VStack(alignment:.leading,spacing:16) {
+                ForEach(sections,id:\.title) { section in
                     VStack(alignment:.leading,spacing:8) {
                         Text(section.title).font(.headline)
                         ForEach(section.lines.indices,id:\.self) { i in

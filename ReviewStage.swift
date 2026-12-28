@@ -1067,6 +1067,7 @@ extension Workspace {
     var reviewComments: Int? { f.workID.flatMap { reviews.boards[$0]?.unresolved } }
     /// 리뷰 단계의 첫 탭
     @ViewBuilder var reviewStatus: some View {
+        if f.step == 7 { commandFiles(f.commandGroups,named:true); noteCard(f.unverifiedNotes) }
         if f.step < 7 { Text("테스트가 끝나면 리뷰를 시작합니다.") }
         else if let id = f.workID, f.workPath != nil, connected {
             ReviewPanel(story:f,id:id,store:reviews,configure:{ show("설정",page:"저장소 연동") },check:{ if reviews.boards[id]?.error != nil { RepositorySecrets.reset() }; await runReviews(id) },folder:f.completedAt == nil ? nil : ProjectConfig.load(f.project).linkedFolder)
@@ -1118,6 +1119,17 @@ import Network
     }
     static func load(_ lab:Lab,_ item:Integration?) async -> ReviewBoard { await ReviewStore.load(lab.story,config:lab.config,integrations:item.map { [$0] } ?? [],secret:{ _ in token }) }
 
+    /// 단계별로 확인하지 못한 것은 연결된 저장소가 없어도 리뷰 현황에 보이고, 제안만 있거나 아무것도 없으면 카드도 없다.
+    static func notes() {
+        var f = Feature.samples[3]; precondition(f.step == 7 && f.workPath == nil)
+        func height() -> CGFloat {
+            let screen = Workspace(items:[f],unread:[],selected:7,vaultLink:nil,folders:[:])
+            return ImageRenderer(content:VStack(alignment:.leading,spacing:14) { screen.reviewStatus }.frame(width:900)).nsImage?.size.height ?? 0
+        }
+        let bare = height(); expect(bare > 0); f.stageNotes = [2:.init(suggestions:["제안"]),4:.init(suggestions:["제안"])]; expect(height() == bare,"\(height()) \(bare)")
+        f.stageNotes?[3] = .init(unverified:["서버를 실행하지 못했습니다."]); let one = height(); f.stageNotes?[4]?.unverified = ["기존 테스트를 고쳤습니다."]; expect(one > bare + 40 && height() > one + 30,"\(bare) \(one) \(height())")
+        expect(f.unverifiedNotes.map(\.title) == ["구현 · 확인하지 못한 것","단위 테스트 · 확인하지 못한 것"])
+    }
     static func main() async throws {
         setvbuf(stdout,nil,_IONBF,0)
         let home = Lab.root.appendingPathComponent("home"); try FileManager.default.createDirectory(at:home,withIntermediateDirectories:true); setenv("HOME",home.path,1); unsetenv("XDG_CONFIG_HOME")

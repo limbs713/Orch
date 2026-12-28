@@ -169,6 +169,8 @@ extension Feature {
             // 직접 확인을 통과한 결과까지 지우면 실제 배치를 다시 실행해야 하므로, 시스템 테스트만 다시 할 때는 남긴다.
             for test in checks(level) where !(target == 6 && test.manual && result(test.id) == "통과") { results?[test.id] = nil; observations?[test.id] = nil }
         }
+        // 등록한 테스트는 지우지 않고 다시 실행하므로 그 테스트의 메모는 남긴다. 설계로 돌아가면 invalidate가 나머지도 지운다.
+        stageNotes = stageNotes?.filter { $0.key <= target || testFiles?[$0.key]?.isEmpty == false }
         testError = nil; failed = false; step = target
     }
     /// 실패 원인을 분류해서 돌아간다. 직접 확인만 실패했으면 고칠 테스트가 없으므로, 테스트를 등록한 상태로 두고 수정도 요구하지 않는다.

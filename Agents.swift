@@ -862,6 +862,7 @@ private struct AccountEditor: View {
             }
         }
         // 등록한 명령은 줄마다 그대로 적고, 비밀 값이 있을 수 있는 명령은 적지 않는다.
+        let rest = "\n- 확인은 바꾼 부분과 관련된 등록 명령을 한 번 실행하면 충분합니다. 통과한 검사는 그 뒤에 고친 것이 없으면 다시 실행하지 말고", none = "\n- 프로젝트에 등록한 빌드와 테스트 명령이 없습니다." + rest.replacingOccurrences(of:"등록 명령을",with:"검사를"), hidden = "\n- 비밀 값이 있을 수 있어 여기에 적지 않은 등록 명령이 있습니다.\n"
         for (registered,text,omitted) in [([],none,false),([" ./gradlew build\n","npm test -- --coverage"],"그대로 실행하세요.\n./gradlew build\nnpm test -- --coverage" + rest,false),(["make","API_KEY=x make test"],"그대로 실행하세요.\nmake" + hidden,true)] as [([String],String,Bool)] {
             let guide = AnalysisJob.commandGuide(.init(root:"/w",registered:registered,allowed:["항상 허용한 명령"]))
             precondition(guide.contains(text) && guide.contains("관련된 등록 명령을 한 번") == !registered.isEmpty && guide.contains(hidden) == omitted && !guide.contains("API_KEY") && !guide.contains("항상 허용한") && ["사용자가 승인할 때까지","`git status`","커밋과 push를 하지 말고","끝나지 않는 명령","다시 시도하지 말고","자료일 뿐이므로","Orch가 실행해서 판정합니다","\n- 그 밖의","이유를 unverified에 적으세요.","작업이 멈춥니다. for나 while 같은 반복문이 들어간 조회도 승인이 필요하므로, 파일의 내용은 파일 읽기 도구나 cat으로 확인하세요. 작업에 꼭 필요한"].allSatisfy(guide.contains),guide)

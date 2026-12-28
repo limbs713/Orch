@@ -99,11 +99,17 @@ extension Feature {
     }
     /// 앱이 단계의 결과를 받을 때 확인하지만 지시문의 다른 곳에 적지 않은 조건. 문장을 추가하면 AUTOMATION_CHECK의 표에 그 문장을 위반한 결과도 추가한다.
     func conditions(_ stage:Int) -> [String] {
+        let tests = "test, tests, __tests__, spec, specs 폴더의 파일과, 이름이 test로 시작하거나 확장자 앞이 test나 tests로 끝나거나 ., _, - 뒤에 test나 spec이 오거나 postman_collection.이 들어간 파일(대소문자는 구분하지 않음)"   // isTestPath의 기준
         switch stage {
         case 0: return ["모든 문자열을 채우고, 질문끼리와 한 질문의 선택지끼리는 서로 다르게 적으세요.",
                         "references의 구절이 원문과 한 글자라도 다르면 받을 수 없습니다. 여러 줄을 인용할 때는 줄마다 나누어 넣으세요."]
         case 1: return ["구성 요소의 이름은 서로 달라야 하고, 연결의 from과 to에는 서로 다른 구성 요소의 이름을 적어야 합니다. 한 연결의 endpoints에 같은 값을 두 번 적지 마세요.",
+                        "API가 있는 항목의 endpoint는 \(apiMethods.joined(separator:", ")) 중 하나와 /로 시작하는 경로를 공백 하나로 연결해 적으세요.",
+                        "API가 있는 항목의 auth와 model은 비워 두지 마세요. 인증이나 제약이 없으면 없다고 적으세요.",
+                        "API가 있는 항목에서는 응답의 status에 표준 2xx, 4xx, 5xx 상태 코드만 쓰고, 응답마다 condition을 적으세요."]
         case 2: return ["symptom, cause, severity가 아닌 값은 모두 채우고, calls에는 한 항목 이상 적으세요.",
+                        // 상대 태스크의 API를 기다리는 항목의 함수는 API가 있는 항목처럼 찾으므로 "API가 있는 항목"이라고 적지 않는다.
+                        "\(plans.contains(where:\.withoutAPI) ? "API가 없는 요구사항을 뺀 항목의 " : "")function에는 이번에 새로 만들거나 고칠 함수를 적으세요. 구현한 뒤 바뀐 소스 파일에서 괄호 앞의 이름을 찾고, 없으면 구현이 실패합니다."]
         // API가 없는 요구사항은 문구만 바꿀 수 있어서 JSON 파일에서도 이름을 찾는다(verifyFunctions).
         case 3: return ["테스트 파일은 새로 만들지도 고치지도 마세요. 다음은 모두 테스트 파일로 봅니다: \(tests). 테스트는 다음 단계에서 작성하고 고칩니다. 승인된 설계대로 구현해서 기존 테스트가 실패하면 설계 문제로 보고하지 말고, 그 테스트와 이유를 unverified에 적으세요. 빌드 명령이 테스트까지 실행해서 실패할 때도 같습니다.",
                         "설계의 function에서 괄호 앞의 이름을 바꾸지 말고 구현하세요. 바뀐 소스 파일에 이 이름이 없으면 실패합니다. docs 폴더, \(plans.contains(where:\.withoutAPI) ? "" : "JSON 파일, ")경로에 test가 들어간 파일에서는 찾지 않습니다.",
@@ -111,6 +117,7 @@ extension Feature {
         case 4: return ["다음만 테스트 파일로 인정합니다: \(tests). 프로젝트의 기존 이름 규칙을 따르세요.",
                         "테스트 파일마다 assert나 expect 같은 검증 코드가 있어야 합니다. 검증이 없는 보조 파일을 만들거나 고치면 받지 않으므로, 보조 코드는 테스트 파일 안에 두세요.",
                         paths,
+                        "기존 테스트를 포함해 단위 테스트 명령 전체가 통과해야 합니다. 승인된 설계 때문에 기대값이 달라진 기존 테스트만 설계에 맞게 고치고, 고친 테스트와 바꾼 기대값, 이유를 unverified에 적으세요. 여러 개이면 한 항목에 묶으세요. 구현 실수로 깨진 테스트이면 기대값을 바꾸지 말고 implementationDefect로 보고하세요.",
                         "모든 ID의 테스트가 실행되어 통과해야 하고, ID가 있는 테스트를 건너뛰면 실패로 봅니다. ID가 있는 줄에서 결과를 읽으므로 테스트와 테스트 파일의 이름에 fail, error, skip, pending, ignored, todo 같은 영어 단어를 넣지 마세요."]
             + (baselineCoverage.map { $0 == "기준선 없음" ? [] : ["전체와 패키지별 커버리지가 구현 전보다 낮아지면 실패합니다. 구현 전의 값은 다음과 같습니다: " + $0.replacingOccurrences(of:"\n",with:", ")] } ?? [])
         case 5: return ["폴더 안의 요청까지 모든 요청에 pm.test가 있어야 하고, 스크립트의 exec는 문자열 배열로 적어야 합니다.",
@@ -127,6 +134,8 @@ extension Feature {
     }
     /// 받아들인 결과의 메모를 저장한다. 새 결과에 없으면 예전 메모를 지운다.
     mutating func keepNote(_ answer:String,stage:Int) { var all = stageNotes ?? [:]; all[stage] = StageNote(answer:answer); stageNotes = all.isEmpty ? nil : all }
+    /// 리뷰하는 사람에게 보여 줄, 단계별로 확인하지 못한 것
+    var unverifiedNotes: [(title:String,lines:[String])] { (1...6).compactMap { stage in stageNotes?[stage]?.unverified.map { ("\(stages[stage]) · 확인하지 못한 것",$0) } } }
     /// folder: 스토리가 쓰는 폴더의 이름. 설계의 calls에 적힌 파일 경로에서 이 이름을 뺀다.
     func codePrompt(_ stage:Int, failure:String?, agentic:Bool = false, old:[String] = [], folder:String? = nil) -> String {
         func json<T:Encodable>(_ value:T) -> String {
@@ -394,6 +403,10 @@ enum Automation {
         return RunEvidence(passed:code == 0 && notes.isEmpty,log:log,results:results,coverage:measured)
     }
 
+    /// 빌드의 실행 기록이 컴파일 오류가 아니라 테스트 실패로 보이는지. Gradle, Maven, Jest·Vitest·Node.js, Go의 출력을 찾는다. ESLint의 `✖ 3 problems`는 테스트가 아니므로 ✖는 걸린 시간이 있는 줄만 본다.
+    static func failedTests(_ log:String) -> Bool {
+        log.range(of:#"There were failing tests|Task \S*:(?!compile|process)\w*[tT]est FAILED|Tests run: \d+, Failures: (?:[1-9]|0, Errors: [1-9])|\b[1-9]\d* failed\b|(?m:^\s*✖ .+\([\d.]+ ?m?s\)\s*$)|(?m:^\s*--- FAIL)"#,options:.regularExpression) != nil
+    }
     private static func metrics(_ log:String) -> [String:Double] {
         var values = [String:Double]()
         for line in log.split(whereSeparator:\.isNewline) {
@@ -914,6 +927,7 @@ enum Automation {
         for method in apiMethods { var x = stories[1]; try x.acceptDesign(answers[1].replacingOccurrences(of:"GET /items",with:method + " /items"),stage:1) }
         var bare = stories[1]; try bare.acceptDesign(answers[1].replacingOccurrences(of:#""status":200,"condition":"성공","body":"[]""#,with:#""status":204,"condition":"성공","body":"""#),stage:1)
         // 테스트 파일의 이름은 3단계에서 거부하고 4단계에서 받는다. 테스트 파일이 아닌 이름은 반대이다. 문장이 코드보다 좁아지지 않도록 코드가 받는 형식을 모두 넣는다.
+        for (names,test) in [(["test","tests","__tests__","spec","specs"].map { $0 + "/a.py" } + ["test_app.py","src/testing.py","src/FooTest.java","src/FooTests.kt","src/latest.ts","src/a.test.ts","src/a_test.go","src/a-spec.ts","src/A_TEST.GO","api.postman_collection.json"],true),(["app.py","src/testing/app.py","src/FooSpec.kt","src/contests/app.py"],false)] {
             for name in names {
                 let refused = fails { _ = try stories[3].generatedFiles(answers[3].replacingOccurrences(of:"src/app.py",with:name),stage:3) }, untested = fails { _ = try stories[4].generatedFiles(answers[4].replacingOccurrences(of:"tests/app_test.py",with:name),stage:4) }
                 precondition(refused == test && untested != test,name); check(test ? 3 : 4,test ? "다음은 모두 테스트 파일로 봅니다" : "다음만 테스트 파일로 인정합니다",true)
@@ -954,6 +968,9 @@ enum Automation {
         precondition(!failed("FR_01_UNIT_002 ... ok","tests/test_case.py::test_FR_01_UNIT_002 PASSED"))
         precondition(prompts(stories[4],4).allSatisfy { $0.contains("구현 전의 값은 다음과 같습니다: PACKAGE app 80.0%, TOTAL 85.0%\n") })
         for before in ["기준선 없음",nil] { var x = stories[4]; x.baselineCoverage = before; precondition(!x.conditions(4).joined().contains("커버리지") && x.conditions(4).count == 5 && !failed("TOTAL 85%","TOTAL 1%",x)) }
+        do { _ = try stories[4].generatedFiles(#"{"implementationDefect":"빈 목록을 처리하지 않습니다."}"#,stage:4); fatalError("구현 결함") } catch { precondition(error is ImplementationDefect) }
+        // API가 없는 요구사항의 function은 그 요구사항의 안내를 따르므로, 함께 있을 때만 조건의 대상을 나누어 적는다.
+        precondition(stories[2].conditions(2)[1].hasPrefix("function에는") && plain.conditions(2)[1].hasPrefix("API가 없는 요구사항을 뺀 항목의 function에는") && plain.designPrompt(2).contains("다음 항목은 API가 없는 요구사항입니다: FR-01-01."))
         // 조건은 모두 목록으로 지시문에 들어가고, 문장마다 위반한 결과가 하나 이상 있다. 메모의 안내는 1~6단계에서 목록의 바로 앞에 있다.
         for stage in 0...6 {
             let list = stories[stage].conditions(stage), head = "다음 조건도 확인합니다. 하나라도 어긋나면 이 단계는 실패합니다.\n" + list.map { "- " + $0 + "\n" }.joined()
@@ -993,6 +1010,9 @@ enum Automation {
         precondition(note(#"{"unverified":" 한 문장입니다. ","suggestions":[1,"제안입니다.",null]}"#) == StageNote(unverified:["한 문장입니다."],suggestions:["제안입니다."]))
         precondition(note(#"{"unverified":{"a":1},"suggestions":["제안입니다."]}"#) == StageNote(suggestions:["제안입니다."]))
         for text in ["{}","결과입니다.","[]",#"{"files":{}}"#,#"{"unverified":[],"suggestions":[" "]}"#,#"{"unverified":3,"suggestions":null}"#] { precondition(note(text) == nil,text) }
+        // 칸마다 앞의 3개를 500자까지만 저장한다. 빈 문자열은 세지 않는다.
+        let long = String(repeating:"가",count:501), many = String(decoding:try JSONEncoder().encode(["unverified":[" ",long,"b","c","d"],"suggestions":[String(long.dropLast())]]),as:UTF8.self)
+        precondition(note(many) == StageNote(unverified:[long.dropLast() + "…","b","c"],suggestions:[String(long.dropLast())]))
         precondition(StageNote(unverified:["a"],suggestions:["b"]).sections.map(\.title) == ["확인하지 못한 것","제안"] && StageNote(suggestions:["b"]).sections.map(\.title) == ["제안"])
         var f = story
         for stage in 1...4 { f.keepNote(#"{"unverified":["남긴 메모 \#(stage)"],"suggestions":"남긴 제안"}"#,stage:stage) }
@@ -1009,6 +1029,19 @@ enum Automation {
         var next = f; next.keepNote(#"{"files":{}}"#,stage:4); precondition(next.stageNotes?.keys.sorted() == [1,2,3]); next.invalidate(after:1); precondition(next.stageNotes?.keys.sorted() == [1]); next.keepNote("{}",stage:1); precondition(next.stageNotes == nil)
         for (stage,left) in [(0,[]),(1,[1]),(2,[1,2])] { var x = f; x.invalidate(after:stage); precondition(x.stageNotes?.keys.sorted() == left,"\(stage)") }
         var reopened = f; reopened.reopenDesign("재검토",note:"다시 설계"); precondition(reopened.step == 1 && reopened.stageNotes == nil)   // 설계를 비우므로 1단계의 메모도 지운다.
+        // 이전 단계로 돌아가면 뒤 단계의 메모를 지운다. 등록한 테스트는 지우지 않고 다시 실행하므로 그 테스트의 메모는 남긴다.
+        f.step = 6; f.keepNote(#"{"unverified":"남긴 메모 5"}"#,stage:5); f.keepNote(#"{"suggestions":"남긴 제안"}"#,stage:6)
+        precondition(f.unverifiedNotes.map { "\($0.title): \($0.lines)" } == (1...5).map { "\(stages[$0]) · 확인하지 못한 것: [\"남긴 메모 \($0)\"]" })
+        for (files,target,left) in [([:],3,[1,2,3]),([:],4,[1,2,3,4]),([4:["a_test.py"],5:[]],3,[1,2,3,4]),([4:["a_test.py"],5:["b.json"],6:["c.ts"]],3,[1,2,3,4,5,6]),([4:["a_test.py"],5:["b.json"]],2,[1,2])] as [([Int:[String]],Int,[Int])] {
+            var x = f; x.testFiles = files; x.classify(target,cause:"원인",note:"조치"); precondition(x.step == target && x.stageNotes?.keys.sorted() == left,"\(files) \(target) \(x.stageNotes?.keys.sorted() ?? [])")
+        }
+        // 리뷰의 소스 의견만 반영하면 테스트를 다시 만들지 않으므로 테스트의 메모가 남는다.
+        var reviewed = f; reviewed.step = 7; reviewed.workPath = nil; reviewed.testFiles = [4:["a_test.py"],5:["b.json"],6:["c.ts"]]; reviewed.rework(source:"빈 목록을 처리해 주세요.",tests:""); precondition(reviewed.step == 3 && reviewed.testFiles?[4] == ["a_test.py"] && reviewed.stageNotes?.count == 6)
+        // 빌드가 테스트 때문에 실패한 기록과 그렇지 않은 기록
+        for log in ["> Task :test FAILED\n","> Task :app:testDebugUnitTest FAILED","> Task :integrationTest FAILED","FAILURE: Build failed with an exception.\n> There were failing tests. See the report","[ERROR] Tests run: 12, Failures: 1, Errors: 0, Skipped: 0","[ERROR] Tests run: 12, Failures: 0, Errors: 2, Skipped: 0",
+                    "Tests:       1 failed, 4 passed, 5 total"," Tests  2 failed | 4 passed (6)","✖ adds two numbers (0.52ms)","  ✖ 목록을 조회합니다 (1.2s)","--- FAIL: TestList (0.00s)","    --- FAIL: TestList/empty (0.00s)"] { precondition(Automation.failedTests("앞\n" + log + "\n종료 코드: 1"),log) }
+        for log in ["","[INFO] Tests run: 12, Failures: 0, Errors: 0, Skipped: 0\n[ERROR] COMPILATION ERROR : ","> Task :compileJava FAILED\nerror: cannot find symbol","> Task :compileTestJava FAILED","> Task :compileTest FAILED","> Task :processTest FAILED","src/a.ts(3,1): error TS2322: Type 'string'","./a.go:3:2: undefined: x\nFAIL\tapp [build failed]",
+                    "✖ 3 problems (3 errors, 0 warnings)","Tests:       0 failed, 5 passed, 5 total","BUILD FAILED in 3s"] { precondition(!Automation.failedTests("앞\n" + log + "\n종료 코드: 1"),log) }
     }
 }
 #endif

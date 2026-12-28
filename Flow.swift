@@ -245,6 +245,7 @@ struct StageNote: Codable, Equatable {
     var sections: [(title:String,lines:[String])] { [("확인하지 못한 것",unverified ?? []),("제안",suggestions ?? [])].filter { !$0.1.isEmpty } }
 }
 extension StageNote {
+    /// 결과의 JSON에서 두 칸만 따로 읽는다. 형식이 틀린 칸은 없는 것으로 보고, 적은 것이 없으면 nil이다. 화면과 다음 지시문이 길어지지 않도록 칸마다 앞의 3개를 500자까지만 쓴다.
     init?(answer:String) {
         struct Lines: Decodable {   // 문자열 하나로 와도 받는다.
             let value:[String]
@@ -254,6 +255,7 @@ extension StageNote {
         guard let output = try? JSONDecoder().decode(Output.self,from:Data(answer.utf8)) else { return nil }
         func clean(_ lines:Lossy<Lines>?) -> [String]? {
             let kept = (lines?.value?.value ?? []).compactMap { $0.trimmingCharacters(in:.whitespacesAndNewlines).nonEmpty }
+            return kept.isEmpty ? nil : kept.prefix(3).map { $0.count > 500 ? $0.prefix(500) + "…" : $0 }
         }
         self.init(unverified:clean(output.unverified),suggestions:clean(output.suggestions))
         if sections.isEmpty { return nil }

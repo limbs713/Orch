@@ -594,6 +594,8 @@ extension ProjectDefaults {
         {"build":"","unit":"","baseURL":"","summary":"","document":""}
         저장소 루트에서 실행할 기존 빌드 명령과 단위 테스트 명령을 찾으세요. 프로젝트가 정한 스크립트, 래퍼, 패키지 관리자와 커버리지 옵션을 우선하세요.
         각각 단일 명령만 사용하세요. 설치, 배포, 서버 실행, 셸 연산자, 환경 변수, 비밀값은 제외하세요.
+        build와 unit은 단일 빌드나 테스트 명령만 받습니다(예: npm run build, go build ./..., cmake --build build, ./build.sh). npm, pnpm, yarn, bun, go, cargo의 이름과 작업 이름 사이에 옵션이 있는 명령(예: npm --prefix server test)은 받지 않습니다.
+        unit은 테스트 이름마다 통과나 실패를 한 줄씩 출력하고, 전체 커버리지를 TOTAL 85%나 All files | 85처럼 출력해야 합니다(예: pytest -v --cov=app, npm test -- --coverage --verbose). 프로젝트의 스크립트나 make 명령이 이미 그렇게 출력하면 그것을 고르고, 그런 명령을 찾지 못하면 기존 단위 테스트 명령을 적으세요.
         build는 테스트를 실행하지 않는 명령으로 고르세요(예: ./gradlew assemble, mvn package -DskipTests, npm run build). 테스트는 unit 명령으로 따로 전체를 실행합니다. 그런 명령이 없으면 프로젝트의 기존 빌드 명령을 그대로 쓰세요.
         baseURL은 설정에서 확인한 로컬 HTTP(S) 테스트 서버 주소입니다. 근거가 없는 값은 빈 문자열로 두세요.
         summary에는 확인한 언어, 프레임워크, 빌드 도구, 테스트 도구, 커버리지 도구 이름만 가운데점으로 구분해 70자 이내로 적으세요.
@@ -673,8 +675,36 @@ extension ProjectDefaults {
         // 지시문에 예로 든 명령은 모두 받고, 받지 않는다고 적은 도구에서 이름과 작업 이름 사이에 옵션이 있는 명령은 버린다.
         let prompt = ProjectDefaults.prompt(SourceCopy(root:URL(fileURLWithPath:"/none"),folders:[],skipped:[]),tools:true,environment:("",""),others:[]), head = "단일 빌드나 테스트 명령만 받습니다(예: "
         let examples = prompt.components(separatedBy:head).last!.components(separatedBy:"). npm, pnpm, yarn, bun, go, cargo의 이름과")[0].components(separatedBy:", ")
+        precondition(examples == ["npm run build","go build ./...","cmake --build build","./build.sh"],"\(examples)")
+        let units = prompt.components(separatedBy:"All files | 85처럼 출력해야 합니다(예: ").last!.components(separatedBy:"). 프로젝트의 스크립트나")[0].components(separatedBy:", ")
+        precondition(units == ["pytest -v --cov=app","npm test -- --coverage --verbose"],"\(units)")
+        // 예로 든 단위 테스트 명령의 출력은 단위 테스트 단계를 통과하고, 이름이나 커버리지가 없는 출력은 통과하지 못한다.
+        var story = Feature.samples[0]; story.step = 4; precondition(story.automated(4).map(\.id) == ["FR.01.UNIT.001","FR.01.UNIT.002"])
+        func passes(_ output:String) -> Bool { Automation.assess(feature:story,stage:4,code:0,output:output).passed }
+        let pytest = """
+        tests/test_app.py::test_FR_01_UNIT_001 PASSED                            [ 50%]
+        tests/test_app.py::test_FR_01_UNIT_002 PASSED                            [100%]
+        ---------- coverage: platform darwin, python 3.12.1-final-0 ----------
+        Name     Stmts   Miss  Cover
+        ----------------------------
+        app.py      20      3    85%
+        ----------------------------
+        TOTAL       20      3    85%
+        ============================== 2 passed in 0.05s ==============================
+        """, jest = """
+        PASS src/app.test.js
+          ✓ FR.01.UNIT.001 정상 처리 (2 ms)
+          ✓ FR.01.UNIT.002 예외 처리 (1 ms)
+        ----------|---------|----------|---------|---------|-------------------
+        File      | % Stmts | % Branch | % Funcs | % Lines | Uncovered Line #s
+        ----------|---------|----------|---------|---------|-------------------
+        All files |      85 |       75 |     100 |      85 |
+        Tests:       2 passed, 2 total
+        """
+        precondition([pytest,jest].allSatisfy(passes) && ![pytest.replacingOccurrences(of:"TOTAL",with:"SUM"),jest.replacingOccurrences(of:"All files",with:"Files"),"ok  \tapp\t0.003s\tcoverage: 85.0% of statements","..\nRan 2 tests in 0.001s\n\nOK"].contains(where:passes))
         let builds = prompt.components(separatedBy:"build는 테스트를 실행하지 않는 명령으로 고르세요(예: ").last!.components(separatedBy:"). 테스트는 unit 명령으로")[0].components(separatedBy:", ")
         precondition(builds == ["./gradlew assemble","mvn package -DskipTests","npm run build"],"\(builds)")
+        for command in examples + units + builds + ["mvn compile","./gradlew test jacocoTestReport","go test ./...","pytest --cov=app","python3 -m unittest -v"] { let kept = try ProjectDefaults.parse(#"{"build":"\#(command)","unit":"\#(command)","baseURL":"","summary":""}"#); precondition(kept.build == command && kept.unit == command,command) }
         for tool in ["npm","pnpm","yarn","bun","go","cargo"] { let nested = try ProjectDefaults.parse(#"{"build":"\#(tool) --prefix server build","unit":"\#(tool) -C server test","baseURL":"","summary":""}"#); precondition(nested.build.isEmpty && nested.unit.isEmpty,tool) }
         let placed = try ProjectDefaults.parse(#"{"build":"./gradlew -p server assemble","unit":"make -C server test","baseURL":"","summary":""}"#); precondition(placed.build == "./gradlew -p server assemble" && placed.unit == "make -C server test")   // 이런 도구는 옵션이 있어도 받으므로 지시문에 넣지 않는다.
         let installs = try ProjectDefaults.parse(#"{"build":"mvn install -DskipTests","unit":"mvn test","baseURL":"","summary":""}"#); precondition(installs.build.isEmpty && installs.unit == "mvn test")
