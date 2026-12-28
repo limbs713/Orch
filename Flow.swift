@@ -58,6 +58,7 @@ struct Feature: Codable {
     var runStarted: Date?
     var runSeconds: Double?
     var runTokens: Int?
+    var stageTimes: [Int:StageTime]?   // 단계별로 에이전트가 일한 시간과 순서를 기다린 시간의 합계
     var workID: UUID?
     var workPath: String?
     var architectureData: ArchitectureData?

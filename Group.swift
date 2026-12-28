@@ -15,6 +15,7 @@ struct WorkGroup: Codable, Identifiable {
 struct GroupState: Codable {
     var step: Int?, gates: [Bool]?, revisions: [Int:String]?, failed: Bool?
     var analysisState, analysisError, analysisAgent: String?, analysisDate: Date?
+    var runStarted: Date?, runSeconds: Double?, runTokens: Int?, stageTimes: [Int:StageTime]?
     var architectureData: ArchitectureData?, versions: [DesignVersion]?, designLevel: Int?
     var lastStage: Int?, pendingJob: UUID?, jobInstructions: [Int:String]?, vaultReferences: [Int:VaultReferences]?
     var executionLogs: [Int:String]?, testFiles: [Int:[String]]?, commandChanges: [Int:[String]]?, refused: [Int:[Command.Refused]]?
@@ -41,6 +42,7 @@ extension Feature {
     static let groupLinks: [GroupLink] = [
         GroupLink("step",\.step,\.step,0), GroupLink("gates",\.gates,\.gates,[true,true,true]), GroupLink("revisions",\.revisions,\.revisions,[:]), GroupLink("failed",\.failed,\.failed,false),
         GroupLink("analysisState",\.analysisState,\.analysisState), GroupLink("analysisError",\.analysisError,\.analysisError), GroupLink("analysisAgent",\.analysisAgent,\.analysisAgent), GroupLink("analysisDate",\.analysisDate,\.analysisDate),
+        GroupLink("runStarted",\.runStarted,\.runStarted), GroupLink("runSeconds",\.runSeconds,\.runSeconds), GroupLink("runTokens",\.runTokens,\.runTokens), GroupLink("stageTimes",\.stageTimes,\.stageTimes),
         GroupLink("architectureData",\.architectureData,\.architectureData), GroupLink("versions",\.versions,\.versions), GroupLink("designLevel",\.designLevel,\.designLevel),
         GroupLink("lastStage",\.lastStage,\.lastStage), GroupLink("pendingJob",\.pendingJob,\.pendingJob), GroupLink("jobInstructions",\.jobInstructions,\.jobInstructions), GroupLink("vaultReferences",\.vaultReferences,\.vaultReferences),
         GroupLink("executionLogs",\.executionLogs,\.executionLogs), GroupLink("testFiles",\.testFiles,\.testFiles), GroupLink("commandChanges",\.commandChanges,\.commandChanges), GroupLink("refused",\.refused,\.refused),
@@ -204,6 +206,7 @@ extension Feature {
         part?.apis = specs.isEmpty ? nil : specs
         let seen = all.reduce(into:[UUID:[String]]()) { $0.merge($1.part?.seen ?? [:]) { $1 } }; part?.seen = seen.isEmpty ? nil : seen
         deferred = deferred?.filter { answers?[$0] == nil }   // 답을 정해서 같은 태스크에서 진행한 요구사항이 빠지지 않게 한다.
+        stageTimes = totalTimes   // merged를 바꾸기 전에 더한다.
     }
     /// 기능마다 앞 단계의 조건을 다시 확인한다.
     mutating func restoreGroups() {

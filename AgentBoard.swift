@@ -463,6 +463,7 @@ private struct AgentRow<Status:View>: View {
     @ViewBuilder let status:() -> Status
     @State private var hover = false
     @FocusState private var focused:Bool
+    private var goal:Int { stageGoal(UserDefaults.standard.integer(forKey:stageGoalKey)) }
     private static var steps:[String] { ["요구사항","API","상세","구현","단위","통합","시스템"] }
     var body: some View {
         let color = asking ? amber : queued ? purple : liveBlue
@@ -476,6 +477,7 @@ private struct AgentRow<Status:View>: View {
                     // 포커스를 받으면 줄의 포커스가 사라져 버튼도 없어지므로, 키보드에서는 단축키로만 누른다.
                     Button("중단",action:stop).buttonStyle(OrchButton(.danger,small:true)).keyboardShortcut(focused ? KeyboardShortcut(".") : nil).focusable(false).help(((job?.stopHelp ?? "") + " Tab으로 줄을 선택하면 ⌘.으로도 중단할 수 있습니다.").trimmingCharacters(in:.whitespaces)).accessibilityHidden(true)
                 } else if queued { pill("순서 대기",purple) }
+                else if let job { TimelineView(.periodic(from:.now,by:1)) { Text(AnalysisJob.elapsed(Int($0.date.timeIntervalSince(job.started)))).monospacedDigit().foregroundStyle(stage != nil && StageClock.shared.late(job,goal:goal,now:$0.date) ? amber : .secondary) }.font(.callout) }
             }.minimumScaleFactor(0.8).frame(width:66,alignment:.trailing)
             Image(systemName:"chevron.right").font(.system(size:10,weight:.semibold)).foregroundStyle(purple).opacity(open == nil ? 0 : 1)
         }.lineLimit(1).padding(.horizontal,14).frame(height:44).background(hover || focused ? purple.opacity(0.07) : .clear)

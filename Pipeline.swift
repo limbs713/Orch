@@ -88,10 +88,13 @@ extension Workspace {
     /// automatic이면 구현과 테스트의 동시 실행 수에 자리가 날 때까지 기다리고, 통과하면 다음 단계로 넘어간다. 사용자가 직접 실행하면 바로 시작하고 그 단계에 머문다.
         }
         outputs[id] = automatic ? "다른 작업이 끝나면 테스트를 실행합니다." : "테스트 준비 중"; testing[id] = !automatic; save()
+        let asked = Date()
         // 바깥의 i를 가려서 await 뒤에 예전 위치를 쓰면 컴파일되지 않게 한다. `_ = i`는 쓰지 않는 값이라는 경고를 막는다.
         tasks[id] = Task { @MainActor [i = ()] in _ = i
+            var began:Date?
             do {
                 while automatic && !testable(jobs.filter { !waiting.contains($0.key) }.mapValues(\.stage),testing) { try await Task.sleep(for:.milliseconds(500)) }
+                testing[id] = true; began = .now
                 let evidence = try await Automation.run(feature:feature,root:root,stage:stage) { text in
                     await MainActor.run { outputs[id] = text }
                 }
@@ -110,6 +113,7 @@ extension Workspace {
                 items[id].testError = message; items[id].history.append("\(stages[stage]) · " + message)
             }
             // 여기부터는 await가 없다.
+            let now = Date(); items[id].addTime(stage,work:now.timeIntervalSince(began ?? now),wait:(began ?? now).timeIntervalSince(asked))
         }
     }
     /// 저장이 잠겨 있으면 쓴 문서의 해시를 저장하지 못해서, 다음 실행에서 사용자가 고친 문서로 잘못 보게 되므로 쓰지 않는다.
@@ -170,9 +174,12 @@ extension Workspace {
         // runTests와 같은 이유로 바깥의 i를 가린다. 끝부분에서 다시 구한 i만 쓸 수 있다.
         tasks[id] = Task { @MainActor [i = ()] in _ = i
             var next = false, unit = false, retry = false, discard: String?, undone = ""
+            var job = job, again = false, turned = resume != nil   // turned가 아니면 순서를 기다리다가 끝난 것이다.
+            let asked = job.started
             do {
                 if resume == nil {
                     try await turn(id)
+                    job = jobs[id] ?? job; turned = true   // 차례가 왔을 때 다시 만든 작업을 쓴다.
                     items[id].analysisAgent = job.agent.label
                     if !amending { items[id].analysisState = "실행 중" }
                     save()
@@ -210,6 +217,7 @@ extension Workspace {
             }
             items[id].analysisDate = Date(); items[id].pendingJob = nil
             items[id].runStarted = job.started; items[id].runSeconds = Date().timeIntervalSince(job.started); items[id].runTokens = job.usage.map { $0.input + $0.output }
+            let now = Date(); items[id].addTime(stage,work:turned ? StageClock.shared.worked(job,now:now) : 0,wait:resume != nil ? 0 : (turned ? job.started : now).timeIntervalSince(asked))
             jobs[id] = nil; tasks[id] = nil; outputs[id] = nil
             let restart = instructions.removeValue(forKey:id)
             if let discard, restart == nil {

@@ -339,6 +339,7 @@ extension Workspace {
                 }.padding(12).frame(maxWidth:.infinity,alignment:.leading).background(amber.opacity(0.07),in:RoundedRectangle(cornerRadius:12))
             }
         }
+        stageTimeNote
     }
     /// 만드는 태스크가 없는 API를 상대 태스크에 요청하거나 이 태스크의 설계를 다시 하는 버튼
     @ViewBuilder private var missingActions: some View {

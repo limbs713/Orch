@@ -517,6 +517,7 @@ struct Workspace: View {
             focus(index)
         }
         .modifier(MergeWatch { checkMerges() })
+        .modifier(NoticeWatch(check:{ checkNotices(); checkGoal() },open:{ openNotice() }))
         .task {
             do { try await AgentPanes.shared.prepare() } catch { paneError = error.localizedDescription }
             while !Task.isCancelled {

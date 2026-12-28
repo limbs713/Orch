@@ -315,6 +315,7 @@ extension Workspace {
         let job = jobs[item.workID], commands = commandRequests(item.workID).map { ($0.id,job?.stage ?? item.step,$0.record.command) }
     }
     /// 사용자가 지금 보고 있는 스토리
+    var viewing: UUID? {
         guard NSApplication.shared.isActive, NSApplication.shared.keyWindow != nil, !["설정","프로젝트 설정","새 스토리"].contains(modal) else { return nil }
         guard showAgents else { return openedStory?.id ?? f.workID }
         return session.flatMap { jobs[$0] != nil ? $0 : nil }

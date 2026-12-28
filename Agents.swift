@@ -83,6 +83,7 @@ struct AgentSettings: View {
     @State private var gates = savedGates(UserDefaults.standard.array(forKey:gatesKey))
     @State private var sourceStart = UserDefaults.standard.string(forKey:sourceStartKey) ?? ""
     @State private var agentMinutes = UserDefaults.standard.integer(forKey:AnalysisJob.minutesKey)
+    @State private var goalMinutes = stageGoal(UserDefaults.standard.integer(forKey:stageGoalKey))
     @State private var config = restore(Settings.self,key:Settings.storage).value ?? Settings()
     @State private var locked = restore(Settings.self,key:Settings.storage).failed
     @State private var editing: Account?
@@ -127,6 +128,7 @@ struct AgentSettings: View {
         .onChange(of:gates) { _, value in applyGates(value) }
         .onChange(of:sourceStart) { _, value in UserDefaults.standard.set(value,forKey:sourceStartKey) }
         .onChange(of:agentMinutes) { _, value in UserDefaults.standard.set(value,forKey:AnalysisJob.minutesKey) }
+        .onChange(of:goalMinutes) { _, value in UserDefaults.standard.set(value,forKey:stageGoalKey) }
         .sheet(item:$editing) { item in
             AccountEditor(original:item, config:$config) { editing = nil }
         }
@@ -161,6 +163,12 @@ struct AgentSettings: View {
                 variable("에이전트 작업 시간 제한","에이전트 작업 한 건이 이 시간을 넘기면 중단하고 에이전트가 바꾼 파일을 되돌립니다. 등록한 명령이 바꾼 파일은 되돌리지 않습니다. 기본값은 명령 실행을 허용한 작업 60분, Claude Code가 파일이나 할 일 목록을 다루는 작업 30분, 그 밖의 작업 10분입니다. 명령의 승인을 기다리는 시간은 빼고 셉니다.") {
                     HStack {
                         OrchSelect("시간 제한",selection:$agentMinutes,options:[(0,"기본값")] + [10,20,30,45,60,90,120].map { ($0,"\($0)분") }).frame(width:140)
+                        Spacer()
+                    }
+                }
+                variable("한 단계의 목표 시간","에이전트가 한 단계에서 이 시간을 넘기면 Agent 화면의 경과 시간을 주황색으로 표시하고 알림을 한 번 보냅니다. 작업은 중단하지 않습니다. 순서와 명령의 승인을 기다리는 시간은 빼고 셉니다. 알림은 ‘실패와 확인 필요’를 켜 두었을 때만 보냅니다.") {
+                    HStack {
+                        OrchSelect("목표 시간",selection:$goalMinutes,options:[(30,"30분"),(60,"1시간"),(120,"2시간"),(-1,"사용 안 함")]).frame(width:140)
                         Spacer()
                     }
                 }
