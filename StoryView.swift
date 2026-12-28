@@ -41,9 +41,18 @@ extension Workspace {
                     job = jobs[id] ?? job   // 차례가 왔을 때 다시 만든 작업을 쓴다.
                     job.retried = failure == nil ? nil : true
                 }
+                var copy:SourceCopy?, saved = job.supplement, result:SplitResult
+                    let answer = try await runSplit(job,id,failure:failure,resuming:resume != nil,copy:&copy), (story,items,_,folders) = try splitState(id)
+                    result = try story.readSplit(answer,folders:folders,items:items)
+                }
+                result = try await Story.supplement(result,from:saved,now:{ try splitState(id) }) { next in
+                    if saved != nil { saved = nil; return try await splitAnswer(job,id,resuming:true) }
+                    return try await runSupplement(next,id,job:&job,copy:&copy)
                 guard var story = stories[id] else { throw CancellationError() }
             } catch is AnalysisPending {   // 아직 나누지 않은 스토리로 돌아가고, 분석이 끝나면 2초 반복이 다시 시작한다.
             } catch { retry = stories[id]?.failSplit(error,in:items,cancelled:Task.isCancelled,retried:job.retried == true) }
+            // 여기부터는 await가 없다.
+            tasks[id] = nil; outputs[id] = nil; closeSplit(job,id)
             for own in start { if let i = items.firstIndex(where:{ $0.workID == own }) { startAnalysis(i) } }
             if let retry { startSplit(id,now:true,failure:retry) }
         }
@@ -72,9 +81,75 @@ extension Workspace {
         guard !locked, var story = stories[id], story.add(folder,note:note,needs:needs,folders:ProjectConfig.load(story.project).folders.map(\.path),to:&items) != nil else { return false }
         stories[id] = story; save(); startAnalysis(items.count-1); return true
     }
+    /// 나누는 스토리와 결과를 합칠 태스크, 실행 중인 작업, 연결된 저장소의 지금 값. 스토리를 지웠으면 중단한 것으로 본다.
+    private func splitState(_ id:UUID) throws -> (story:Story,items:[Feature],running:Set<UUID>,folders:[String]) {
+        guard let story = stories[id] else { throw CancellationError() }
+        return (story,items,Set(jobs.keys),ProjectConfig.load(story.project).folders.map(\.path))
+    }
+    /// 끝난 작업의 사용량을 더하고 next로 바꾼다. 앱이 그 사이에 종료되어도 앞에서 나눈 결과를 잃지 않도록 저장한 뒤에 작업 폴더를 지운다.
+    private func closeSplit(_ job:AnalysisJob,_ id:UUID,next:AnalysisJob? = nil) {
+        if let usage = job.usage { stories[id]?.usage = (stories[id]?.usage ?? []) + [usage] }
+        stories[id]?.pendingJob = next?.id; jobs[id] = next; save()
+        try? FileManager.default.removeItem(at:job.directory)
+        Task.detached(priority:.utility) { Worktree.removeSources(job.id) }
+    }
+    /// 연결된 저장소의 사본을 읽게 해서 에이전트의 답변을 받는다. 순서와 방법은 perform의 0단계와 같다. 빠진 줄을 배정할 때 다시 쓰도록 사본을 copy에 남긴다.
+    private func runSplit(_ job:AnalysisJob,_ id:UUID,failure:String?,resuming:Bool,copy:inout SourceCopy?) async throws -> String {
+        if resuming { return try await splitAnswer(job,id,resuming:true) }
+        guard let story = stories[id] else { throw CancellationError() }
+        var current = job
+        let report = splitReport(job,id), sources = ProjectConfig.load(story.project).folders
+        await report("소스 폴더의 사본을 준비하고 있습니다.")
+        let made = try await splitSources(sources,job.id,id); copy = made
+        let agentic = job.agent.cli == "Claude Code"
+        var todo = agentic
+        if todo && job.agent.api { todo = await Task.detached { AgentCommand.supportsRestricted() }.value }
+        try Task.checkCancellation()
+        var prompt = story.splitPrompt(items:items,documents:sources.documents,failure:failure)
+        prompt += await splitOverview(made,tools:agentic,hints:prompt)
+        prompt += try await consult(Feature(project:story.project,title:story.title,spec:story.spec,endpoint:"",expected:""),stage:0,split:id,report:report)
+        prompt += AnalysisJob.guide(files:agentic,todo:todo)
+        if agentic { current.root = made.root.path; current.writes = false }
+        return try await splitAnswer(current,id,prompt:prompt)
+    }
+    /// 나눈 결과에서 빠진 줄을 배정하는 작업으로 바꾸고 에이전트의 답변을 받는다. 이미 실행 중인 자리를 이어서 쓰므로 순서를 다시 기다리지 않는다.
+    private func runSupplement(_ next:Supplement,_ id:UUID,job:inout AnalysisJob,copy:inout SourceCopy?) async throws -> String {
+        var new = AnalysisJob(agent:Analyst.current() ?? job.agent); new.supplement = next
+        let agentic = new.agent.cli == "Claude Code", prompt:String
+        outputs[id] = "빠진 내용 \(next.lines.count)줄을 배정하고 있습니다."
+        do {
             guard let story = stories[id] else { throw CancellationError() }
+            let sources = ProjectConfig.load(story.project).folders, made:SourceCopy
+            if let copy { made = try Worktree.moveSources(copy,to:new.id) } else { made = try await splitSources(sources,new.id,id) }
+            copy = made
+            let request = story.supplementPrompt(next.lines,draft:next.draft,items:items,folders:sources.map(\.path))
+            prompt = request + (await splitOverview(made,tools:agentic,hints:request)) + AnalysisJob.guide(files:agentic,todo:false)
+            if agentic { new.root = made.root.path; new.writes = false }
             try Task.checkCancellation()
+            try new.store()   // 앞 작업의 폴더를 지운 뒤에 앱이 종료되어도 앞에서 나눈 결과를 여기에서 다시 읽는다.
+        } catch {   // 앞의 작업에 남아 있는 사본은 그 작업을 끝낼 때 지운다.
+            copy = nil; try? FileManager.default.removeItem(at:new.directory)
+            Task.detached(priority:.utility) { [id = new.id] in Worktree.removeSources(id) }
+            throw error
         }
+        // 프롬프트까지 만든 뒤에 바꾼다. 그 전에 앱이 종료되면 앞 작업의 저장된 답을 다시 읽어 이어서 한다.
+        closeSplit(job,id,next:new); job = new
+        return try await splitAnswer(new,id,prompt:prompt)
+    }
+    private func splitReport(_ job:AnalysisJob,_ id:UUID) -> @Sendable (String) async -> Void {
+        { text in await MainActor.run { if jobs[id]?.id == job.id { outputs[id] = String(text.suffix(4000)) } } }
+    }
+    private func splitSources(_ sources:[ProjectConfig],_ job:UUID,_ id:UUID) async throws -> SourceCopy {
+        let work = Task.detached { try Worktree.copySources(sources,id:job) }
+        let copy = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+        guard !copy.folders.isEmpty else { throw PaneError("연결된 소스 폴더를 읽지 못했습니다.") }
+        return copy
+    }
+    private func splitOverview(_ copy:SourceCopy,tools:Bool,hints:String) async -> String {
+        await Task.detached { "\n" + copy.overview(tools:tools) + (tools ? "" : "\n" + copy.text(hints:hints)) }.value
+    }
+    private func splitAnswer(_ job:AnalysisJob,_ id:UUID,prompt:String = "",resuming:Bool = false) async throws -> String {
+        let raw = try await AgentPanes.shared.run(job,prompt:prompt,resuming:resuming,report:splitReport(job,id))
         try Task.checkCancellation()
         return AnalysisJob.answer(raw)
     }
@@ -307,6 +382,15 @@ extension Workspace {
             }
             VStack(alignment:.leading,spacing:14) {
                 let decisions = items.decisions(cards), unchanged = story.unchanged(in:items)
+                if let split = story.split, !split.excluded.isEmpty {
+                    DisclosureGroup("구현하지 않는 원문 \(split.excluded.count)개") {
+                        VStack(alignment:.leading,spacing:10) {
+                            ForEach(split.excludedGroups,id:\.reason) { group in
+                                VStack(alignment:.leading,spacing:3) { quotes([group.text],purple); Text(verbatim:group.reason).foregroundStyle(.secondary).lineSpacing(3) }
+                            }
+                        }.textSelection(.enabled)
+                    }
+                }
                 if !unchanged.isEmpty {
                     DisclosureGroup("변경이 필요 없는 저장소 \(unchanged.count)개") {
                         VStack(alignment:.leading,spacing:10) {

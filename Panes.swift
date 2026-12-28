@@ -26,6 +26,8 @@ struct AnalysisJob: Codable, Identifiable {
     var folders:[String]?
     /// 태스크를 나눈 결과의 형식이 틀려서 자동으로 다시 실행한 작업인지. 앱을 다시 실행해 이어받아도 한 번만 다시 실행하도록 작업과 함께 저장한다.
     var retried:Bool?
+    /// 태스크를 나눈 결과에서 빠진 줄을 배정하는 작업의 내용. 앱을 다시 실행해 이어받아도 앞에서 나눈 결과를 잃지 않도록 작업과 함께 저장한다.
+    var supplement:Supplement?
     /// 작업을 시작할 때의 시간 제한(분). 실행하는 동안 설정을 바꿔도 이 값을 쓴다.
     var limit:Int?
     var tools:String {
@@ -74,6 +76,13 @@ struct AnalysisJob: Codable, Identifiable {
         }
     }
     /// 차례가 왔을 때 지금 선택한 에이전트로 다시 만든 작업. 기다리는 동안 설정이 바뀌었으면 예전 에이전트로는 실행할 수 없다. 시작 시각도 지금으로 바뀐다.
+    /// 작업 폴더를 만들고 작업을 저장한다. 이 뒤에 앱이 종료되면 restore로 다시 읽는다. 실행하기 전에 미리 저장한 작업이면 폴더가 이미 있다.
+    func store() throws {
+        let fm = FileManager.default
+        if rules != nil { try fm.createDirectory(at:Self.jobs,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700]) }
+        if Self.restore(id) == nil { try fm.createDirectory(at:directory,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700]) }
+        try JSONEncoder().encode(self).write(to:file("job"),options:.atomic)
+    }
     func file(_ name:String) -> URL { directory.appendingPathComponent(name) }
     func cancel() { try? Data().write(to:file("cancel")) }
     static let minutesKey = "orch.env.agentMinutes"
@@ -349,6 +358,7 @@ actor AgentPanes {
         if resuming {
             do { pane = try String(contentsOf:job.file("pane"),encoding:.utf8) } catch { await stop(); throw PaneError("작업 패널을 찾지 못했습니다. 다시 시작해 주세요.") }
         } else {
+        try job.store()
         try JSONEncoder().encode(originals).write(to:job.file("originals"))
         try Data(prompt.utf8).write(to:job.file("prompt"))
         if let rules = job.rules { try Command.save(rules,in:job.directory) }

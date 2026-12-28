@@ -711,6 +711,13 @@ enum Worktree {
             return SourceCopy(root:made.count == 1 ? made[0].root : base,folders:made,skipped:skipped)
         } catch { removeSources(id); throw error }
     }
+    /// 다시 복사하지 않도록 사본을 다음 작업의 폴더로 옮긴다.
+    static func moveSources(_ copy:SourceCopy,to id:UUID) throws -> SourceCopy {
+        let base = copies.appendingPathComponent(id.uuidString)
+        try fm.moveItem(at:copy.folders[0].root.deletingLastPathComponent(),to:base)
+        let moved = copy.folders.map { SourceCopy.Folder(name:$0.name,path:$0.path,primary:$0.primary,summary:$0.summary,root:base.appendingPathComponent($0.name),files:$0.files) }
+        return SourceCopy(root:moved.count == 1 ? moved[0].root : base,folders:moved,skipped:copy.skipped)
+    }
     static func removeSources(_ id:UUID) { try? fm.removeItem(at:copies.appendingPathComponent(id.uuidString)) }
     /// 앱이 종료되어 지우지 못한 사본을 지운다. 지울 목록은 바로 구하고 삭제만 나중에 하므로, 그 사이에 만든 사본은 지워지지 않는다.
     @discardableResult static func clean(keeping ids:Set<UUID>) -> Task<Void,Never> {
@@ -2309,6 +2316,12 @@ enum Worktree {
         let task = Task { withUnsafeCurrentTask { $0?.cancel() }; return try Worktree.copySources([ProjectConfig(path:web.path)],id:stopped) }
         do { _ = try await task.value; fatalError("cancelled") } catch is CancellationError {}
         precondition(!exists(failed) && !exists(stopped),"실패하거나 취소한 사본이 남았습니다")
+        // 다음 작업의 폴더로 옮긴 사본은 다시 복사한 것과 같다. 폴더가 하나이면 그 폴더에서 시작한다.
+        for (from,count) in [(job,2),(UUID(),1)] {
+            let given = count == 2 ? copy : try Worktree.copySources([ProjectConfig(path:web.path)],id:from), text = given.text(), next = UUID(), moved = try Worktree.moveSources(given,to:next), base = Worktree.copies.appendingPathComponent(next.uuidString)
+            precondition(!exists(from) && moved.root.path == (count == 1 ? base.appendingPathComponent("web") : base).path && moved.folders.map(\.root.path) == given.folders.map { base.appendingPathComponent($0.name).path } && moved.overview(tools:true) == given.overview(tools:true),"옮긴 사본의 위치가 다릅니다")
+            precondition(moved.folders.allSatisfy { folder in !folder.files.isEmpty && folder.files.allSatisfy { fm.fileExists(atPath:folder.root.appendingPathComponent($0).path) } } && moved.text() == text); Worktree.removeSources(next); precondition(!exists(next))
+        }
 
         // 저장소에 설정된 필터는 실행하지 않고 커밋된 내용을 그대로 꺼낸다
         let crypt = place.appendingPathComponent("crypt"), ran = place.appendingPathComponent("ran").path, filtered = UUID()
