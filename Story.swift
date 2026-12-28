@@ -1,3 +1,4 @@
+import AppKit
 
 let storiesKey = "orch.stories.v1"
 /// 요구사항 원문 하나. 폴더별로 할 일은 태스크(part가 있는 Feature)로 나누어 items에 저장한다. 나중에 추가하는 값은 옵셔널이어야 한다.
@@ -3255,6 +3256,8 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
     }
 
     static func checkUnits() throws {
+        func key(_ code:UInt16,_ flags:NSEvent.ModifierFlags,_ text:String = "f",again:Bool = false) -> Bool { togglesFullScreen(NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:flags,timestamp:0,windowNumber:0,context:nil,characters:text,charactersIgnoringModifiers:text,isARepeat:again,keyCode:code)!) }
+        precondition(key(3,[.command,.control]) && key(3,[.command,.control,.capsLock],"ㄹ") && !key(3,[.command]) && !key(3,[.control,.option]) && !key(3,[.command,.control,.shift]) && !key(5,[.command,.control],"g") && !key(3,[.command,.control],again:true))
         // 태스크에서는 태스크라고 부르고, 기존 스토리의 문구는 그대로이다.
         for unit in ["태스크","스토리"] {
             let question = "정렬 기준은?"; var f = piece(UUID(),"backend",2); if unit == "스토리" { f.part = nil }; precondition(f.unit == unit)

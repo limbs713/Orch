@@ -277,6 +277,8 @@ extension View {
         modifier(OrchConfirm(title:title,isPresented:isPresented,message:message,confirm:confirm,cancel:cancel,role:role,keys:keys,action:action))
     }
 }
+/// ⌃⌘F인지. 한글 입력 중에도 같은 키로 보도록 글자 대신 키의 번호(3)로 비교한다.
+func togglesFullScreen(_ event:NSEvent) -> Bool { event.keyCode == 3 && !event.isARepeat && event.modifierFlags.intersection([.command,.control,.option,.shift]) == [.command,.control] }
 #if !CHECK
 @main enum OrchEntry {
     @MainActor static func main() {
@@ -287,6 +289,14 @@ extension View {
     }
 }
 struct Orch: App {
+    init() {
+        Notifier.shared.start()
+        // SwiftUI가 만든 메뉴에는 전체 화면 항목이 없어 단축키가 동작하지 않는다. 글을 입력하는 중이거나 창 위에 시트가 있어도 받도록 메뉴 대신 여기에서 처리한다.
+        NSEvent.addLocalMonitorForEvents(matching:.keyDown) { event in
+            guard togglesFullScreen(event), let window = NSApp.mainWindow ?? NSApp.keyWindow else { return event }
+            (window.sheetParent ?? window).toggleFullScreen(nil); return nil
+        }
+    }
     var body: some Scene {
         Window("Orch", id:"main") { Workspace().preferredColorScheme(.light).tint(purple) }
             .defaultSize(width:1180,height:810).windowStyle(.hiddenTitleBar)
