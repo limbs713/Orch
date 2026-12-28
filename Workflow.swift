@@ -94,6 +94,11 @@ extension Feature {
         if let value = results?[id] { return value }
         return "미실행"
     }
+    /// 실패한 테스트의 번호로 찾은 기능. 찾지 못하면 비어 있다.
+    func failedGroups(_ stage:Int) -> [UUID] {
+        let failed = Set(checks(stage).filter { result($0.id) == "실패" }.map { activeRequirementID(at:$0.fr) })
+        return (groups ?? []).filter { !failed.isDisjoint(with:$0.ids) }.map(\.id)
+    }
     func progress(_ level:Int) -> String {
         let list = checks(level)
         if list.isEmpty { return level == 5 && withoutAPI ? "해당 없음" : level == 5 && !awaitedAPIs.isEmpty ? "API 미정" : "미작성" }

@@ -591,6 +591,7 @@ enum Worktree {
         do {
             // 브랜치가 없으면 비어 있고, 사용하는 폴더가 없으면 줄바꿈만 있다.
             let used = try git(repo,["for-each-ref","--format=%(worktreepath)","refs/heads/" + branch])
+            if used == "\n" { try git(repo,["branch","-D",branch]); unpin(repo,task:id) }   // 브랜치를 남기면 고정한 상태도 남긴다.
             else if used.isEmpty { if broken { notes.append("작업 폴더를 만든 저장소를 찾을 수 없어서 브랜치를 지우지 못했습니다. 예전 저장소에 남아 있을 수 있습니다.\n브랜치: " + branch) } }
             else { notes.append("다른 폴더에서 사용하고 있어서 브랜치를 지우지 않았습니다.\n브랜치: \(branch)\n사용하는 폴더: " + used.trimmingCharacters(in:.newlines)) }
         } catch { notes.append("브랜치를 지우지 못했습니다.\n브랜치: " + branch + origin) }
@@ -649,6 +650,7 @@ enum Worktree {
         }
         return result
     }
+    static func allowed(_ path:String) -> Bool {
         let parts = path.lowercased().components(separatedBy:"/")
         return path.utf8.count < 1024 && !path.contains("\\") && !path.unicodeScalars.contains(where:CharacterSet.controlCharacters.contains) &&
             parts.allSatisfy { !$0.isEmpty && !$0.hasPrefix(".") && !$0.contains(":") && !excluded.contains($0) } &&
@@ -815,6 +817,22 @@ enum Worktree {
     }
     /// 기능의 상태를 고정하는 ref. kind는 start나 shelf이다.
     static func groupRef(_ task:UUID,_ group:UUID,_ kind:String) -> String { "refs/orch/\(task)/\(group)/\(kind)" }
+    /// 지금 상태를 스냅샷과 같은 규칙으로 커밋해서 ref로 고정하고 커밋 번호를 돌려준다. Git이 저장소를 정리해도 남는다. 작업 폴더, index, 브랜치는 바꾸지 않는다.
+    static func pin(_ root:URL,ref:String,parent:String? = nil) throws -> String {
+        guard ref.hasPrefix("refs/orch/") else { throw Problem("Orch에서 만든 ref를 확인해 주세요.") }
+        // author와 committer의 설정은 user보다 우선하므로, 저장소에 사용자의 이름이 어떻게 설정되어 있어도 쓰지 않는다.
+        let config = ["author","committer"].flatMap { ["\($0).name=Orch","\($0).email=orch@localhost"] }
+        let commit = try git(root,["commit-tree",snapshot(root),"-m","Orch"] + (parent.map { ["-p",$0] } ?? []),config:config).trimmingCharacters(in:.newlines)
+        try git(root,["update-ref","--no-deref",ref,commit],config:config)
+        return commit
+    }
+    /// commit(pin의 결과)과 지금 상태가 다른 파일
+    static func changed(_ root:URL,since commit:String) throws -> [String] { try compare(root,commit,snapshot(root)).map(\.path) }
+    /// 태스크의 ref를 모두 지운다. 다른 태스크의 ref는 그대로이다.
+    static func unpin(_ repo:URL,task:UUID) {
+        for ref in (try? git(repo,["for-each-ref","--format=%(refname)","refs/orch/\(task)/"]))?.split(separator:"\n") ?? [] { _ = try? git(repo,["update-ref","--no-deref","-d",String(ref)]) }
+    }
+    /// 소스 폴더를 `copies/<id>`에 복사한다. worktree가 있으면 첫 폴더는 worktree의 현재 상태(tree가 있으면 그 커밋이나 tree)이고, 나머지 폴더는 마지막 커밋이다.
     /// 읽지 못한 폴더는 제외하지만 worktree를 읽지 못하면 실패한다. 실패하거나 취소되면 사본을 남기지 않는다.
     static func copySources(_ folders:[ProjectConfig],id:UUID,worktree:URL? = nil,tree:String? = nil) throws -> SourceCopy {
         let base = copies.appendingPathComponent(id.uuidString)
@@ -825,6 +843,7 @@ enum Worktree {
                 try Task.checkCancellation()
                 let folder = folders[i], source = URL(fileURLWithPath:folder.path).resolvingSymlinksInPath(), target = base.appendingPathComponent(name), story = i == 0 ? worktree : nil
                 do {
+                    let files = try export(story ?? source,tree:story.map { try tree ?? snapshot($0) } ?? "HEAD",documents:source,to:target)
                     made.append(.init(name:name,path:folder.path,primary:i == 0,summary:folder.detected?.summary ?? "",root:target,files:files))
                 } catch {
                     if story != nil { throw error }
@@ -910,6 +929,7 @@ enum Worktree {
             : "\n요구사항이나 설계 설명에 ‘\(own)/’로 시작하는 파일 경로가 있으면 ‘\(own)/’를 뺀 경로로 읽으세요. 이 작업 공간의 최상위가 그 폴더입니다.")
             + (others.isEmpty ? "" : "\n다른 폴더(\(others.joined(separator:", ")))로 시작하는 경로는 참고한 파일이므로 만들거나 수정하지 마세요."))
     }
+    static func inside(_ path:String,_ root:URL) -> String? {
         let full = path.hasPrefix("/") ? path : root.path + "/" + path
         guard let base = [root.path,root.resolvingSymlinksInPath().path].first(where:{ full.hasPrefix($0 + "/") }) else { return nil }
         let relative = String(full.dropFirst(base.count + 1))
@@ -1378,6 +1398,7 @@ enum Worktree {
         }
         precondition(!fm.fileExists(atPath:root.appendingPathComponent("safe.txt").path))
         do { try Worktree.apply(["other":"invalid"],root:source); fatalError("wrong root") } catch {}
+        try folders(); try repositories(); try discarded(); try pinned(); try ShelfCheck.run(); try await parents(); try inherited(); try moved(); try confirmations(); try allowed(); try await queue(); try await parallel(); try await analysis(); try await copies(); try tracking()
         print("Project settings, isolated branch, reuse, source filters, tracked/untracked diff and path guards passed")
     }
     /// 명령을 실행한 작업을 되돌리면 에이전트만 바꾼 파일은 작업 전으로 돌아가고 사용자가 고친 파일은 남는다. 민감한 파일의 내용은 Git 객체로 저장하지 않는다.
@@ -1932,6 +1953,40 @@ enum Worktree {
 
         let after = try user(), others = try tip(other.id,app); precondition(after == before && text(other.root,"a.txt") == "고침\n" && others == other.tip,"사용자의 폴더나 다른 태스크의 작업 폴더가 바뀌었습니다")
         print("Discarded work folders and branches, user folders and branches kept")
+    }
+    /// 기능의 상태를 ref로 고정해도 작업 폴더, index, 브랜치가 그대로이고, Git이 정리해도 읽을 수 있으며, 태스크의 브랜치를 지울 때만 없어지는지 확인한다.
+    static func pinned() throws {
+        let place = Worktree.home.appendingPathComponent("pinned"), app = place.appendingPathComponent("app"); try repository(app)
+        for (key,value) in ["user.name":"사용자","user.email":"user@example.com","author.name":"사용자","committer.email":"user@example.com"] { try git(app,"config",key,value) }
+        let id = UUID(), other = UUID(), root = try Worktree.prepare(path:app.path,id:id), side = try Worktree.prepare(path:app.path,id:other), first = Worktree.groupRef(id,UUID(),"start"), second = Worktree.groupRef(id,UUID(),"start"), far = Worktree.groupRef(other,UUID(),"start")
+        let index = URL(fileURLWithPath:try git(root,"rev-parse","--path-format=absolute","--git-path","index").trimmingCharacters(in:.newlines)), secret = "\(UUID())\n"
+        try write(root,["staged.txt":"stage\n"]); try git(root,"add","staged.txt"); try write(root,["a.txt":"시작\n","new.txt":"새 파일\n",".env":secret,"conf/token.yml":secret])
+        func state() throws -> [String] { try [Worktree.digest(Data(contentsOf:index))] + [["status","--porcelain","--branch","-uall"],["rev-parse","HEAD"],["for-each-ref","refs/heads"],["stash","list"]].map { try Worktree.git(root,["--no-optional-locks"] + $0) } + ["a.txt","new.txt",".env"].map { try String(contentsOf:root.appendingPathComponent($0),encoding:.utf8) } }
+        func refs(_ task:UUID) throws -> [String] { try git(app,"for-each-ref","--format=%(refname)","refs/orch/\(task)/").split(separator:"\n").map(String.init) }
+        let before = try state(), start = try Worktree.pin(root,ref:first), after = try state(); precondition(before == after,"고정한 뒤에 작업 폴더나 브랜치가 바뀌었습니다: \(before) \(after)")
+        let info = try git(app,"log","-1","--format=%an %ae %cn %ce|%P",first), tip = try git(app,"rev-parse",first), files = try Worktree.git(app,["ls-tree","-r","--name-only",start]), input = place.appendingPathComponent("input"); try Data(secret.utf8).write(to:input)
+        let blob = try Worktree.git(app,["hash-object","--stdin"],input:input).trimmingCharacters(in:.newlines)
+        precondition(info == "Orch orch@localhost Orch orch@localhost|\n" && tip == start + "\n" && files == "a.txt\nnew.txt\nstaged.txt\n" && (try? Worktree.git(app,["cat-file","-e",blob])) == nil,"\(info) \(files)")
+        for ref in ["refs/heads/mine","refs/orch/../heads/mine","HEAD"] { do { _ = try Worktree.pin(root,ref:ref); fatalError(ref) } catch {} }; let same = try state(); precondition(same == before)
+        // 앞 기능이 고친 파일은 뒤 기능의 변경이 아니고, 중간에 커밋해도 같다. 예전에 고친 파일은 다시 센다.
+        try write(root,["a.txt":"앞 기능\n","src/one.go":"package one\n"]); let next = try Worktree.pin(root,ref:second,parent:start), parent = try git(app,"log","-1","--format=%P",second); precondition(parent == start + "\n")
+        try git(root,"add","a.txt","src"); try git(root,"commit","-qm","앞 기능")
+        let none = try Worktree.changed(root,since:next), own = try Worktree.changed(root,since:start), sources = try Feature.changedSources(root,since:next,with:[]), again = try Feature.changedSources(root,since:next,with:["src/one.go",root.path + "/a.txt","src/one_test.go","/etc/hosts",".env"])
+        precondition(none.isEmpty && own == ["a.txt","src/one.go"] && sources.isEmpty && again == ["a.txt","src/one.go"],"\(none) \(own) \(sources) \(again)")
+        // 고정하지 않은 스냅샷은 Git이 정리하면 사라지지만 고정한 상태는 남는다.
+        try write(root,["a.txt":"쓰다 만 코드\n","half.go":"package half\n"]); let loose = try Worktree.snapshot(root); try git(app,"gc","-q","--prune=now")
+        let kept = try git(app,"show",start + ":a.txt"); precondition(kept == "시작\n" && (try? Worktree.git(app,["cat-file","-e",loose])) == nil,"정리한 뒤에 고정한 상태를 읽지 못합니다")
+        // 고정한 상태로 만든 사본에는 쓰다 만 코드가 없다.
+        for (tree,text,half) in [(next,"앞 기능\n",false),(nil,"쓰다 만 코드\n",true)] as [(String?,String,Bool)] {
+            let job = UUID(), copy = try Worktree.copySources([ProjectConfig(path:app.path)],id:job,worktree:root,tree:tree), read = try String(contentsOf:copy.root.appendingPathComponent("a.txt"),encoding:.utf8); Worktree.removeSources(job)
+            precondition(read == text && copy.folders[0].files.contains("half.go") == half && copy.folders[0].files.contains("src/one.go"),"\(copy.folders[0].files)")
+        }
+        // 삭제를 거부하거나 브랜치를 남기면 ref도 남고, 지우면 그 태스크의 ref만 없어진다.
+        _ = try Worktree.pin(side,ref:far); try git(app,"worktree","lock",root.path); let refused = Worktree.discard(id,saved:root.path,source:app.path); var left = try refs(id); precondition(refused != nil && left == [first,second].sorted())
+        try git(app,"worktree","unlock",root.path); let copy = place.appendingPathComponent("copy"); try git(app,"worktree","add","-q","-f",copy.path,"orch/\(id)")
+        let used = Worktree.discard(id,saved:root.path,source:app.path); left = try refs(id); precondition(used?.hasPrefix("다른 폴더에서 사용하고 있어서") == true && left == [first,second].sorted(),used ?? "안내 없음")
+        try git(app,"worktree","remove","--force",copy.path); let done = Worktree.discard(id,saved:root.path,source:app.path); left = try refs(id); let others = try refs(other); precondition(done == nil && left.isEmpty && others == [far],"\(left) \(others)")
+        print("Pinned states, group changes, copies from a pinned state and ref cleanup passed")
     }
     static func repository(_ root:URL) throws { try write(root,["a.txt":"a\n"]); try git(root,"init","-q"); try git(root,"add","-A"); try git(root,"commit","-qm","initial") }
     /// 상위 폴더 하나로 저장소를 모두 연결하고, 나중에 바뀐 저장소를 반영하는지 확인한다.
