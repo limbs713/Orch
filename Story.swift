@@ -2626,6 +2626,10 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         // 통과해도 사용자가 확인할 것이 있으면 넘어가지 않고 이유를 알린다.
         done = try await go(pass) { $0.stageNotes = [4:StageNote(unverified:["기존 테스트의 기대값을 바꿨습니다."])] }; precondition(done.step == 4 && runs() == 1 && done.blocker == nil && done.unitHold != nil)
         done = try await go(pass) { $0.commandChanges = [4:["a.txt"]] }; precondition(done.step == 4 && done.blocker == nil && done.unitHold != nil)
+        done = try await go(pass) { $0.stageNotes = [3:StageNote(unverified:["기존 테스트가 실패합니다."])] }; precondition(done.step == 4 && runs() == 1 && done.unitHold?.hasPrefix("구현에서") == true)
+        precondition(live([done]).noticeStories.first!.todo.first?.body.contains("확인하지 못한 것이 있어") == true)
+        // 단위 테스트 단계에서 명령이 바꾼 기존 테스트도 기록해서 확인하게 한다.
+        var noted = f; noted.step = 4; noted.noteCommandChanges(["src/__snapshots__/b.test.ts.snap"],stage:4,since:"t"); precondition(noted.commandChanges?[4]?.count == 1 && noted.commandGroups[0].title == "명령으로 바뀐 기존 테스트" && noted.unitHold != nil)
         // 직접 실행하면 통과해도 그 단계에 머문다.
         done = try await go(pass,{ $0.step = 4 },from:{ $0.runTests(0) }); precondition(done.step == 4 && done.blocker == nil && runs() == 1)
         // 명령이 기존 테스트를 바꾼 구현은 넘어가지 않으므로 테스트도 시작하지 않는다.

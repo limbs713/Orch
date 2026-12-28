@@ -121,6 +121,8 @@ struct NoticeStory: Equatable {
         }
         if done && !old.done { add(.done,step,"\(unit)를 완료했습니다","모든 단계를 마치고 완료로 옮겼습니다.") }
         else if next == .run && old.next != .run && step == old.step { add(.progress,step,"\(stages[step]) 파일을 만들었습니다","테스트를 실행할 수 있습니다.") }
+        else if step > old.step && (old.step < 4 || old.step == 4 && old.next != .move) {   // 단위 테스트를 자동으로 통과하면 .move를 거치지 않는다.
+            add(.progress,step-1,"\(stages[step-1]) 단계가 끝났습니다","다음은 \(stages[step]) 단계입니다.") }
         // 다시 요청하기 전까지 값이 남아 있으므로 할 일로 세지 않는다.
         if let amendment, old.amendment == nil { add(.problem,0,amendment.hasPrefix("빠진 내용을") ? "빠진 내용을 더하지 못했습니다" : "추가한 요구사항을 분석하지 못했습니다","\(stages[0]) · " + brief(amendment),request:"amendment") }
         return list
@@ -520,6 +522,7 @@ func noticeCheck() throws {
     assert(made.post.map(\.id) == ["\(id).progress"] && made.post[0].stage == 4 && made.post[0].title == "단위 테스트 파일을 만들었습니다" && made.post[0].body == "테스트를 실행할 수 있습니다.")
     made = change([files],[tested],on:quiet,was:true)
     assert(made.post.map(\.id) == ["\(id).progress"] && made.post[0].title == "단위 테스트를 통과했습니다" && made.post[0].body == "통합 테스트 단계로 이동할 수 있습니다." && change([tested],[tested],on:quiet,was:true).post == made.post)
+    assert(change([files],[later],on:quiet,was:true).post.map(\.title) == ["단위 테스트 단계가 끝났습니다"])   // 자동으로 통과해서 넘어감
     assert(change([files],[defect],on:quiet,was:true).post.map(\.kind) == [.problem] && change([tested],[later],on:quiet).post.isEmpty && change([files],[files],on:quiet).post.isEmpty)
     assert(change([review],[finished],on:all).post.map(\.id) == ["\(id).done"] && change([review],[finished]).post.isEmpty && change([finished],[finished],on:all) == ([],[]))
     // 앞 단계로 돌아가는 것은 소식이 아니다.

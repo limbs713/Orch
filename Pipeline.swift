@@ -157,6 +157,7 @@ extension Workspace {
         }
     }
     /// 순서를 기다리는 구현과 테스트의 수. 명령 승인은 구현과 테스트에서만 요청하므로 승인을 기다리는 동안 막히는 작업은 이것뿐이다.
+    var queuedBuilds: Int { waiting.count { (jobs[$0]?.stage ?? 0) > 2 } + testing.values.count { !$0 } }
     /// 동시에 실행하는 수를 넘으면 같은 종류의 앞선 작업이 끝날 때까지 기다린다. jobs에 넣은 뒤에 부르고, 이어받은 작업에서는 부르지 않는다.
     func turn(_ id:UUID) async throws {
         outputs[id] = "다른 작업이 끝나면 시작합니다."

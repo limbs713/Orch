@@ -239,12 +239,19 @@ extension Feature {
     mutating func noteCommandChanges(_ paths:[String],stage:Int,since snapshot:String) {
         let found = paths.filter { path in
             let test = Self.isTestPath(path.lowercased().components(separatedBy:"/")), other = Self.isDocument(path) || path.lowercased().hasSuffix(".md") || Self.isOutput(path)
+            return !other && (stage == 4 || test == (stage == 3))   // 단위 테스트를 통과하면 자동으로 넘어가므로, 4단계에서는 바뀐 기존 테스트도 사용자가 확인하게 한다.
         }
         guard !found.isEmpty else { return }
         commandChanges = (commandChanges ?? [:]).merging([stage:Set(found).sorted()]) { Set($0 + $1).sorted() }
+        history.append("\(stages[stage]) · 명령으로 바뀐 기존 \(Self.changedKind(found)): " + Worktree.list(found) + ". 바뀐 내용은 약 2주 동안 작업 폴더에서 `git diff \(snapshot):<경로> -- <경로>`로 볼 수 있습니다.")
+    }
+    /// 명령이 바꾼 기존 파일을 부르는 말
+    private static func changedKind(_ paths:[String]) -> String {
+        let tests = paths.count { isTestPath($0.lowercased().components(separatedBy:"/")) }; return tests == 0 ? "구현" : tests == paths.count ? "테스트" : "구현과 테스트"
     }
     /// 명령이 바꾼 기존 파일을 단계의 순서로 묶은 것
     var commandGroups:[(stage:Int,title:String,files:[String])] {
+        (commandChanges ?? [:]).filter { !$0.value.isEmpty }.sorted { $0.key < $1.key }.map { ($0.key,"명령으로 바뀐 기존 " + ($0.key == 3 ? "테스트" : $0.key == 4 ? Self.changedKind($0.value) : "구현"),$0.value) }
     }
     /// 단계의 결과에 [변경 파일 보기]가 이미 있는지. 3단계는 "구현한 항목"의 옆에, 4~6단계는 테스트 파일이 있으면 그 옆에 있다.
     func linksChanges(_ stage:Int) -> Bool { stage == 3 ? managed : testFiles?[stage]?.isEmpty == false }
@@ -264,6 +271,8 @@ extension Feature {
     /// 단위 테스트를 통과했지만 자동으로 넘어가지 않는 이유. 에이전트는 기대값을 바꾼 기존 테스트를 확인하지 못한 것에 적는다.
     var unitHold: String? {
         guard step == 4 else { return nil }
+        return commandChanges?[4]?.isEmpty == false ? "명령이 기존 파일을 바꿔서 자동으로 넘어가지 않았습니다. 변경 파일을 확인해 주세요."
+            : [3,4].first { stageNotes?[$0]?.unverified?.isEmpty == false }.map { "\(stages[$0])에서 에이전트가 확인하지 못한 것이 있어 자동으로 넘어가지 않았습니다. 내용을 확인해 주세요." }
     }
     /// 자동으로 실행한 단위 테스트를 통과해서 다음 단계로 넘어가도 되는지
     var passesUnit: Bool { managed && step == 4 && blocker == nil && testError == nil && analysisError == nil && unitHold == nil }
@@ -692,11 +701,13 @@ enum Automation {
         commands.append(Command.Change(n:2,id:"c2",path:nil,before:commands[0].after!,after:commands[0].after)); try write("made.py","user\n"); made = try result(3); precondition(made.files == ["redis-lock.ts":"x\n"] && made.others.contains("made.py"),"\(made)")
         commands[0].registered = true; precondition(fails { _ = try result(3) } == idle && fails { _ = try result(4) } == idle); commands[0].registered = nil; commands.removeLast()
         for name in ["pnpm-lock.yaml","yarn.lock","bun.lockb","go.sum","logs","redis-lock.ts","made.py"] { try fm.removeItem(at:path(name)) }
+        // 명령이 바꾼 기존 파일. 단계에서 고치면 안 되는 파일과 4단계의 기존 테스트만 저장하고, 새로 만든 파일은 넣지 않는다. Edit로도 고친 파일을 명령이 지운 경우와 민감한 이름의 파일도 넣는다.
         try write("README.md","before\n"); try write("yarn.lock","before\n"); try write("test_kept.py",one); let settled = try Worktree.snapshot(root)
         try write("app.py","# command\n"); try write("README.md","command\n"); try write("yarn.lock","command\n"); try write(service,"command\n"); try write("test_kept.py",one + "# command\n"); try fm.removeItem(at:path("test_new.py")); try write("test_fresh.py",one)
         let after = [Command.Change(n:1,id:"c1",path:nil,before:settled,after:try Worktree.snapshot(root))], unseen = try Worktree.unrecorded(root,since:ready), existing = try Worktree.commanded(root,since:settled,touched:[path("test_new.py").path],changes:after).existing + unseen
         precondition(unseen == [service] && Set(existing) == [service,"README.md","app.py","test_kept.py","test_new.py","yarn.lock"],"\(existing)")
         var noted = kept; noted.step = 4; let log = noted.history.count; noted.noteCommandChanges(existing,stage:4,since:settled); noted.noteCommandChanges(["README.md","docs/orch-api.json","yarn.lock","tests/a.py"],stage:5,since:settled)
+        precondition(noted.commandChanges == [4:["app.py",service,"test_kept.py","test_new.py"]] && noted.history.count == log + 1 && noted.history.last?.hasPrefix("\(stages[4]) · 명령으로 바뀐 기존 구현과 테스트: app.py, test_kept.py, test_new.py, \(service). 바뀐 내용은") == true,"\(noted.commandChanges ?? [:])")
         // 이력에 적은 명령으로 바뀐 내용을 볼 수 있다. test_kept.py는 커밋하지 않은 파일이다.
         let shell = noted.history.last!.components(separatedBy:"`")[1].split(separator:" ").dropFirst().map(String.init)
         for name in ["app.py","test_kept.py"] { let seen = try Worktree.git(root,shell.map { $0.replacingOccurrences(of:"<경로>",with:name) }); precondition(seen.contains("\n+# command\n") && !seen.contains("deleted file"),"\(shell) \(seen)") }
