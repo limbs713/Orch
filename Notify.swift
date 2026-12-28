@@ -66,6 +66,7 @@ struct NoticeStory: Equatable {
     init(_ story:Story,busy:Bool) {
         // 사용자가 직접 중단한 것은 알리지 않는다. failSplit에서 저장하는 문구와 같아야 한다.
         let error = busy || story.splitError == "나누기를 중단했습니다." ? nil : story.splitError
+        todo = error.map { [Notice(kind:.problem,story:story.id,stage:0,title:story.assigning == true ? "빠진 내용을 배정하지 못했습니다" : "태스크를 나누지 못했습니다",place:"\(story.project) · \(story.title)",body:brief($0))] } ?? []
     }
     /// changed는 이 태스크를 설계한 뒤에 API가 바뀐 상대 태스크이고, missing은 이 태스크가 기다리지만 만드는 태스크가 없는 API이다.
         guard let id = f.workID else { return nil }
@@ -80,6 +81,7 @@ struct NoticeStory: Equatable {
         func add(_ kind:NoticeKind,_ stage:Int,_ title:String,_ body:String,request:String? = nil) {
             list.append(Notice(kind:kind,story:id,stage:stage,request:request,title:title,place:place,body:body))
         }
+        // 다른 작업이 실행 중이거나 완료된 스토리에서도 검토할 수 있다. 요구사항 단계로 돌아가 있는 동안에는 빠져 있던 원문을 더할 때만 검토하는 버튼이 있다.
             let holds = proposal.resolved?.count ?? 0
             add(.approval,0,"추가한 요구사항의 변경 내용을 검토해 주세요","\(stages[0]) · 추가 \(proposal.added.count)건, 수정 \(proposal.modified.count)건" + (holds > 0 ? ", 보류 결정 \(holds)건" : ""),request:"amendment")
         }

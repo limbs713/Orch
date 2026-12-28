@@ -15,14 +15,20 @@ extension Workspace {
         }
     }
     /// 원문을 저장소별 태스크로 나눈다. 처음 나눌 때와 다시 나눌 때 모두 쓴다. now이면 분석 중인 저장소를 기다리지 않는다.
+    /// failure는 직전 결과의 형식 오류이고, 자동으로 다시 실행할 때만 있다. assign이면 전체를 나누지 않고 맡은 태스크가 없는 줄만 배정한다.
+    func startSplit(_ id:UUID,now:Bool = false,assign:Bool = false,failure:String? = nil,resume:AnalysisJob? = nil) {
         guard !locked, tasks[id] == nil, stories[id] != nil else { return }
+        if resume == nil { stories[id]?.assigning = assign ? true : nil }
         guard let agent = resume?.agent ?? Analyst.current() else {
             stories[id]?.splitError = "단계별 설정에서 요구사항 담당 에이전트를 선택해 주세요."; save(); return
         }
         let job = resume ?? AnalysisJob(agent:agent)
         jobs[id] = job; stories[id]?.pendingJob = job.id; stories[id]?.splitError = nil
+        let assigning = stories[id]?.assigning == true, work = stories[id]?.work ?? ""
+        if resume != nil { stories[id]?.history.append("\(work) · 작업 복구 · \(agent.label)") }
         save()
         tasks[id] = Task { @MainActor in
+            var job = job, start = [UUID](), retry:String?, latest:Error?
             do {
                 if resume == nil, let project = stories[id]?.project {
                     await refreshFolders(project)
@@ -40,16 +46,20 @@ extension Workspace {
                     try await turn(id)
                     job = jobs[id] ?? job   // 차례가 왔을 때 다시 만든 작업을 쓴다.
                     job.retried = failure == nil ? nil : true
+                    stories[id]?.history.append("\(work) · 작업 시작 · \(job.agent.label)"); save()
                 }
                 var copy:SourceCopy?, saved = job.supplement, result:SplitResult
+                if let saved { result = saved.draft } else if assigning { result = SplitResult(split:StorySplit(summary:"",skipped:[],excluded:[]),pieces:[],droppedQuotes:0,droppedUses:0) } else {
                     let answer = try await runSplit(job,id,failure:failure,resuming:resume != nil,copy:&copy), (story,items,_,folders) = try splitState(id)
                     result = try story.readSplit(answer,folders:folders,items:items)
                 }
                 result = try await Story.supplement(result,from:saved,now:{ try splitState(id) }) { next in
                     if saved != nil { saved = nil; return try await splitAnswer(job,id,resuming:true) }
                     return try await runSupplement(next,id,job:&job,copy:&copy)
+                } failed: { latest = $0; stories[id]?.noteSupplement($0) }
                 let folders = try splitState(id).folders
                 guard var story = stories[id] else { throw CancellationError() }
+                start = try story.finish(result.connected(to:folders),into:&items,running:Set(jobs.keys),failure:latest); stories[id] = story
             } catch is AnalysisPending {   // 아직 나누지 않은 스토리로 돌아가고, 분석이 끝나면 2초 반복이 다시 시작한다.
             } catch { retry = stories[id]?.failSplit(error,in:items,cancelled:Task.isCancelled,retried:job.retried == true) }
             // 여기부터는 await가 없다.
@@ -62,6 +72,12 @@ extension Workspace {
     var runningIDs: Set<UUID> { Set(jobs.keys).union(tasks.keys) }
     /// 태스크를 다시 나눌 수 없는 이유. nil이면 startSplit으로 시작할 수 있다.
     func resplitBlock(_ story:Story) -> String? { story.resplitBlock(in:items,running:runningIDs,analyzing:analyzing(story.project)) }
+    /// 빠진 내용을 배정할 수 없는 이유
+    /// 맡은 태스크가 없는 줄만 배정한다. 잃는 것이 없으므로 확인하지 않고 바로 시작한다. 시작할 수 없으면 false를 돌려준다.
+    @discardableResult func assign(_ id:UUID) -> Bool {
+        guard !locked, let story = stories[id], assignBlock(story) == nil else { return false }
+        startSplit(id,now:true,assign:true); return true
+    }
     /// 함께 지울 항목의 위치. 실행 중인 것이 있어 지울 수 없으면 nil이다. 버튼을 막을 때도 쓴다.
     func removable(_ rows:Set<Int> = [],story:UUID? = nil) -> Set<Int>? { items.removal(rows,story:story,running:runningIDs) }
     /// 태스크나 기존 스토리를 지운다. story를 넘기면 그 스토리와 태스크를 모두 지운다. 확인 창을 연 뒤에 시작한 작업이 있을 수 있으므로 여기에서 다시 확인하고, 지울 수 없으면 아무것도 바꾸지 않는다.
@@ -133,6 +149,7 @@ extension Workspace {
             Task.detached(priority:.utility) { [id = new.id] in Worktree.removeSources(id) }
             throw error
         }
+        stories[id]?.history.append("\(stories[id]?.work ?? "") · 빠진 내용 \(next.lines.count)줄 배정 시작 · \(new.agent.label)")
         // 프롬프트까지 만든 뒤에 바꾼다. 그 전에 앱이 종료되면 앞 작업의 저장된 답을 다시 읽어 이어서 한다.
         closeSplit(job,id,next:new); job = new
         return try await splitAnswer(new,id,prompt:prompt)
@@ -143,6 +160,7 @@ extension Workspace {
     private func splitSources(_ sources:[ProjectConfig],_ job:UUID,_ id:UUID) async throws -> SourceCopy {
         let work = Task.detached { try Worktree.copySources(sources,id:job) }
         let copy = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+        for name in copy.skipped { stories[id]?.history.append("\(stories[id]?.work ?? "") · 소스 폴더 ‘\(name)’을 읽지 못해 제외했습니다.") }
         guard !copy.folders.isEmpty else { throw PaneError("연결된 소스 폴더를 읽지 못했습니다.") }
         return copy
     }
@@ -152,6 +170,7 @@ extension Workspace {
     private func splitAnswer(_ job:AnalysisJob,_ id:UUID,prompt:String = "",resuming:Bool = false) async throws -> String {
         let raw = try await AgentPanes.shared.run(job,prompt:prompt,resuming:resuming,report:splitReport(job,id))
         try Task.checkCancellation()
+        if let remark = AnalysisJob.remark(raw) { stories[id]?.history.append("\(stories[id]?.work ?? "") · 에이전트가 결과와 함께 설명을 남겼습니다: " + remark) }
         return AnalysisJob.answer(raw)
     }
 }
@@ -198,9 +217,26 @@ extension Workspace {
     }
     /// 상대 태스크로 이동해서, 지금 태스크가 기다리는 API를 적은 "요구사항 추가" 창을 연다.
     func requestAPI(from peer:Feature) {
+        request(items.missingRequest(f,to:peer),from:peer)
+    }
+    /// 요구사항을 승인한 태스크로 이동해서, 그 태스크가 맡기로 한 원문의 줄을 적은 "요구사항 추가" 창을 연다. 사용자가 확인하고 시작한다.
+    func requestLines(_ request:StorySplit.Request) {
+        guard let peer = items.first(where:{ $0.workID == request.task }) else { return }
+        self.request("원문의 다음 내용을 추가합니다.\n" + request.lines.joined(separator:"\n"),from:peer)
+    }
+    private func request(_ text:String,from peer:Feature) {
         guard amendBlock(peer) == nil, let i = items.firstIndex(where:{ $0.workID == peer.workID }) else { return }
         focus(i); selected = 0; show("요구사항 추가"); note = text
     }
+    func declineLines(_ request:StorySplit.Request,of id:UUID) {
+        guard !locked, stories[id] != nil else { return }
+        stories[id]?.history.append("빠진 내용 배정 · ‘\(items.first { $0.workID == request.task }?.title ?? "삭제된 태스크")’ 태스크에 원문 \(request.lines.count)줄을 추가하지 않기로 했습니다."); save()
+    }
+    /// "요구사항 변경 검토"를 취소한다. 빠져 있던 원문을 더하던 중이었으면 그 태스크에 더하지 않기로 한 것이므로 다시 더하지 않게 한다.
+    func cancelAmendment() {
+    }
+    /// 빠져 있던 원문을 더하려면 기존 요구사항을 바꿔야 하는 태스크의 검토 창을 연다.
+    func reviewAddition(_ i:Int) { focus(i); selected = 0; show("요구사항 변경 검토") }
     /// 태스크의 "결정할 사항"을 연다.
     func showDecisions(_ i:Int) { focus(i); selected = 0; tab = 6 }
 }
@@ -375,7 +411,29 @@ extension Workspace {
                 if let goal = story.split?.summary, !goal.isEmpty { Text(goal).lineSpacing(4).textSelection(.enabled) }
             }
             splitStatus(story,empty:cards.isEmpty)
+            if !gaps.lost.isEmpty {
+                gapNotice("원문 \(gaps.lost.count)줄을 맡은 태스크가 없습니다.",gaps.lost) {
+                    // 배정하는 동안에는 위에 진행 상황이 나온다.
+                    if jobs[story.id] == nil {
+                        QueueWatch {
+                            let block = assignBlock(story)
+                            HStack(spacing:12) {
+                                Button("빠진 내용 배정") { assign(story.id) }.buttonStyle(OrchButton(.primary,small:true)).disabled(locked || block != nil).fixedSize()
+                            }
+                        }
+                    }
+                }
+            }
             ForEach(gaps.requests,id:\.task) { request in
+                if let peer = items.first(where:{ $0.workID == request.task }) {
+                    gapNotice("‘\(peer.title)’ 태스크에 추가할 원문 \(request.lines.count)줄이 있습니다.",request.lines) {
+                        Text(block ?? "요구사항을 이미 승인한 태스크여서 저절로 바꾸지 않았습니다. 내용을 확인하고 추가해 주세요.").foregroundStyle(.secondary).lineSpacing(3).fixedSize(horizontal:false,vertical:true)
+                        HStack(spacing:8) {
+                            Button("‘\(peer.title)’에 요구사항 추가") { requestLines(request) }.disabled(block != nil)
+                            Button("추가하지 않기") { declineLines(request,of:story.id) }.disabled(locked).accessibilityLabel("‘\(peer.title)’에 추가하지 않기")
+                        }.buttonStyle(OrchButton(small:true))
+                    }
+                }
             }
             if !cards.isEmpty {
                 VStack(alignment:.leading,spacing:12) {
@@ -424,10 +482,12 @@ extension Workspace {
         }.frame(maxWidth:.infinity,alignment:.leading)
     }
     /// 원문의 줄과 할 일을 알리는 안내. 줄이 많아도 화면이 느려지지 않게 다섯 줄 뒤는 글 하나로 보여 준다.
+    private func gapNotice<Actions:View>(_ title:String,_ lines:[String],@ViewBuilder actions:() -> Actions) -> some View {
         VStack(alignment:.leading,spacing:12) {
             Label(title,systemImage:"exclamationmark.triangle").foregroundStyle(amber)
             quotes(Array(lines.prefix(5)),amber)
             if lines.count > 5 { DisclosureGroup("나머지 \(lines.count - 5)줄") { quotes([lines.dropFirst(5).joined(separator:"\n")],amber) }.disclosureGroupStyle(OrchDisclosure()) }
+            actions()
         }.padding(16).frame(maxWidth:.infinity,alignment:.leading).background(amber.opacity(0.07),in:RoundedRectangle(cornerRadius:12))
     }
     /// "나눈 결과 고치기" 메뉴의 내용
@@ -460,11 +520,13 @@ extension Workspace {
     /// 태스크를 나누는 상태. 다 나눴으면 아무것도 보여 주지 않는다.
     @ViewBuilder private func splitStatus(_ story:Story,empty:Bool) -> some View {
         Group {
+            let assigning = story.assigning == true
             if let job = jobs[story.id] {
                 let queued = queued(story.id)
                 HStack(alignment:.top,spacing:12) {
                     ProgressView().progressViewStyle(OrchSpinner())
                     VStack(alignment:.leading,spacing:6) {
+                        Text(queued ? "\(assigning ? "빠진 내용을 배정할" : "태스크를 나눌") 순서를 기다리고 있습니다." : job.supplement.map { "빠진 내용 \($0.lines.count)줄을 배정하고 있습니다." } ?? (assigning ? "빠진 내용을 배정하고 있습니다." : "태스크를 나누고 있습니다.")).bold()
                         if !queued {
                             FeedLoader(job:job,wait:Text("진행 상황을 불러오고 있습니다.")) {
                                 TimelineView(.periodic(from:.now,by:1)) { _ in
@@ -483,9 +545,12 @@ extension Workspace {
                 HStack(alignment:.top,spacing:12) {
                     Image(systemName:"exclamationmark.circle").foregroundStyle(.red)
                     VStack(alignment:.leading,spacing:6) {
+                        Text(assigning ? "빠진 내용을 배정하지 못했습니다." : "태스크를 나누지 못했습니다.").bold()
                         Text(verbatim:error).lineSpacing(3).fixedSize(horizontal:false,vertical:true).textSelection(.enabled)
                     }
                     Spacer(minLength:0)
+                    // 다시 배정하는 버튼은 아래의 안내에 있다. 남은 줄을 직접 맡겼으면 안내가 없으므로 닫을 수 있어야 한다.
+                    if assigning { Button("닫기") { stories[story.id]?.splitError = nil; stories[story.id]?.assigning = nil; save() }.buttonStyle(OrchButton()).fixedSize() } else { resplitButton(story) }
                 }
             } else if story.unsplit(in:items) {
                 AnalysisWait(analyzing:{ analyzing(story.project) }) { startSplit(story.id,now:true) }
@@ -517,6 +582,15 @@ extension Workspace {
                 Button { showDecisions(i) } label: { Label("결정할 사항 \(left)개에 답해 주세요.  ›",systemImage:"exclamationmark.circle").contentShape(Rectangle()) }
                     .buttonStyle(.plain).foregroundStyle(amber).accessibilityLabel("\(f.title)의 결정할 사항 \(left)개에 답해 주세요.")
             }
+            if f.step == 0, !working, f.unreviewed {
+                Button { reviewAddition(i) } label: { Label("요구사항 변경을 검토해 주세요.  ›",systemImage:"exclamationmark.circle").contentShape(Rectangle()) }
+                    .buttonStyle(.plain).foregroundStyle(amber).help("빠져 있던 원문을 더하려면 기존 요구사항을 바꿔야 합니다.").accessibilityLabel("\(f.title)의 요구사항 변경을 검토해 주세요.")
+            }
+            if f.step == 0, !f.addedNames.isEmpty {
+                Button { focus(i); selected = 0; tab = 1 } label: { Label("빠져 있던 원문에서 요구사항 \(f.addedNames.count)개를 더했습니다: \(f.addedNames.joined(separator:", "))  ›",systemImage:"plus.circle").multilineTextAlignment(.leading).lineSpacing(3).contentShape(Rectangle()) }
+                    .buttonStyle(.plain).foregroundStyle(green).accessibilityLabel("\(f.title)에 더한 요구사항 \(f.addedNames.count)개 보기")
+            }
+            if f.step == 0, !working, let error = f.amendmentError { Text(verbatim:error).foregroundStyle(.red).lineSpacing(3).fixedSize(horizontal:false,vertical:true).textSelection(.enabled) }
             if story.dropped(f) {
                 let busy = removable([i]) == nil
                 HStack(spacing:12) {

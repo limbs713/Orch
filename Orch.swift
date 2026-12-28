@@ -600,6 +600,10 @@ struct Workspace: View {
                 analysisControls
             } else if f.waiting {
                 let blocker = f.blocker
+                if f.unreviewed {
+                    Label("검토할 요구사항 변경이 있습니다.",systemImage:"exclamationmark.circle").foregroundStyle(amber)
+                    Button("변경 검토") { show("요구사항 변경 검토") }
+                } else if let blocker, f.step == 0 {
                     Button { tab = 6 } label: {
                         Label(blocker + "  ›",systemImage:"exclamationmark.circle")
                     }.buttonStyle(.plain).foregroundStyle(amber)

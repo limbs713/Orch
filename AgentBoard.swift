@@ -89,6 +89,7 @@ extension Workspace {
     }
     /// 작업의 이름, 지금 하는 일, 맡은 요구사항의 번호와 이름. 태스크를 나누는 작업의 id는 스토리의 id이다.
     func agentInfo(_ id:UUID,_ stage:Int) -> (name:String,title:String,work:[(id:String,name:String)]) {
+        if let story = stories[id] { return (story.title,jobs[id]?.supplement == nil ? story.work : "빠진 내용 배정",[]) }
         let item = items[id], (title,ids) = item.agentWork(stage)
         return (item.agentName,title,zip(ids,item.activeRequirements.map(\.name)).map { (id:$0,name:$1) })
     }

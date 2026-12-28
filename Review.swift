@@ -160,6 +160,7 @@ extension Workspace {
                     }.textSelection(.enabled)
                 }.frame(height:380)
                 HStack { Spacer()
+                    Button("취소") { cancelAmendment() }.keyboardShortcut(.cancelAction)
                     Button("적용") {
                     }.buttonStyle(OrchButton(.primary)).disabled(busy)
                 }
@@ -199,6 +200,7 @@ extension Workspace {
             badge(id,purple).fixedSize()
             Text(name).bold()
             if spun { badge("별도 진행",green) } else if !reasons.isEmpty { badge("보류",amber) }
+            if f.addedIDs?.contains(id) == true { pill("추가됨",green).help("빠져 있던 원문에서 더한 요구사항입니다.") }
         }
         if spun { Text("별도 \(f.unit)로 분리하여 진행 중입니다.").foregroundStyle(green) }
         else if !reasons.isEmpty {

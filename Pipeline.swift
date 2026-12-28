@@ -80,6 +80,11 @@ extension Workspace {
         save()
     }
     func resumeAgent(_ i:Int) {
+        guard let id = items[i].pendingJob, jobs[items[i].workID] == nil else {
+            if items[i].pendingJob == nil && items[i].adding != nil && items[i].proposal == nil { startAnalysis(i,stage:0) }   // 빠진 내용을 더한 뒤 분석을 시작하기 전에 앱이 종료되었다.
+            return
+        }
+        let amending = items[i].lastStage == 0 && items[i].amends
         guard let job = AnalysisJob.restore(id), job.stage == (amending ? 0 : items[i].step) else {
             if let stage = items[i].lostJob() { startAnalysis(i,stage:stage) }
             return
@@ -87,8 +92,12 @@ extension Workspace {
         startAnalysis(i,resume:job)
     }
         // A stage-0 job after review analyzes added requirements only; it must not change or block this pipeline.
+        // 승인하기 전에 빠져 있던 원문을 더할 때도 더한 줄만 분석한다.
+        let amending = stage == 0 && items[i].amends
         if resume == nil, items.hold(id,stage:stage) { save(); return }
         guard let agent = resume?.agent ?? Analyst.current(stage) else {
+            if amending {
+            }
             save(); return
         }
         let job = resume ?? AnalysisJob(agent:agent,stage:stage)
@@ -195,6 +204,7 @@ extension Workspace {
             let rule:(folder:String?,notice:String) = stage < 3 ? (nil,"") : original.pathRule(top:root.flatMap { try? FileManager.default.contentsOfDirectory(atPath:$0.path) } ?? [])
             // 순서를 기다리거나 사본을 만드는 동안 상대의 승인이 풀렸으면 명세 없이 설계하지 않는다.
             if stage == 1 && !items.awaited(by:items[id]).isEmpty { throw APIWithdrawn() }
+            if stage == 0 { prompt = (original.amends ? original.amendmentPrompt : original.analysisPrompt) + items.scope(of:original) }
             else if stage < 3 { prompt = original.designPrompt(stage) + contracts }
             else {
                 if let root { old = await Task.detached { original.oldTests(stage,root:root,base:base) }.value }
@@ -247,6 +257,7 @@ extension Workspace {
         if let remark = AnalysisJob.remark(raw) { items[id].history.append("\(stages[stage]) · 에이전트가 결과와 함께 설명을 남겼습니다: " + remark) }
         if stage < 3 {
             var updated = items[id]
+            if stage == 0 && updated.amends { try updated.acceptRequest(answer); items[id] = updated; return }
             if updated.ready { updated.snapshot("\(stages[stage]) 수정 전") }
             // 결과를 받아들인 뒤에 기록해야 다시 설계하다가 실패해도 남아 있는 설계와 값이 맞는다. 앱을 다시 실행해서 이어받은 작업에는 사본을 만들 때의 이름이 저장되어 있다.
             if stage == 2 { updated.designFolders = current.folders }
@@ -337,6 +348,7 @@ extension Feature {
     mutating func lostJob() -> Int? {
         pendingJob = nil
         // 요구사항 추가는 analysisState를 바꾸지 않아 순서를 기다렸는지 알 수 없다. 사용자의 요청을 지우지 않도록 언제나 다시 분석한다.
+        if lastStage == 0 && amends { return 0 }
         let queued = analysisState == "순서 대기"
         analysisState = "중단됨"
         if queued { return step }

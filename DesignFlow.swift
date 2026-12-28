@@ -213,6 +213,7 @@ extension Feature {
     }
         snapshot("요구사항 직접 수정 전"); invalidate(after:0); designLevel = 0
         // A pending proposal addresses requirements by number, which this edit can shift.
+        if adding != nil { dropRequest() }
         history.append("요구사항과 사용자 시나리오 \(rows.count)건 작성")
     }
     func designPrompt(_ stage:Int) -> String {
