@@ -234,6 +234,14 @@ extension Feature {
     private static func isOutput(_ path:String) -> Bool { path.lowercased().range(of:#"(-lock\.(json|ya?ml)|\.(lock|lockb|sum|out|log))$"#,options:.regularExpression) != nil }
     /// 이 스토리가 바꾼 소스. 테스트, 앱이 저장한 문서, 잠금 파일과 실행 결과는 넣지 않는다. 기준선 측정과 테스트 명령이 만든 결과 폴더도 뺀다.
     static func changedSources(_ root:URL,base:String?) -> [String] {
+        Set(Worktree.changedFiles(root,base:base)).filter(isSource).sorted()
+    }
+    private static func isSource(_ path:String) -> Bool {
+        !isTestPath(path.lowercased().components(separatedBy:"/")) && !isDocument(path) && !isOutput(path) && path.range(of:"^(test-results|playwright-report|coverage)/",options:.regularExpression) == nil
+    }
+    /// 기능 하나가 바꾼 소스. start 뒤에 바뀐 파일에 예전에 고친 파일(touched)을 더하고 위와 같은 조건으로 거른다. touched는 절대 경로여도 된다.
+    static func changedSources(_ root:URL,since start:String,with touched:[String]) throws -> [String] {
+        Set(try Worktree.changed(root,since:start) + touched.compactMap { Worktree.inside($0,root) }).filter { Worktree.allowed($0) && isSource($0) }.sorted()
     }
     /// 명령이 바꾼 기존 파일 가운데 이 단계에서 고치면 안 되는 파일을 저장하고 이력에 적는다. 3단계에서는 테스트, 4~6단계에서는 구현이다. 실패로 처리하지 않는다.
     /// `git diff <번호> -- <경로>`는 아직 커밋하지 않은 파일을 지워진 것으로 보여 주므로, 작업 전의 파일(<번호>:<경로>)과 지금의 파일을 비교하게 한다.
@@ -872,6 +880,11 @@ enum Automation {
             precondition(names.allSatisfy { prompt.contains("\"name\":\"\($0)\"") } && prompt.contains("\"reason\":\"app/src/a.ts 확인\"") && prompt.components(separatedBy:"\"change\":\"app/src/b.ts처럼 바꿉니다.\"").count == 5,prompt)
         }
         try checkConditions(root); try checkNotes(kept); try checkExistingTests(kept,root)
+        // 실패한 테스트의 번호로 기능을 찾는다. 묻는 단계의 결과만 보고, 분리한 요구사항이 있어도 번호는 원래 번호이다.
+        var parted = f; parted.step = 5; parted.failed = false; parted.drafted = (1...3).map { Requirement("요구 \($0)","내용",Scenario("실행","조회","정상")) }; parted.spunOff = ["FR-01-01"]; let targets = parted.requirements.indices.map { parted.activeRequirementID(at:$0) }; precondition(targets == ["FR-02-01","FR-03-01"] && parted.failedGroups(5).isEmpty,"\(targets)")
+        let halves = [WorkGroup(name:"가",ids:[targets[0]]),WorkGroup(name:"나",ids:Array(targets.dropFirst()))]; parted.groups = halves; parted.merged = true
+        for level in [4,5] { parted.results = Dictionary(uniqueKeysWithValues:parted.checks(level).map { ($0.id,$0.fr == 0 ? "통과" : "실패") }); precondition(!parted.checks(level).isEmpty && parted.failedGroups(level) == [halves[1].id] && parted.failedGroups(9 - level).isEmpty,"\(level)단계") }
+        parted.groups = [halves[0]]; precondition(parted.failedGroups(5).isEmpty)
         try await GroupRunCheck.run()
         print("Generation, persistence, execution, rerun, file removal, coverage, cancellation, existing test detection and agent disk changes with revert passed")
     }
