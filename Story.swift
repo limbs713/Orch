@@ -24,6 +24,12 @@ struct StorySplit: Codable, Equatable {
     var missing: [UUID]?          // 다시 나눈 결과에 없는 태스크의 workID
 }
 extension StorySplit {
+    /// 태스크에 추가할 줄을 더한다. 이미 있는 줄은 한 번만 남긴다.
+    mutating func request(_ lines:[String],to task:UUID) {
+        var all = requests ?? []
+        if let i = all.firstIndex(where:{ $0.task == task }) { all[i].lines = (all[i].lines + lines).unique } else { all.append(Request(task:task,lines:lines.unique)) }
+        requests = all
+    }
     /// 이유가 같은 제외한 원문을 처음 나온 순서대로 묶은 것. 빠진 줄을 배정하면 줄마다 항목이 생겨서 같은 이유가 되풀이된다.
     var excludedGroups: [(reason:String,text:String)] {
         let groups = Dictionary(grouping:excluded,by:\.reason); return excluded.map(\.reason).unique.map { ($0,groups[$0]!.map(\.quote).joined(separator:"\n")) }
@@ -143,6 +149,8 @@ struct SplitResult: Codable, Equatable {
     struct Piece: Codable, Equatable { let folder, title, reason: String; var quotes, provides: [String], uses: [Use] }
     var split: StorySplit, pieces: [Piece]
     let droppedQuotes, droppedUses: Int   // 버린 구절과 의존의 수
+    /// 지금 연결된 저장소의 태스크만 남긴 결과. 나누는 동안 연결을 해제한 저장소의 태스크는 만들지 않는다.
+    func connected(to folders:[String]) -> SplitResult { var result = self; result.pieces.removeAll { !folders.contains($0.folder) }; return result }
 }
 /// 나눈 결과에서 빠진 줄을 배정하는 작업. 줄의 번호는 lines의 순서이고, round는 몇 번째 보완인지, draft는 지금까지의 결과이다.
 struct Supplement: Codable, Equatable { let lines: [String], round: Int, draft: SplitResult }
@@ -288,6 +296,7 @@ extension Story {
         tasks와 skipped의 reason에는 \(documents.isEmpty ? "코드" : "분석 문서나 코드")에서 확인한 근거도 적으세요. 예를 들어 관련된 API나 화면, 폴더가 이미 있는지 적으세요. 확인하지 못한 내용은 근거로 적지 마세요.
         quotes와 quote에는 원문의 구절을 띄어쓰기와 문장부호까지 그대로 인용하세요. 제목만 인용한 태스크는 만들지 마세요. 태스크마다 한 구절 이상 인용하고, 화면과 API가 모두 필요한 구절은 여러 태스크에 함께 넣으세요.
         provides와 uses에는 이번에 새로 만들거나 바꾸는 API만 적고, 없으면 []를 넣으세요. 이미 있는 API를 그대로 쓰는 것은 적지 마세요. uses의 folder에는 그 API를 만드는 태스크의 폴더를 적으세요.
+        원문의 모든 줄을 tasks의 quotes나 excluded 중 한 곳에 넣으세요. # 뒤에 한 칸을 띈 제목 줄이나 [ ]로만 된 제목 줄, 구분선만 빼도 됩니다. ‘2. 개요’처럼 표시가 없는 소제목은 바로 아래의 내용과 이어서 한 구절로 인용하고, 아래의 내용을 모두 제외했으면 함께 excluded에 넣으세요. 중첩 목록의 하위 항목과 표의 행도 빠뜨리지 말고, 답하기 전에 원문을 처음부터 읽으며 빠진 줄이 없는지 확인하세요. 이어지는 줄은 줄바꿈까지 그대로 옮겨 한 구절로 인용해도 됩니다.
         \(exclusionRule)
         원문에 없는 내용은 만들지 마세요.
         \(progress)\(retry)\(analyses)제목: \(title)
@@ -383,9 +392,11 @@ extension Story {
     /// running은 결과가 도착했을 때 실행 중인 태스크이다. 실행 중이거나 요구사항을 승인한 태스크와 분리된 태스크는 바꾸지 않고, 어떤 태스크도 삭제하지 않는다.
     mutating func merge(_ result:SplitResult,into items:inout [Feature],running:Set<UUID>) -> [UUID] {
         var targets = [(id:UUID,uses:[SplitResult.Use])](), start = [UUID](), added = 0, changed = 0
+        let waiting = requests(in:items)   // 승인한 태스크는 바꾸지 않으므로, 그 태스크에 아직 추가하지 않은 줄도 새 결과로 이어받는다.
         for piece in result.pieces {
             if let i = items.firstIndex(where:{ whole($0) && $0.sourceFolder == piece.folder }) {
                 guard open(items[i],running), let own = items[i].workID, let part = items[i].part else { continue }
+                // 이유와 API 설명은 나눌 때마다 문장이 달라지므로 맡은 내용만 비교한다.
                     items[i].snapshot("\(stages[0]) 수정 전")   // 새 분석을 받을 때 쓰는 이름과 같아서 같은 내용이 두 번 남지 않는다.
                     items[i].history.append("태스크 다시 나누기 · 맡은 내용이 달라져서 다시 분석합니다.")
                 } else if items[i].lastStage == nil && items[i].requirements.isEmpty { start.append(own) }   // 태스크를 만든 뒤 분석을 시작하지 못했다.
@@ -401,7 +412,10 @@ extension Story {
             items[target].part?.loose = nil
         }
         var made = result.split; splitError = nil
+        if !waiting.isEmpty { made.requests = waiting; for request in result.split.requests ?? [] { made.request(request.lines,to:request.task) } }
         history.append("태스크 나누기 · 새 태스크 \(added)개" + (changed > 0 ? ", 맡은 내용이 달라진 태스크 \(changed)개" : ""))
+        // 버린 구절의 줄을 다른 구절이나 보완으로 모두 채웠으면 알릴 것이 없다.
+        if result.droppedQuotes > 0 && !gaps(in:items).lost.isEmpty { history.append("태스크 나누기 · 원문과 일치하지 않는 구절 \(result.droppedQuotes)개를 제외했습니다.") }
         if result.droppedUses > 0 { history.append("태스크 나누기 · 상대 태스크를 찾을 수 없는 의존 \(result.droppedUses)개를 제외했습니다.") }
         untangle(&items)
         return start
@@ -428,8 +442,25 @@ extension Story {
     }
 
     /// 태스크의 구절과 근거, 제외한 원문 가운데 어느 것과도 겹치지 않는 원문의 줄. 태스크에 추가를 요청한 줄도 뺀다.
+    func unassigned(in items:[Feature]) -> [String] {
+        let own = items.filter { $0.part?.story == id }; return uncovered(by:own.flatMap(\.cited),excluded:(split?.excluded ?? []).map(\.quote),asked:own.flatMap { $0.amendments ?? [] })
+    }
+        (split?.requests ?? []).compactMap { request in
+        }
+    }
+    func gaps(in items:[Feature]) -> (lost:[String],requests:[StorySplit.Request]) {
+    }
+    @MainActor private static var last: (input:[[String]],gaps:(lost:[String],requests:[StorySplit.Request]))?
+    /// 화면을 그릴 때 쓰는 gaps. 그릴 때마다 묻지만 원문과 구절은 거의 바뀌지 않으므로 마지막 결과를 기억한다.
+    @MainActor func shownGaps(in items:[Feature]) -> (lost:[String],requests:[StorySplit.Request]) {
+        var input = [[spec],(split?.excluded ?? []).map(\.quote)]
+        for request in split?.requests ?? [] { input += [[request.task.uuidString],request.lines] }
+        if let last = Self.last, last.input == input { return last.gaps }
+        let found = gaps(in:items); Self.last = (input,found); return found
     }
     func missing(_ draft:SplitResult,in items:[Feature],running:Set<UUID>) -> [String] {
+    }
+    private func uncovered(by quotes:[String],excluded:[String] = [],asked:[String]) -> [String] {
     }
 
     /// 나눈 결과에서 빠진 줄만 배정하는 지시. 폴더 개요는 실행할 때 뒤에 붙인다.
@@ -437,9 +468,11 @@ extension Story {
         struct Row: Encodable { let folder: String, approved: Bool, reason: String?, quotes: [String]?, skipped: String? }
         let list = folders.map { folder in
         }
+        let numbers = Dictionary(zip(lines,1...)) { first,_ in first }, rows = Passages(spec).texts.filter { !$0.isEmpty }, asked = rows.indices.filter { numbers[rows[$0]] != nil }
         // 배정할 줄의 앞뒤 3줄과 제목만 넣고 나머지는 생략한다.
         let near = Set(asked.flatMap { $0-3...$0+3 })
         var excerpt = [String](), last = -1
+        for i in rows.indices where near.contains(i) || Passages.isHeading(rows[i]) {
             if i > last + 1 { excerpt.append("…") }
             excerpt.append((numbers[rows[i]].map { "[\($0)] " } ?? "· ") + rows[i]); last = i
         }
@@ -466,26 +499,39 @@ extension Story {
     /// 잘못된 항목은 그 항목만 버린다. 버린 줄은 결과에 없으므로 다음 보완에서 다시 묻거나 화면에서 알린다.
     func supplemented(_ draft:SplitResult,with answer:String,lines:[String],folders:[String],items:[Feature]) throws -> SplitResult {
         struct Output: Decodable {
+            // 덧붙이는 값의 형식이 틀렸다고 맡은 줄까지 버리지 않는다.
+            let tasks: [Lossy<Row>]?, excluded: [Lossy<Excluded>]?
         }
+        guard let result = try? JSONDecoder().decode(Output.self,from:Data(answer.utf8)), result.tasks != nil || result.excluded != nil else { throw SplitFormatError(errorDescription:"결과가 요청한 구조의 JSON 객체가 아닙니다.") }
         func present(_ s:String) -> Bool { !s.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty }
         func picked(_ numbers:[Int]) -> [String] { numbers.filter { $0 > 0 && $0 <= lines.count }.map { lines[$0 - 1] } }
+        let own = items.filter { $0.part?.story == id }, rows = (result.tasks ?? []).compactMap(\.value), places = Set(own.compactMap(\.sourceFolder) + draft.pieces.map(\.folder) + rows.map(\.folder))
         var draft = draft
         for row in rows {
+            let lines = picked(row.lines.compactMap(\.value)), task = own.first { whole($0) && $0.sourceFolder == row.folder }
             guard folders.contains(row.folder), !lines.isEmpty else { continue }
             if let task, task.step > 0 {
+                if let id = task.workID { draft.split.request(lines,to:id) }
+                continue
             }
             let i: Int
             if let found = draft.pieces.firstIndex(where:{ $0.folder == row.folder }) { i = found } else {
                 i = draft.pieces.count; draft.pieces.append(.init(folder:row.folder,title:folderTitle(row.folder,in:folders),reason:reason,quotes:[],provides:[],uses:[]))
             }
             draft.pieces[i].quotes = (draft.pieces[i].quotes + lines).unique
+            draft.pieces[i].provides = (draft.pieces[i].provides + (row.provides?.value ?? []).filter(present)).unique
+            draft.pieces[i].uses = (draft.pieces[i].uses + (row.uses?.value ?? []).compactMap(\.value).filter { $0.folder != row.folder && places.contains($0.folder) }).unique
         }
         draft.split.skipped.removeAll { s in draft.pieces.contains { $0.folder == s.folder } }
         // 태스크에도 적은 줄은 요구사항일 수 있으므로, 폴더가 틀려서 버린 태스크에 적었어도 제외하지 않는다.
+        let claimed = Set(rows.flatMap(\.lines).compactMap(\.value)); var known = Set(draft.split.excluded.map(\.quote))
+        for row in (result.excluded ?? []).compactMap(\.value) where present(row.reason) {
+            for line in picked(row.lines.compactMap(\.value).filter { !claimed.contains($0) }) where known.insert(line).inserted { draft.split.excluded.append(.init(quote:line,reason:row.reason)) }
         }
         return draft
     }
     /// 나눈 결과에서 빠진 줄을 두 번까지 더 배정하게 한다. 그래도 남은 줄은 화면에서 알린다. saved는 앱을 다시 실행해서 이어받은 보완이고, draft는 그 작업에 저장된 결과이다.
+    /// 기다리는 동안 태스크와 저장소가 바뀔 수 있으므로 now로 매번 다시 읽는다. 배정하지 못하거나 사용자가 중단해도 나눈 결과는 그대로 쓰므로 failed로 알리기만 하고, 스토리가 지워졌을 때만 오류를 던진다.
     @MainActor static func supplement(_ draft:SplitResult,from saved:Supplement?,now:() throws -> (story:Story,items:[Feature],running:Set<UUID>,folders:[String]),
                                       ask:(Supplement) async throws -> String,failed:(Error) -> Void) async throws -> SplitResult {
         var draft = draft, saved = saved
@@ -497,10 +543,61 @@ extension Story {
                 let answer = try await ask(next), after = try now()
                 draft = try after.story.supplemented(draft,with:answer,lines:next.lines,folders:after.folders,items:after.items)
             } catch {
+                if Task.isCancelled { failed(CancellationError()); break }
+                if error is CancellationError { throw error }
                 failed(error)
             }
         }
         return draft
+    }
+    /// 빠진 내용의 배정을 끝내지 못한 이유를 남긴다. 나눈 결과는 그대로 쓰므로 실패로 처리하지 않는다.
+    mutating func noteSupplement(_ error:Error) {
+    }
+}
+/// 같은 글자라도 저장된 형태가 다를 수 있어 원문과 구절을 한 형태로 맞춘다.
+private struct Passages {
+    let texts: [String]         // 앞뒤 공백을 뺀 줄
+    let counts: [Bool]          // 태스크가 맡거나 제외해야 하는 줄인지. 제목 줄과, 빈 줄이나 구분선처럼 글자가 없는 줄은 아니다.
+    private let bytes: [UInt8], starts: [Int], same: [String:[Int]]
+    static func plain(_ text:String) -> String { text.trimmingCharacters(in:.whitespacesAndNewlines).precomposedStringWithCanonicalMapping }
+    /// 제목 줄인지. # 뒤에 공백이 있거나 […]뿐이다. "#태그로 검색"은 제목이 아니다.
+    static func isHeading(_ line:String) -> Bool {
+        let rest = line.drop { $0 == "#" }
+        return line.hasPrefix("#") && rest.first?.isWhitespace != false || line.hasPrefix("[") && line.firstIndex(of:"]") == line.indices.last
+    }
+        let bytes = Array(text.precomposedStringWithCanonicalMapping.utf8); var starts = [Int](), texts = [String](), counts = [Bool]()
+        for line in bytes.split(separator:10,omittingEmptySubsequences:false) {
+        }
+        self.bytes = bytes; self.starts = starts; self.texts = texts; self.counts = counts; same = Dictionary(grouping:texts.indices) { Folded.unmarked(texts[$0]) }
+    }
+    /// 구절이 걸친 줄. 원문의 한 줄과 같은 구절은 그 줄만 맡는다. ‘조회’라는 줄을 맡았다고 ‘조회 결과를 정렬합니다.’까지 맡은 것으로 보면 빠진 줄을 찾지 못한다. 인용할 때 글머리 기호를 자주 빼므로 기호는 비교하지 않는다.
+    private func lines(_ quote:String) -> [Int] { quote.isEmpty ? [] : same[Folded.unmarked(quote)] ?? found(quote) }
+    private func found(_ quote:String) -> [Int] {
+        var quote = quote, lines = [Int]()
+        bytes.withUnsafeBufferPointer { source in
+            guard let base = source.baseAddress else { return }
+            quote.withUTF8 { part in
+                var from = 0
+                while let hit = memmem(base + from,source.count - from,part.baseAddress!,part.count) {
+                    let place = UnsafeRawPointer(base).distance(to:UnsafeRawPointer(hit))
+                    var line = 0, high = starts.count
+                    while high - line > 1 { let middle = (line + high) / 2; if starts[middle] <= place { line = middle } else { high = middle } }
+                    // 같은 줄에서 다시 찾아도 겹치는 줄은 같으므로 다음 줄부터 찾는다.
+                    let next = line + 1
+                    while line < starts.count, starts[line] < place + part.count { lines.append(line); line += 1 }
+                    guard next < starts.count else { break }
+                    from = starts[next]
+                }
+            }
+        }
+        return lines
+    }
+    func covered(by quotes:[String]) -> Set<Int> { Set(quotes.map(Self.plain)).reduce(into:[]) { $0.formUnion(lines($1)) } }
+    func excluded(by quotes:[String]) -> Set<Int> {
+        }
+    }
+    func same(_ a:[String],_ b:[String]) -> Bool {
+        if Set(a) == Set(b) { return true }
     }
 }
     /// 순서를 지키고 같은 것은 한 번만 넣은 목록
@@ -998,6 +1095,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         // 두 번 물어도 남으면 더 묻지 않는다. 답을 읽지 못하거나 작업이 실패해도 나눈 결과는 그대로이고, 남은 줄은 화면에서 알린다.
         let twice = try await run(s,draft,[reply([(front,[1],"화면")]),reply([(batch,[1],"집계")]),"세 번째"])
         precondition(twice.asked.map(\.lines) == [lines,[nightly,owner]] && twice.asked.map(\.round) == [1,2] && twice.asked[1].draft.pieces.count == 2 && twice.failed.isEmpty)
+        for (answers,failed,left) in [(["결과입니다.",reply([],excluded:[([3],"담당자")])],["결과가 요청한 구조의 JSON 객체가 아닙니다."],[confirm,nightly]),(["",#"{"tasks":[{"folder":"a"}]}"#],["시간 초과"],lines),([reply([(front,[1],"화면")]),reply([(batch,[1],"집계")])],[],[owner])] as [([String],[String],[String])] {
             let tried = try await run(s,draft,answers); var t = story(), made = [Feature](); _ = t.merge(tried.result,into:&made,running:[])
             precondition(tried.asked.count == 2 && tried.failed == failed && t.splitError == nil && !made.isEmpty && t.unassigned(in:made) == left,"\(tried.failed) \(t.unassigned(in:made))")
         }
@@ -1027,6 +1125,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         precondition(asking.asked.map(\.lines) == [lines,[owner]] && asking.result.pieces.map(\.folder) == [back,front] && asking.result.pieces[1].quotes == [confirm] && asking.result.pieces[1].reason == "이유" && asking.result.split.requests == [.init(task:items[0].workID!,lines:[nightly,owner])])
         let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys; let before = try encoder.encode(items[0]); precondition(s.merge(asking.result,into:&items,running:[]) == [items[1].workID!] && items.count == 2)
         let after = try encoder.encode(items[0]); precondition(before == after && s.split?.requests == asking.result.split.requests && s.split?.missing == [] && s.unassigned(in:items) == [nightly,owner])
+        let requested = s.split; s.split?.requests = nil
         // 실행 중인 태스크와 분리된 태스크가 맡은 구절은 남는다. 맡은 구절이 그대로인 태스크는 분석의 근거도 센다.
         items[1].drafted = [Requirement("집계","집계",references:[nightly],Scenario("a","b","c"))]; let quiet = try s.readSplit(answer([]),folders:folders,items:items), same = try s.readSplit(answer([row(front,[confirm])]),folders:folders,items:items), other = try s.readSplit(answer([row(front,[confirm,owner])]),folders:folders,items:items)
         precondition(s.missing(quiet,in:items,running:[]) == lines && s.missing(quiet,in:items,running:[items[1].workID!]) == [owner] && s.missing(same,in:items,running:[]) == [owner] && s.missing(other,in:items,running:[]) == [nightly])
@@ -1042,6 +1141,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         precondition(text.contains(#"{"approved":true,"folder":"\#(back)","quotes":["\#(api)"],"reason":"이유"}"#) && text.contains(#"{"approved":false,"folder":"\#(front)","quotes":["\#(confirm)","\#(nightly)"]}"#) && text.contains(#"{"approved":false,"folder":"\#(batch)"}"#),prompt)
         let drafted = s.supplementPrompt([owner],draft:draft,items:[],folders:folders); precondition(drafted.contains(#"{"approved":false,"folder":"\#(batch)","skipped":"집계는 그대로입니다."}"#) && drafted.contains(#""quotes":["\#(api)"],"reason":"이유"}"#))
         let asks = s.splitPrompt(items:[]), rules = ["용어의 정의나 현재 동작의 설명처럼 구현할 때 알아야 하는 줄은 excluded에 넣지 말고","요구사항이 따로 적혀 있어도 정의와 현재 동작은 제외하지 마세요."]; precondition(rules.allSatisfy { prompt.contains($0) && asks.contains($0) } && prompt.contains("소제목과 표의 머리글은 그 자체로 구현할 것이 없으므로, 아래의 내용을 태스크가 맡았더라도 excluded에 한 항목으로 묶어 넣으세요.") && !prompt.contains("소제목은 그 아래의"))
+        precondition(["원문의 모든 줄을 tasks의 quotes나 excluded 중 한 곳에 넣으세요. # 뒤에 한 칸을 띈 제목 줄이나 [ ]로만 된 제목 줄, 구분선만 빼도 됩니다.","제목만 인용한 태스크는 만들지 마세요."].allSatisfy(asks.contains) && !asks.contains("제목이 아닌"))
         // 프롬프트에서 알린 대로, 표시가 없는 소제목은 빠진 줄로 세고 아래의 내용과 이어서 인용하면 함께 맡은 것이다. 사이에 빈 줄이 있어도 된다.
         var titled = story(); titled.spec = "# 도서\n[개요]\n---\n4.1 접수\n\n- 도서를 신청합니다."
         for (quote,left) in [("도서를 신청합니다.",["4.1 접수"]),("4.1 접수\n도서를 신청합니다.",[])] { let found = titled.missing(try titled.readSplit(answer([row(back,[quote])]),folders:folders,items:[]),in:[],running:[]); precondition(found == left,"\(found)") }
@@ -1055,10 +1155,90 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         try job.store(); let mode = try fm.attributesOfItem(atPath:job.directory.path)[.posixPermissions] as? Int; precondition(mode == 0o700 && AnalysisJob.restore(job.id)?.supplement == job.supplement)
         try job.limited().store(); precondition(AnalysisJob.restore(job.id)?.limit != nil && AnalysisJob.restore(job.id)?.supplement == job.supplement)
         try fm.createDirectory(at:taken.directory,withIntermediateDirectories:false); do { try taken.store(); fatalError("다른 폴더에 저장했습니다") } catch {}; precondition(AnalysisJob.restore(taken.id) == nil)
+        s.split = requested; let split = try JSONDecoder().decode(Story.self,from:JSONEncoder().encode(s)); precondition(split.split == s.split && split.split?.requests?.count == 1)
         let old = try JSONDecoder().decode(StorySplit.self,from:Data(#"{"summary":"요약","skipped":[],"excluded":[{"quote":"일정","reason":"무관"}]}"#.utf8)); precondition(old.requests == nil && old.excluded.count == 1)
         // 화면에서는 이유가 같은 원문을 떨어져 있어도 하나로 묶는다.
         let groups = StorySplit(summary:"",skipped:[],excluded:[("1. 개요","소제목"),(owner,"담당자"),("2. 화면\n표","소제목")].map { .init(quote:$0.0,reason:$0.1) }).excludedGroups
         precondition(groups.map(\.reason) == ["소제목","담당자"] && groups.map(\.text) == ["1. 개요\n2. 화면\n표",owner] && old.excludedGroups.count == 1 && StorySplit(summary:"",skipped:[],excluded:[]).excludedGroups.isEmpty)
+    }
+
+    @MainActor static func checkGaps() async throws {
+        func split(_ rows:[[String:Any]],_ s:Story,_ items:[Feature] = [],excluded:[String] = []) throws -> SplitResult { try s.readSplit(answer(rows,excluded:excluded.map { ["quote":$0,"reason":"이유"] }),folders:folders,items:items) }
+
+        // 승인한 태스크에 추가할 줄은 승인 전 태스크가 같은 줄을 맡아도 그 태스크가 다룰 때까지 알린다.
+        var s = story(), items = [Feature](); _ = s.merge(try split([row(back,[api]),row(front,[confirm])],s),into:&items,running:[]); items[0].step = 1; let own = items[0].workID!
+        let both = try s.supplemented(try split([row(front,[confirm])],s,items),with:#"{"tasks":[{"folder":"\#(back)","lines":[1]},{"folder":"\#(front)","lines":[1]},{"folder":"\#(back)","lines":[2]}]}"#,lines:[nightly,"담당자는 홍길동입니다."],folders:folders,items:items)
+        _ = s.merge(both,into:&items,running:[]); var gaps = s.gaps(in:items); precondition(items[1].part?.quotes == [confirm,nightly] && gaps.requests == [.init(task:own,lines:[nightly,"담당자는 홍길동입니다."])] && gaps.lost.isEmpty,"\(gaps)")
+        // 추가를 요청했거나 근거로 쓴 줄은 빠진다. 요청을 취소하면 다시 나온다.
+        var asked = items; asked[0].amendments = ["원문의 다음 내용을 추가합니다.\n" + nightly]; precondition(s.gaps(in:asked).requests == [.init(task:own,lines:["담당자는 홍길동입니다."])]); asked[0].amendments = nil
+        asked[0].drafted = [Requirement("집계","집계",references:[nightly],Scenario("a","b","c"))]; precondition(s.gaps(in:asked).requests.map(\.lines) == [["담당자는 홍길동입니다."]]); asked[0].drafted = nil; precondition(s.gaps(in:asked).requests == gaps.requests)
+        var returned = items, parted = items; returned[0].step = 0; parted[0].part?.origin = UUID()
+        // 화면을 그릴 때 기억한 결과는 태스크의 단계와 요청이 바뀌면 다시 계산한다.
+        for list in [items,returned,items,asked,parted] { let shown = s.shownGaps(in:list), found = s.gaps(in:list); precondition(shown.lost == found.lost && shown.requests == found.requests) }
+
+        // 다시 나눈 결과의 다른 태스크가 같은 줄을 맡아도 남은 요청은 이어받고 다시 묻지 않는다. 요구사항으로 추가한 줄은 이어받지 않는다.
+        let owner = "담당자는 홍길동입니다.", next = try split([row(front,[confirm]),row(batch,[nightly])],s,items)
+        var again = s, solved = items; precondition(again.missing(next,in:solved,running:[]).isEmpty); _ = again.merge(next,into:&solved,running:[])
+        precondition(again.split?.requests == [.init(task:own,lines:[nightly,owner])] && again.gaps(in:solved).requests == again.split?.requests && again.gaps(in:solved).lost.isEmpty && solved.count == 3,"\(again.gaps(in:solved))")
+        again = s; solved = items; solved[0].amendments = [owner]; precondition(again.missing(next,in:solved,running:[]).isEmpty); _ = again.merge(next,into:&solved,running:[]); precondition(again.split?.requests == [.init(task:own,lines:[nightly])])
+        solved[0].amendments = [owner,nightly]; _ = again.merge(next,into:&solved,running:[]); precondition(again.split?.requests == nil && again.gaps(in:solved).requests.isEmpty)
+        // 새 결과에도 같은 태스크의 요청이 있으면 합친다. 태스크가 없거나 요구사항 단계로 돌아갔으면 이어받지 않고 다시 묻는다.
+        var more = next; more.split.request([confirm,nightly],to:own); var joined = s, whole = items; _ = joined.merge(more,into:&whole,running:[]); precondition(joined.split?.requests == [.init(task:own,lines:[nightly,owner,confirm])])
+        for list in [returned,[items[1]]] { var t = s, list = list; precondition(t.missing(next,in:list,running:[]).contains(owner)); _ = t.merge(next,into:&list,running:[]); precondition(t.split?.requests == nil && t.gaps(in:list).lost.contains(owner)) }
+
+        var t = story(); t.spec = "1. 배경\n- 배경 색을 바꿀 수 있어야 합니다.\n| **담당자** | 비고 |\n담당자를 변경할 수 있어야 합니다.\n- **일정**\n일정 알림을 보냅니다.\n1. 배경\n첫째 배경\n둘째 배경 줄\n기록을 남깁니다."
+            let result = try split([row(back,["기록을 남깁니다."])],t,excluded:excluded); var u = t, made = [Feature](); precondition(result.split.excluded.count == excluded.count && t.missing(result,in:[],running:[]) == left,"\(t.missing(result,in:[],running:[]))")
+        }
+        // 태스크의 구절은 지금처럼 그 구절이 든 줄을 모두 맡는다.
+        let broad = try split([row(back,["배경"])],t); precondition(t.missing(broad,in:[],running:[]) == ["| **담당자** | 비고 |","담당자를 변경할 수 있어야 합니다.","- **일정**","일정 알림을 보냅니다.","기록을 남깁니다."])
+
+        // 인용한 모양만 달라졌으면 다시 분석하지 않는다. 답과 요구사항, 버전이 그대로이다.
+        var u = story(); u.spec = "# 목록\n2.1 조회\n- 이름순으로 정렬합니다. 기본은 오름차순입니다.\n- 상태로 거릅니다.\n\n- 기록을 남깁니다."
+        let shapes = ["2.1 조회","- 이름순으로 정렬합니다. 기본은 오름차순입니다.","- 상태로 거릅니다."]; var made = [Feature](); _ = u.merge(try split([row(back,shapes)],u),into:&made,running:[]); made[0].lastStage = 0
+        made[0].drafted = [Requirement("정렬","정렬",references:[shapes[1]],Scenario("a","b","c"))]; made[0].decisions = [AnalysisDecision(question:"기준?",choices:["이름","날짜"],requirementIDs:["FR-01-01"])]; made[0].answers = ["기준?":"이름"]
+        let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
+        for (quotes,same) in [(shapes.reversed(),true),([shapes.joined(separator:"\n")],true),(["2.1 조회","이름순으로 정렬합니다. 기본은 오름차순입니다.","상태로 거릅니다."],true),(["2.1 조회\n이름순으로 정렬합니다.","기본은 오름차순입니다.\n- 상태로 거릅니다."],true),(["# 목록\n" + shapes.joined(separator:"\n")],true),
+                              (Array(shapes.prefix(2)),false),(shapes + ["기록을 남깁니다."],false),(["2.1 조회","이름순으로 정렬합니다.","상태로 거릅니다."],false)] as [([String],Bool)] {
+            var v = u, list = made; let result = try split([row(back,quotes)],v), left = v.missing(result,in:list,running:[]), start = v.merge(result,into:&list,running:[])
+            precondition(start.isEmpty == same && (list[0].versions == nil) == same && list[0].history.count == made[0].history.count + (same ? 0 : 1),"\(quotes) \(start)")
+            if same { list[0].part = made[0].part; let (old,new) = (try encoder.encode(made[0]),try encoder.encode(list[0])); precondition(old == new && left == ["- 기록을 남깁니다."],"\(left)") }
+        }
+        // 원문이 한 문단이면 문장으로 비교한다. 원문에서 찾을 수 없는 예전 구절은 글자로 비교한다.
+        u.spec = "이름순으로 정렬합니다. 상태로 거릅니다. 3.5초 안에 응답합니다."; made[0].part?.quotes = ["이름순으로 정렬합니다."]
+        for (old,new,same) in [(["이름순으로 정렬합니다."],["이름순으로 정렬합니다. 상태로 거릅니다."],false),(["이름순으로 정렬합니다.","상태로 거릅니다."],["이름순으로 정렬합니다. 상태로 거릅니다."],true),(["없는 구절"],["3.5초 안에 응답합니다."],false)] {
+            var v = u, list = made; list[0].part?.quotes = old; let start = v.merge(try split([row(back,new)],v),into:&list,running:[]); precondition(start.isEmpty == same,"\(old) \(new)")
+        }
+
+        // 보완하는 동안 중단하면 그때까지의 결과를 쓴다. 스토리가 지워졌으면 결과를 쓰지 않는다.
+        s = story(); let draft = try split([row(back,[api])],s)
+        for round in [1,2] {
+            var notes = [String](), count = 0; let stopping = Task { @MainActor in
+                try await Story.supplement(draft,from:nil,now:{ (s,[],[],folders) }) { _ in
+                    count += 1; if count < round { return #"{"tasks":[{"folder":"\#(front)","lines":[1],"reason":"화면"}]}"# }
+                    withUnsafeCurrentTask { $0?.cancel() }; throw CancellationError()
+                } failed: { var t = s; t.noteSupplement($0); notes += t.history }
+            }
+            let kept = try await stopping.value; precondition(count == round && notes == ["태스크 나누기 · 빠진 내용의 배정을 중단했습니다. 나눈 결과는 그대로 사용합니다."] && kept.pieces.map(\.folder) == (round == 1 ? [back] : [back,front]),"\(notes)")
+            var t = s, made = [Feature](); precondition(t.merge(kept,into:&made,running:[]).count == round && t.gaps(in:made).lost.contains(nightly) && t.splitError == nil)
+        }
+        s.noteSupplement(PaneError("시간 초과")); precondition(s.history.last == "태스크 나누기 · 빠진 내용을 배정하지 못했습니다. 시간 초과")
+        var help = AnalysisJob(agent:agent); precondition(help.stopHelp.isEmpty); help.supplement = Supplement(lines:[api],round:1,draft:draft); precondition(help.stopHelp.contains("나눈 결과는 그대로 두고"))
+
+        // 답의 한 항목이나 덧붙이는 값의 형식이 틀려도 나머지는 쓴다.
+        func read(_ text:String) throws -> SplitResult { try s.supplemented(draft,with:text,lines:[confirm,nightly,"담당자는 홍길동입니다."],folders:folders,items:[]) }
+        for text in ["[]","{}",#"{"summary":"a"}"#,#"{"tasks":{}}"#] { do { _ = try read(text); fatalError(text) } catch is SplitFormatError {} }
+
+        // 나누는 동안 연결을 해제한 저장소의 태스크는 만들지 않고, 맡은 태스크가 없어진 줄을 알린다.
+
+        // # 뒤에 공백이 없으면 제목이 아니다.
+        t.spec = "#태그로 검색합니다.\n## 상세\n###\n#\t탭\n[개요]\n[필수] 저장합니다."; t.split = nil; precondition(t.unassigned(in:[]) == ["#태그로 검색합니다.","[필수] 저장합니다."])
+        // 버린 구절이 있어도 남은 줄이 없으면 이력에 남기지 않는다.
+        for (excluded,noted) in [([nightly,"담당자는 홍길동입니다."],false),([nightly],true)] {
+            var s = story(), made = [Feature](); _ = s.merge(try split([row(back,[api,confirm,"없는 구절"])],s,excluded:excluded),into:&made,running:[]); precondition(s.history.contains("태스크 나누기 · 원문과 일치하지 않는 구절 1개를 제외했습니다.") == noted)
+        }
+
+        // 원문 10만 자에서 일부만 적은 제외 구절 200개를 찾고, 모양이 다른 구절 목록을 비교하는 시간
+        precondition(t.spec.count > 100_000 && left == 2_400 && first < .seconds(1) && second < .seconds(1),"\(left) \(first) \(second)"); print("원문 \(t.spec.count)자에서 제외 구절 200개 \(first), 구절 2,600개의 모양 비교 \(second)")
     }
 
     static func checkMerge() throws {
@@ -1253,6 +1433,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
     @MainActor static func checkUnassigned() {
         var s = story(); s.spec = "# 제목\n[개요]\n\n---\n| --- | --- |\n정렬 조건을 저장합니다. 이름순이 기본입니다.\r\n[필수] 필터를 지원합니다.\n  첫째 줄\n  둘째 줄\n기록을 남깁니다.\n정렬 조건을 저장합니다.\n일정은 다음 주입니다.\n[A] 본문 [B]"
         let all = ["정렬 조건을 저장합니다. 이름순이 기본입니다.","[필수] 필터를 지원합니다.","첫째 줄","둘째 줄","기록을 남깁니다.","정렬 조건을 저장합니다.","일정은 다음 주입니다.","[A] 본문 [B]"]
+        func left(_ items:[Feature]) -> [String] { s.shownGaps(in:items).lost }
         func piece(_ quotes:[String]) -> Feature { var f = task(s.id,"희망 도서"); f.drafted = nil; f.part?.quotes = quotes; return f }
         precondition(left([]) == all && left([task(UUID(),"다른 스토리")]) == all && left([piece([""," \n"])]) == all)
         // 일부만 겹쳐도 배정된 줄이고, 같은 문장은 모두 배정된 것이다. 여러 줄에 걸친 구절은 걸친 줄이 모두 배정된 것이다.

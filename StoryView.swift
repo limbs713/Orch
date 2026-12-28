@@ -48,6 +48,7 @@ extension Workspace {
                 result = try await Story.supplement(result,from:saved,now:{ try splitState(id) }) { next in
                     if saved != nil { saved = nil; return try await splitAnswer(job,id,resuming:true) }
                     return try await runSupplement(next,id,job:&job,copy:&copy)
+                let folders = try splitState(id).folders
                 guard var story = stories[id] else { throw CancellationError() }
             } catch is AnalysisPending {   // 아직 나누지 않은 스토리로 돌아가고, 분석이 끝나면 2초 반복이 다시 시작한다.
             } catch { retry = stories[id]?.failSplit(error,in:items,cancelled:Task.isCancelled,retried:job.retried == true) }
@@ -362,6 +363,7 @@ extension Workspace {
             .task(id:[story.id.uuidString,story.project,modal,"\(jobs[story.id] == nil)"]) { storyFolders = ProjectConfig.load(story.project).folders.map(\.path) }
     }
     func storyDetails(_ story:Story) -> some View {
+        let cards = items.cards(story.id), gaps = cards.isEmpty ? (lost:[],requests:[]) : story.shownGaps(in:items), rest = story.unchecked(storyFolders,items:items)
         return VStack(alignment:.leading,spacing:18) {
             VStack(alignment:.leading,spacing:8) {
                 HStack(alignment:.firstTextBaseline,spacing:16) {
@@ -373,6 +375,7 @@ extension Workspace {
                 if let goal = story.split?.summary, !goal.isEmpty { Text(goal).lineSpacing(4).textSelection(.enabled) }
             }
             splitStatus(story,empty:cards.isEmpty)
+            ForEach(gaps.requests,id:\.task) { request in
             }
             if !cards.isEmpty {
                 VStack(alignment:.leading,spacing:12) {
@@ -419,6 +422,13 @@ extension Workspace {
                 }
             }.disclosureGroupStyle(OrchDisclosure())
         }.frame(maxWidth:.infinity,alignment:.leading)
+    }
+    /// 원문의 줄과 할 일을 알리는 안내. 줄이 많아도 화면이 느려지지 않게 다섯 줄 뒤는 글 하나로 보여 준다.
+        VStack(alignment:.leading,spacing:12) {
+            Label(title,systemImage:"exclamationmark.triangle").foregroundStyle(amber)
+            quotes(Array(lines.prefix(5)),amber)
+            if lines.count > 5 { DisclosureGroup("나머지 \(lines.count - 5)줄") { quotes([lines.dropFirst(5).joined(separator:"\n")],amber) }.disclosureGroupStyle(OrchDisclosure()) }
+        }.padding(16).frame(maxWidth:.infinity,alignment:.leading).background(amber.opacity(0.07),in:RoundedRectangle(cornerRadius:12))
     }
     /// "나눈 결과 고치기" 메뉴의 내용
     func splitMenu(_ story:Story) -> some View {
@@ -467,6 +477,7 @@ extension Workspace {
                     }
                     Spacer(minLength:0)
                     Button("Agent 현황") { session = story.id; showAgents = true }.buttonStyle(OrchButton()).fixedSize()
+                    Button("중단") { tasks[story.id]?.cancel() }.buttonStyle(OrchButton(.danger)).fixedSize().help(job.stopHelp)
                 }
             } else if let error = story.splitError {
                 HStack(alignment:.top,spacing:12) {
