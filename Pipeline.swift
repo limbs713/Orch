@@ -445,6 +445,7 @@ extension Feature {
     /// 작업에서 실행하지 않은 명령을 저장하고, 명령을 실행하지 않고 다시 시작했으면 그 이유를 이력에 남긴다.
     mutating func noteCommands(_ stage:Int,in directory:URL) {
         let found = Command.refused(in:directory); if !found.isEmpty { refused = (refused ?? [:]).merging([stage:found]) { $1 } }
+        if FileManager.default.fileExists(atPath:directory.appendingPathComponent("wide").path) { history.append("\(stages[stage]) · " + Worktree.wideNotice) }
         if let reason = try? String(contentsOf:directory.appendingPathComponent("unavailable"),encoding:.utf8) { history.append("\(stages[stage]) · " + reason) }
     }
     /// 앱을 다시 실행했는데 저장된 작업이 없을 때의 처리. 처음부터 다시 시작할 단계를 돌려주고, 다시 시작하지 않으면 오류로 표시한다.
@@ -506,6 +507,8 @@ extension AnalysisJob {
         - 거부되거나 차단된 명령을 다른 방법으로 다시 시도하지 말고, 할 수 있는 작업을 계속하세요. 실행하지 못한 명령이 결과에 영향을 주면 그 명령과 이유를 unverified에 적으세요.
         """
     }
+    /// 이름이 막히는 파일이 너무 많아 소스까지 막은 작업의 지시문 끝에 붙인다. 결과에 unverified가 있는 구현과 테스트에만 뒤의 문장을 넣는다.
+    static func wideGuide(writes:Bool) -> String { "\n\n이번 작업에서는 경로에 \(Worktree.words.joined(separator:", ")) 가운데 하나가 든 소스도 읽을 수 없습니다." + (writes ? " 고쳐야 하면 고치지 말고 unverified에 적으세요." : "") }
     /// 모든 단계의 프롬프트에 붙이는 공통 안내. files는 작업 공간의 파일을, todo는 할 일 목록을 도구로 다룰 수 있는지를 나타낸다. rules는 명령을 실행할 수 있는 작업에만 있다.
     static func guide(files:Bool,todo:Bool,rules:Command.Rules? = nil) -> String {
         let common = "\n\n여기까지가 요청과 자료입니다. 다음은 작업 방법입니다.\n모든 답변과 설명은 한국어로 작성하세요. 코드, 식별자, 경로, API 이름, JSON 키와 정해진 값은 원문을 유지하고, 자료에서 인용하는 구절은 번역하지 말고 그대로 옮기세요."

@@ -161,9 +161,15 @@ enum Command {
                 let bytes = Data(word.lowercased().utf8)
                 // 작업 폴더의 attributes는 민감한 파일의 내용을 바이너리로 표시해 출력하지 않게 하는데, --text, --binary, -a는 이를 무시한다. `-Sdata`처럼 S, G, L 뒤에 붙은 글은 옵션이 아니라 값이다.
                 if ["diff","log","show"].contains(command), option(word), !word.utf8.starts(with:"--".utf8), word.utf8.prefix(while:{ !"SGL".utf8.contains($0) }).contains(UInt8(ascii:"a")) { return true }
+                return long(word,["--output","--ext-diff","--no-index","--text","--binary"]) || word.utf8.contains(UInt8(ascii:"$")) || (Worktree.sensitive.contains { bytes.range(of:Data($0.utf8)) != nil } && !source(word))
             }
         default: return true
         }
+    }
+    /// git 조회의 단어가 소스 파일 하나의 경로이거나 `리비전:경로`인지. 여러 경로나 pathspec 문법이 들어갈 수 있는 모양은 인정하지 않는다.
+    private static func source(_ word:String) -> Bool {
+        guard !option(word), !word.contains(".."), word.range(of:#"\A(?:[A-Za-z0-9_@~^][A-Za-z0-9_@~^./-]*:)?[\p{L}\p{M}\p{N}_./@+-]+\z"#,options:.regularExpression) != nil else { return false }
+        return !Worktree.hidden(String(word.split(separator:":").last ?? ""))
     }
     /// `-`와 정해진 글자로만 된 옵션인지.
     private static func flags(_ word:String,_ letters:String) -> Bool { option(word) && word.utf8.count > 1 && word.utf8.dropFirst().allSatisfy(letters.utf8.contains) }
@@ -573,6 +579,18 @@ enum Command {
             guard let path = (event["tool_input"] as? [String:Any])?["file_path"] as? String else { throw PaneError("hook 이벤트에 파일 경로가 없습니다.") }
             try live(); try begin(id,path:path,root:rules(in:dir).root,in:dir)
         }
+        // 거부 규칙은 작업을 시작할 때의 파일로 만들었으므로, 그 뒤에 생긴 파일은 읽기 전에 이름으로 판정한다. 기록은 남기지 않는다. 판정하지 못하면 오류로 끝나 읽지 못한다.
+        if ["Read","Grep"].contains(tool) && name == "PreToolUse" {
+            guard let input = event["tool_input"] as? [String:Any], let cwd = event["cwd"] as? String else { throw PaneError("hook 이벤트에 읽을 파일이 없습니다.") }
+            guard let path = input[tool == "Read" ? "file_path" : "path"] as? String else { if tool == "Grep" { return nil }; throw PaneError("hook 이벤트에 파일 경로가 없습니다.") }
+            guard let root = real(try rules(in:dir).root) else { throw PaneError("작업 공간을 확인할 수 없습니다.") }
+            let url = URL(fileURLWithPath:path,relativeTo:URL(fileURLWithPath:cwd,isDirectory:true)).standardizedFileURL; var folder:ObjCBool = false
+            if FileManager.default.fileExists(atPath:url.path,isDirectory:&folder), folder.boolValue { return nil }
+            // 링크의 이름과 가리키는 파일의 이름을 모두 본다. 작업 공간 밖은 Claude Code가 막는다.
+            let bases = [root,try rules(in:dir).root].map { $0 + "/" }
+            let names = [url.path,real(url.path)].compactMap { $0 }.map { full in bases.first(where:full.hasPrefix).map { String(full.dropFirst($0.count)) } ?? full }
+            return names.contains(where:Worktree.hidden) ? output(["permissionDecision":"deny","permissionDecisionReason":"비밀 값이 있을 수 있는 이름이라 읽지 않았습니다." + retry]) : nil
+        }
         guard tool == "Bash" else {
             // PreToolUse에서 허용한다고 답하면 .git/hooks 같은 경로를 막는 Claude Code의 검사를 건너뛸 수 있어 결정을 돌려주지 않는다.
             return name == "PermissionRequest" ? output(["decision":["behavior":"deny","message":"허용하지 않은 작업이라 실행하지 않았습니다." + retry]]) : nil
@@ -803,6 +821,7 @@ extension Command {
 
         let dir = try job()
         expect(try respond(["hook_event_name":"SessionStart"],in:dir) == nil && exists(dir.appendingPathComponent("ready")),"ready")
+        expect(try respond(event("x",nil,"Stop"),in:dir) == nil && respond(event("x",nil,tool:"Glob"),in:dir) == nil && records(in:dir).isEmpty,"다른 이벤트와 도구")
         expect(try sandboxed(respond(event("ls"),in:dir)) == true && sandboxed(respond(event("./gradlew test"),in:dir)) == false,"샌드박스")
         let refused = try specific(respond(event("git push"),in:dir))
         expect(refused["permissionDecision"] as? String == "deny" && (refused["permissionDecisionReason"] as? String)?.contains("git push") == true && records(in:dir).last?.decision == .blocked,"차단")
@@ -830,6 +849,26 @@ extension Command {
         for command in ["./gradlew test","mvn test"] {
             _ = try respond(event(command),in:dir,trustedOutside:true)
             expect(try behavior(respond(event(command,nil,"PermissionRequest"),in:dir)) == "allow","샌드박스 밖에서 실행하는 명령의 PermissionRequest: " + command)
+        }
+
+        // 소스 파일 하나는 이름에 단어가 있어도 조회로 인정하고, 여러 경로나 pathspec 문법이 있으면 묻는다.
+        table(.run(sandboxed:true,by:.query),["git show HEAD:src/TokenService.java","git log -p -- token/service.go","git diff HEAD~1 -- src/password_reset.go"])
+        // 작업 중에 생긴 파일은 Read와 Grep의 hook이 막는다. 링크는 가리키는 파일도 본다. 기록은 남기지 않고, 판정하지 못하면 오류로 끝난다.
+        do {
+            let place = try job(), before = (try files(in:place).count,changes(in:place).count)
+            func read(_ path:String?,_ tool:String = "Read") throws -> Bool {
+                let input:[String:Any] = path.map { [tool == "Read" ? "file_path" : "path":$0] } ?? [:]
+                let output = try respond(["hook_event_name":"PreToolUse","tool_name":tool,"tool_use_id":"toolu_read","cwd":root,"tool_input":input],in:place)
+                return (output?["hookSpecificOutput"] as? [String:Any])?["permissionDecision"] as? String == "deny"
+            }
+            try fm.createDirectory(atPath:root + "/token",withIntermediateDirectories:true); try Data("x".utf8).write(to:URL(fileURLWithPath:root + "/late_token.odd")); try fm.createSymbolicLink(atPath:root + "/late.go",withDestinationPath:"late_token.odd")
+            for tool in ["Read","Grep"] {
+                for path in ["TokenService.java",root + "/token/service.go","a.txt"] { let denied = try read(path,tool); expect(!denied,"\(tool) \(path)") }
+            }
+            let folder = try read("token","Grep"), whole = try read(nil,"Grep"); expect(!folder && !whole,"폴더의 검색")
+            fails("경로 없는 Read") { try read(nil) }; try fm.removeItem(at:place.appendingPathComponent("rules")); fails("규칙 없는 Read") { try read("a.txt") }
+            expect(try files(in:place).count == before.0 && changes(in:place).count == before.1,"읽기 기록")
+            for name in ["late_token.odd","late.go","token"] { try fm.removeItem(atPath:root + "/" + name) }
         }
 
         // 경로 없이 blob이나 tree의 내용을 출력하는 git 조회는 묻고, 커밋 번호와 일반 단어는 묻지 않는다.

@@ -456,6 +456,11 @@ extension AnalysisJob {
         }
         // hook의 onFailure는 2.1.295에 추가되었다. 그보다 낮으면 hook이 실패했을 때 명령이 그대로 실행된다. 부하가 높으면 확인이 5초를 넘길 수 있어 세 번까지 해 본다.
         if bash, !(0..<3).contains(where:{ _ in !stopped() && AgentCommand.supportsRestricted(command.executable,since:"2.1.295") }) { return try restart("Claude Code가 2.1.295보다 낮거나 버전을 확인할 수 없어 명령을 실행하지 않고 진행합니다.") }
+        // 막을 파일은 명령을 만들 때 정해지므로 여기에서 알린다. 다시 시작하면 이미 적혀 있을 수 있다.
+        if exists("wide") {
+            let text = try String(contentsOf:file("prompt"),encoding:.utf8), guide = Self.wideGuide(writes:writes == true)
+            if !text.hasSuffix(guide) { try Data((text + guide).utf8).write(to:file("prompt"),options:.atomic) }
+        }
         let task = Process()
         task.executableURL = URL(fileURLWithPath:command.executable); task.arguments = command.arguments
         task.environment = command.environment; task.currentDirectoryURL = tools.isEmpty ? directory : root.map { URL(fileURLWithPath:$0) } ?? directory
@@ -701,6 +706,10 @@ extension AnalysisJob {
             func text(_ name:String) -> String? { try? String(contentsOf:r.job.file(name),encoding:.utf8) }
             precondition(r.error == nil && text("second") == (body == "exit 1" ? ask : nil) && (body == "exit 1" || text("first") == ask + commandGuide(.init(root:"/w"))),"\(r) \(text("second") ?? "")")
         }
+        // 소스까지 막은 작업에는 읽을 수 없다는 것을 지시문 끝에 한 번만 알린다. 고치지 않는 작업에는 unverified를 적지 않는다.
+        r = try run("exit 1",second:"cat > second; \(start); \(finish)") { try Data("요청".utf8).write(to:$0.file("prompt")); try Data().write(to:$0.file("wide")) }
+        let told = wideGuide(writes:r.job.writes == true), read = try String(contentsOf:r.job.file("second"),encoding:.utf8); precondition(r.error == nil && read == "요청" + told,read)
+        precondition(wideGuide(writes:true).hasSuffix("unverified에 적으세요.") && wideGuide(writes:false).hasSuffix("읽을 수 없습니다.") && wideGuide(writes:false).contains("token")); try FileManager.default.removeItem(at:r.job.file("wide"))
         // 작업이 끝나면 실행하지 않은 명령과 명령 없이 다시 시작한 이유를 남긴다. 예전에 저장한 스토리도 읽는다.
         var story = Feature.samples[3]; let blank = story.history.count; story.noteCommands(4,in:try make(rules:nil).directory); precondition(story.refused == nil && story.history.count == blank)
         try JSONEncoder().encode(Command.Record(n:1,id:"t1",command:"mvn test",reason:nil,cwd:"/w",decision:.denied)).write(to:r.job.file("command-t1")); try Data("다시 시작한 이유".utf8).write(to:r.job.file("unavailable"))

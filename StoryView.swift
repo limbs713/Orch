@@ -132,6 +132,7 @@ extension Workspace {
     /// 끝난 작업의 사용량을 더하고 next로 바꾼다. 앱이 그 사이에 종료되어도 앞에서 나눈 결과를 잃지 않도록 저장한 뒤에 작업 폴더를 지운다.
     private func closeSplit(_ job:AnalysisJob,_ id:UUID,next:AnalysisJob? = nil) {
         if let usage = job.usage { stories[id]?.usage = (stories[id]?.usage ?? []) + [usage] }
+        if FileManager.default.fileExists(atPath:job.file("wide").path) { stories[id]?.history.append("태스크 나누기 · " + Worktree.wideNotice) }
         stories[id]?.pendingJob = next?.id; jobs[id] = next; save()
         try? FileManager.default.removeItem(at:job.directory)
         Task.detached(priority:.utility) { Worktree.removeSources(job.id) }

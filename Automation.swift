@@ -100,6 +100,7 @@ extension Feature {
     }
     /// 앱이 단계의 결과를 받을 때 확인하지만 지시문의 다른 곳에 적지 않은 조건. 문장을 추가하면 AUTOMATION_CHECK의 표에 그 문장을 위반한 결과도 추가한다.
     func conditions(_ stage:Int) -> [String] {
+        let paths = "내용이 없는 파일과 이름이 .이나 -로 시작하는 파일과 폴더는 받지 않습니다. \(Worktree.excluded.joined(separator:", ")) 폴더의 파일과 Git이 무시하는 파일도 받지 않습니다. 경로에 \((Worktree.guarded + Worktree.endings).joined(separator:", "))가 있으면 확장자와 관계없이 받지 않습니다. 경로에 \(Worktree.words.joined(separator:", "))이 있으면 확장자가 다음 중 하나인 소스 코드만 받습니다: \(Worktree.sources.joined(separator:", ")). 새 파일은 다른 이름으로 만들고, 이미 있는 이런 파일을 고쳐야 하면 고치지 말고 unverified에 적으세요. 대소문자는 구분하지 않습니다. 파일은 80개까지 받습니다."
         let tests = "test, tests, __tests__, spec, specs 폴더의 파일과, 이름이 test로 시작하거나 확장자 앞이 test나 tests로 끝나거나 ., _, - 뒤에 test나 spec이 오거나 postman_collection.이 들어간 파일(대소문자는 구분하지 않음)"   // isTestPath의 기준
         switch stage {
         case 0: return ["모든 문자열을 채우고, 질문끼리와 한 질문의 선택지끼리는 서로 다르게 적으세요.",
@@ -702,6 +703,7 @@ enum Automation {
         commands[0].registered = true; precondition(fails { _ = try result(3) } == idle && fails { _ = try result(4) } == idle); commands[0].registered = nil; commands.removeLast()
         for name in ["pnpm-lock.yaml","yarn.lock","bun.lockb","go.sum","logs","redis-lock.ts","made.py"] { try fm.removeItem(at:path(name)) }
         // 명령이 바꾼 기존 파일. 단계에서 고치면 안 되는 파일과 4단계의 기존 테스트만 저장하고, 새로 만든 파일은 넣지 않는다. Edit로도 고친 파일을 명령이 지운 경우와 민감한 이름의 파일도 넣는다.
+        let service = "src/TokenServiceTest.json"; try write(service,"before\n"); try Worktree.git(root,["add","-f",service]); let ready = Date(), none = try Worktree.unrecorded(root,since:ready); precondition(none.isEmpty)
         try write("README.md","before\n"); try write("yarn.lock","before\n"); try write("test_kept.py",one); let settled = try Worktree.snapshot(root)
         try write("app.py","# command\n"); try write("README.md","command\n"); try write("yarn.lock","command\n"); try write(service,"command\n"); try write("test_kept.py",one + "# command\n"); try fm.removeItem(at:path("test_new.py")); try write("test_fresh.py",one)
         let after = [Command.Change(n:1,id:"c1",path:nil,before:settled,after:try Worktree.snapshot(root))], unseen = try Worktree.unrecorded(root,since:ready), existing = try Worktree.commanded(root,since:settled,touched:[path("test_new.py").path],changes:after).existing + unseen
@@ -829,8 +831,13 @@ enum Automation {
         let refused = try Worktree.revert(root,to:job.snapshot!,touched:[path(".git").path]); precondition(refused.failed && refused.count == 0,"\(refused)")
         precondition(fm.fileExists(atPath:path(".git").path))
         try write(".gitignore","out/\n"); job.snapshot = try Worktree.snapshot(root)
+        try agent([("Write","out/gen.js"),("Write","x.secret.txt")])
+        try write("out/gen.js","x"); try write("x.secret.txt","x")
         do { _ = try Worktree.written(root,since:job.snapshot!,touched:[path("out/gen.js").path]); fatalError("ignored path") } catch {}
+        do { _ = try Worktree.written(root,since:job.snapshot!,touched:[path("x.secret.txt").path]); fatalError("sensitive path") } catch {}
         // 민감한 파일은 스냅샷에 넣지 않으므로 작업 전 상태를 알 수 없다.
+        do { try revert(); fatalError("unknown ignored file") } catch { precondition(error.localizedDescription.contains(": out/gen.js, x.secret.txt. 되돌리기 전의"),"\(error)") }
+        precondition(read("out/gen.js") == "x" && read("x.secret.txt") == "x" && read(".gitignore") == "out/\n")
         // API가 없는 요구사항: 배치만 있어도 서버 주소를 비워 두고 실행하지 않는다. 문구나 모양만 바꿔도 설계한 이름을 찾고, API가 있는 항목은 지금처럼 소스에서 찾는다
         func without(_ kind:String,_ function:String = "run()",_ name:String = "이름") -> Feature {
             var x = f, p = f.plans[0]; p.endpoint = ""; p.customResponses = []; p.function = function; p.noAPI = NoAPI(reason:"이유",targets:[.init(kind:kind,name:name,change:"바꿉니다.")])
@@ -907,6 +914,7 @@ enum Automation {
             covered[stage,default:[]].insert(phrase)
         }
         let method = "\(apiMethods.joined(separator:", ")) 중 하나", link = #""links":["#, component = #""components":["#, response = #""responses":["#, file = #"{"files":{"#
+        let excluded = Worktree.excluded.joined(separator:", ") + " 폴더의 파일", guarded = "경로에 " + (Worktree.guarded + Worktree.endings).joined(separator:", ") + "가 있으면 확장자와 관계없이 받지", worded = "경로에 " + Worktree.words.joined(separator:", ") + "이 있으면 확장자가 다음 중 하나인 소스 코드만 받습니다: " + Worktree.sources.joined(separator:", ")
         // [단계, 지시문의 구절, 올바른 결과에서 바꿀 부분, 위반한 내용]
         let rows:[(Int,String,String,String)] = [
             (0,"모든 문자열을 채우고","로그인"," "),(0,"질문끼리와","검색 범위는?","정렬 기준은?"),(0,"한 질문의 선택지끼리는 서로 다르게","\"날짜\"","\"이름\""),
@@ -970,7 +978,10 @@ enum Automation {
         check(4,"보조 파일을 만들거나 고치면 받지 않으므로",fails { _ = try stories[4].generatedFiles(none,stage:4,written:made.merging(["tests/helper.py":"value = 2"]) { $1 }) })
         // 두 목록에 있는 폴더와 이름은 하나씩 모두 거부한다. 파일을 직접 고친 결과(written)와 JSON으로 받아서 반영하는 결과(apply)의 기준이 같다.
         let snapshot = try Worktree.snapshot(root); func touched(_ path:String) throws { _ = try Worktree.written(root,since:snapshot,touched:[root.path + "/" + path]) }
+        for path in Worktree.words.map({ "src/\($0)/\($0).py" }) + Worktree.sources.map({ "src/token.\($0)" }) { try touched(path) }
         try touched("src/plain/app.py"); let hidden = root.appendingPathComponent("out/condition.py"); try "x".write(to:hidden,atomically:true,encoding:.utf8)   // .gitignore의 out/
+        for stage in 3...4 { check(stage,"Git이 무시하는 파일",fails { try touched("out/condition.py") }); check(stage,"대소문자는 구분하지 않습니다",fails { try touched("src/Build/App.java") } && fails { try touched("src/Token.JSON") }) }; try fm.removeItem(at:hidden)
+        for (phrase,paths) in [(excluded,Worktree.excluded.map { "src/\($0)/app.py" }),(guarded,(Worktree.guarded + Worktree.endings).map { "src/app\($0).py" } + Worktree.endings.map { "src/app\($0)" }),(worded,Worktree.words.flatMap { ["src/app\($0).json","src/app\($0).odd","src/\($0)/app"] })] {
             for path in paths { for stage in 3...4 { check(stage,phrase,fails { try touched(path) } && fails { try Worktree.apply([path:"x"],root:root) }) } }
         }
         for (stage,name) in [(3,"src/part"),(4,"tests/part")] {

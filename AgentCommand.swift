@@ -41,6 +41,7 @@ struct AgentCommand {
     }
 
     /// 명령 실행을 허용한 작업의 환경 변수를 넣고, 명령마다 Claude Code가 먼저 실행하는 파일을 작업 폴더에 만든 뒤 --settings의 값을 돌려준다.
+    private static func commands(in directory:URL,root:String?,denied:[String],baseURL:String,subscription:Bool,env:inout [String:String]) throws -> String {
         guard let root, let git = Worktree.repository(root), let exe = Bundle.main.executableURL else { throw PaneError("명령을 실행할 작업 공간을 확인할 수 없습니다.") }
         let fm = FileManager.default, attributes = directory.appendingPathComponent("attributes"), shell = directory.appendingPathComponent("shell")
         env["HOME"] = fm.homeDirectoryForCurrentUser.path
@@ -67,17 +68,33 @@ struct AgentCommand {
             // git은 attributes를 읽지 못해도 경고만 하고 내용을 출력하므로, 읽을 수 없으면 명령을 실행하지 않는다.
             + "[ -r \(quoted(attributes.path)) ] || { echo '민감한 파일의 내용을 숨기는 설정을 읽을 수 없어 명령을 실행하지 않았습니다.' >&2; exit 1; }\n").utf8).write(to:shell)
         // 커밋된 민감한 파일의 내용이 `git log -p`와 `git show`로 출력되지 않게 한다.
+        // 뒤의 줄이 우선하므로, 단어가 있는 이름을 모두 숨긴 뒤 소스만 풀고, 항상 막는 이름을 다시 숨긴다. 지금은 없는 파일의 기록에도 적용된다.
+        func hide(_ names:[String]) -> String { names.map { "\($0) -diff\n**/\($0)/** -diff\n" }.joined() }
+        try Data((hide(Worktree.words.map { "*\($0)*" }) + Worktree.sources.map { "*.\($0) !diff\n" }.joined() + hide(Worktree.guarded.map { "*\($0)*" } + Worktree.endings.flatMap { ["*\($0)","*\($0).*"] })).utf8).write(to:attributes)
 
         func hook(_ matcher:String? = nil) -> [[String:Any]] {
             let run:[String:Any] = ["type":"command","command":exe.path,"args":["--orch-hook",directory.path],"timeout":604_800,"onFailure":"block"]
             return [["hooks":[run]].merging(matcher.map { ["matcher":$0] } ?? [:]) { $1 }]
         }
         var settings:[String:Any] = [
+            "hooks":["SessionStart":hook(),"PreToolUse":hook("Bash|Edit|Write|Read|Grep"),"PermissionRequest":hook(),"PostToolUse":hook("Bash|Edit|Write"),"PostToolUseFailure":hook("Bash|Edit|Write")],
+            "permissions":["blockReadsOutsideWorkingDirectories":true,"deny":foreign(denied,root)] as [String:Any],
             // 등록한 명령까지 샌드박스 안에서 실행하는 동안에는 빌드가 작업 공간에 써야 하므로, 밖에서 실행할 때만 작업 공간의 쓰기를 막는다.
             "sandbox":["enabled":true,"failIfUnavailable":true,"autoAllowBashIfSandboxed":false,"allowUnsandboxedCommands":Command.trustedOutside,
                        // blockReadsOutsideWorkingDirectories는 샌드박스 안에서 홈 폴더 전체의 읽기를 막는다. git이 attributes를 읽어야 하므로 그 파일만 연다. 작업 폴더를 열면 rules와 답 파일까지 읽을 수 있다.
+                       "filesystem":["allowRead":[attributes.path],"denyRead":denied.map { "\(root)/\($0)" },"denyWrite":[directory.path,git] + (Command.trustedOutside ? [root] : [])]] as [String:Any]]
         if subscription { settings["showThinkingSummaries"] = true }
+        return try json(settings)
     }
+
+    /// Process는 인자의 한글을 분해해서 전달하므로 경로가 달라지지 않게 ASCII로만 적는다.
+    private static func json(_ value:[String:Any]) throws -> String {
+        String(decoding:try JSONSerialization.data(withJSONObject:value,options:[.sortedKeys,.withoutEscapingSlashes]),as:UTF8.self).utf16.map { $0 < 128 ? String(UnicodeScalar(UInt8($0))) : String(format:"\\u%04x",$0) }.joined()
+    }
+    static func rule(_ pattern:String) -> String { "Read(\(pattern.hasPrefix("**/") ? "" : "/")\(pattern))" }   // `/`로 시작하지 않으면 최상위의 이름이 모든 폴더에 적용된다.
+
+    /// 인자로 전달할 수 없는 한글 경로의 규칙. --settings에서는 `/`의 기준이 작업 폴더가 아니므로 `//`로 시작하는 전체 경로를 적는다.
+    private static func foreign(_ patterns:[String],_ root:String) -> [String] { patterns.filter { !$0.allSatisfy(\.isASCII) }.map { "Read(/\(root)/\($0))" } }
 
     static func make(cli: String, model: String, effort: String, server: String, key: String?, directory: URL, tools: String = "", root: String? = nil, baseURL: String? = nil) throws -> Self {
         func failure(_ text: String) -> NSError {
@@ -122,8 +139,14 @@ struct AgentCommand {
             let restricted = key != nil && (bash || supportsRestricted(bin + "/" + name))
             let official = server.isEmpty || base?.host?.lowercased() == "api.anthropic.com"
             if restricted && !official { env["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] = "1" }
+            let hidden = Worktree.denials(tools.isEmpty ? nil : root,growing:tools.contains("Edit"))
+            // 소스까지 모두 막았으면 이력에 남긴다(noteCommands).
+            if hidden.wide { try Data().write(to:directory.appendingPathComponent("wide")) } else { try? fm.removeItem(at:directory.appendingPathComponent("wide")) }
+            let foreign = foreign(hidden.patterns,root ?? ""), settings = (key == nil ? ["showThinkingSummaries":true] : [:] as [String:Any]).merging(foreign.isEmpty ? [:] : ["permissions":["deny":foreign]]) { $1 }
+            let account:[String] = bash ? ["-p", "--restricted", "--settings", try commands(in:directory,root:root,denied:hidden.patterns,baseURL:baseURL ?? "",subscription:key == nil,env:&env)] : key == nil ? ["-p", "--safe-mode", "--settings", try json(settings)] : ["-p", restricted ? "--restricted" : "--bare"] + (foreign.isEmpty ? [] : ["--settings", try json(settings)])
             let start:[String] = account + ["--setting-sources", "", "--tools", tools]
             let mode:[String] = bash ? ["--permission-mode", "manual", "--allowedTools", "Edit(./**)"] : tools.contains("Edit") ? ["--permission-mode", "acceptEdits"] : []
+            let denied:[String] = tools.isEmpty ? [] : ["--disallowedTools"] + hidden.patterns.filter { $0.allSatisfy(\.isASCII) }.map(rule)
             // 저장소의 .gitattributes가 core.attributesFile보다 우선하므로, 에이전트가 고치면 민감한 파일의 내용을 숨기는 설정이 풀린다.
             args = start + mode + denied + (bash ? ["Edit(**/.gitattributes)", "Bash(git push *)", "Bash(sudo *)"] : [])
                 + ["--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence",
@@ -215,6 +238,7 @@ struct AgentCommand {
         for command in [reading,writing] {
             guard let at = command.arguments.firstIndex(of:"--disallowedTools") else { preconditionFailure("deny rules") }
             let rules = Array(command.arguments[(at+1)...].prefix { !$0.hasPrefix("--") })
+            precondition(rules == reads && rules.contains("Read(**/*apikey*)") && rules.contains("Read(**/*.env*)") && rules.contains("Read(**/*id_rsa*)"))
         }
         precondition(!subscription.arguments.contains("--disallowedTools"))
         precondition([subscription,reading,writing].allSatisfy { $0.environment[betas] == nil })
@@ -241,6 +265,7 @@ struct AgentCommand {
         try Command.check()
         print("Agent command checks passed")
     }
+    static let editing = "Read,Grep,Glob,Edit,Write,TaskCreate,TaskUpdate", reads = Worktree.sensitive.flatMap { ["Read(**/*\($0)*)","Read(**/*\($0)*/**)"] }   // 작업 폴더를 넘기지 않으면 넓은 패턴을 쓴다.
     static let common = ["--strict-mcp-config","--disable-slash-commands","--no-session-persistence","--model","opus","--effort","high","--output-format","stream-json","--verbose","--include-partial-messages"]
     /// Bash가 없는 작업의 옵션과 환경은 명령 실행을 추가하기 전과 완전히 같다.
     static func same(_ dir:URL,key:String,restricted:Bool) throws {
@@ -286,10 +311,21 @@ struct AgentCommand {
         // 두 계정의 옵션과 환경
         let hook = ["type":"command","command":Bundle.main.executableURL!.path,"args":["--orch-hook",dir.path],"timeout":604800,"onFailure":"block"] as [String:Any]
         let repository = realpath(root + "/.git",nil).map { value in defer { free(value) }; return String(cString:value) }!
+        // 이름이 막히는 파일이 상한을 넘으면 넓은 패턴으로 돌아가고, 앱이 이력에 남길 표시를 만든다.
+        let odd = URL(fileURLWithPath:root).appendingPathComponent("token.odd"), many = URL(fileURLWithPath:root).appendingPathComponent("many"), mark = dir.appendingPathComponent("wide"); try Data("x".utf8).write(to:odd); try fm.createDirectory(at:many,withIntermediateDirectories:false)
+        for n in 0...Worktree.denialLimit { try Data().write(to:many.appendingPathComponent("token\(n)")) }
+        let broad = try make(nil,root); precondition(reads.allSatisfy(broad.arguments.contains) && fm.fileExists(atPath:mark.path)); var story = Feature.samples[0]; story.noteCommands(3,in:dir); precondition(story.history.last == "구현 · " + Worktree.wideNotice)
+        try fm.removeItem(at:many)
+        let denied = Worktree.denials(root).patterns; precondition(denied.contains("token.odd"))
         for (secret,server) in [(nil,""),(key,""),(key,"http://127.0.0.1:8888/v1/models")] {
             let command = try make(secret,root,server:server)
+            precondition(!fm.fileExists(atPath:mark.path)); guard let settings = AnalysisJob.object(command.arguments[3]) else { preconditionFailure("settings") }
+            let options:[String] = ["-p","--restricted","--settings",command.arguments[3],"--setting-sources","","--tools",tools,"--permission-mode","manual","--allowedTools","Edit(./**)","--disallowedTools"] + denied.map(AgentCommand.rule)
             precondition(command.arguments == options + ["Edit(**/.gitattributes)","Bash(git push *)","Bash(sudo *)"] + common,"\(command.arguments)")
             func entry(_ matcher:String?) -> [[String:Any]] { [matcher.map { ["matcher":$0,"hooks":[hook]] } ?? ["hooks":[hook]]] }
+            var expected:[String:Any] = ["hooks":["SessionStart":entry(nil),"PreToolUse":entry("Bash|Edit|Write|Read|Grep"),"PermissionRequest":entry(nil),"PostToolUse":entry("Bash|Edit|Write"),"PostToolUseFailure":entry("Bash|Edit|Write")],
+                "permissions":["blockReadsOutsideWorkingDirectories":true,"deny":[String]()] as [String:Any]]
+            let files:[String:[String]] = ["allowRead":[dir.path + "/attributes"],"denyRead":denied.map { root + "/" + $0 },"denyWrite":[dir.path,repository,root]]
             expected["sandbox"] = ["enabled":true,"failIfUnavailable":true,"autoAllowBashIfSandboxed":false,"allowUnsandboxedCommands":true,
                 "filesystem":files] as [String:Any]
             if secret == nil { expected["showThinkingSummaries"] = true }
