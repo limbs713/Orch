@@ -1000,6 +1000,7 @@ struct RepositoryTab: View {
     }
 }
 
+#if REPOSITORY_CHECK || REVIEW_CHECK || TICKET_CHECK
 import Network
 
 /// 검사가 실패하면 비정상 종료 보고서를 남기지 않고 임시 폴더를 지운 뒤 끝낸다.

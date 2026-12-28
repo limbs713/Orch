@@ -77,6 +77,7 @@ struct NewFeature: View {
                 }
                 if !message.isEmpty { Text(message).foregroundStyle(.red).fixedSize(horizontal:false,vertical:true) }
                 else if challenge != nil { EmptyView() }
+                else if imported.source == nil { Text("ego lite에 로그인한 계정으로 티켓을 읽습니다. ego lite는 Chrome과 로그인을 따로 저장하므로 사이트마다 처음 한 번은 로그인해야 합니다.").foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true) }
                 else { Text("티켓에서 가져온 제목과 내용을 확인하세요. 여기서 수정해도 원본은 바뀌지 않습니다.").foregroundStyle(.secondary) }
             }
             if !fromTicket || imported.source != nil {
