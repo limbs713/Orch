@@ -214,6 +214,9 @@ extension Feature {
         if managed { invalidate(after:step) }
         history.append("\(stages[step]) · \(updated.name) 수정")
     }
+    /// 요구사항을 편집하는 창에서 저장할 수 없는 이유. opened는 창을 열 때의 drafted이다. 창을 연 동안 분석이 끝나 요구사항이 바뀌었으면, 예전 목록으로 저장할 때 새 요구사항이 알리지 않고 사라진다.
+    func draftBlock(since opened:[Requirement]?) -> String? {
+    }
         snapshot("요구사항 직접 수정 전"); invalidate(after:0); designLevel = 0
         // A pending proposal addresses requirements by number, which this edit can shift.
         if adding != nil { dropRequest() }

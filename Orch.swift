@@ -434,6 +434,7 @@ struct Workspace: View {
                 }
             } else if modal == "요구사항 변경 검토" { amendmentReview
             } else if modal == "요구사항 작성" {
+                DraftReview(feature:f,running:runningBlock) { saveDraft($0,opened:$1) }
             } else { sheet }
             }.buttonStyle(OrchButton())
         }
@@ -678,6 +679,11 @@ struct Workspace: View {
         if !f.reviewing { return "그동안 완료되어 의견을 반영할 수 없습니다." }
         if f.workPath.map(Worktree.missing) == true { return "작업 폴더를 찾을 수 없어 의견을 반영할 수 없습니다." }
         return tasks[f.workID] != nil || jobs[f.workID] != nil ? "실행 중인 작업이 끝난 뒤 의견을 반영할 수 있습니다." : nil
+    }
+    /// 편집한 요구사항을 저장한다. 창을 연 동안 작업이 시작되었거나 요구사항이 바뀌었으면 저장하지 않는다. opened는 창을 열 때의 drafted이다.
+    func saveDraft(_ rows:[Requirement],opened:[Requirement]?) {
+        guard runningBlock == nil, f.draftBlock(since:opened) == nil else { return }
+        save(); syncDocuments(index); tab = 1; modal = ""
     }
     var runningBlock: String? {
         tasks[f.workID] != nil || jobs[f.workID] != nil ? "이 \(f.unit)의 작업이 실행 중입니다. 작업이 끝난 뒤에 적용할 수 있습니다." : nil

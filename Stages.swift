@@ -250,12 +250,20 @@ private struct ResultEntry: View {
 struct DraftReview: View {
     @Environment(\.dismiss) private var dismiss
     let feature: Feature
+    /// 작업이 실행 중이어서 저장할 수 없는 이유
+    let running: String?
+    /// 고친 목록과 창을 열 때의 목록을 넘긴다.
+    let submit: ([Requirement],[Requirement]?) -> Void
     @State private var rows: [Requirement]
+    @State private var opened: [Requirement]?
     @State private var name = ""
     @State private var detail = ""
     @State private var setup = ""
     @State private var action = ""
     @State private var check = ""
+    init(feature:Feature,running:String?,submit:@escaping ([Requirement],[Requirement]?)->Void) {
+        self.feature = feature; self.running = running; self.submit = submit
+        _rows = State(initialValue:feature.drafted ?? []); _opened = State(initialValue:feature.drafted)
     }
     var body: some View {
         VStack(alignment:.leading,spacing:12) {
@@ -287,11 +295,13 @@ struct DraftReview: View {
                     }
                 }
             }.frame(height:390)
+            let kept = feature.keepsSpunOff(rows), blocked = running ?? feature.draftBlock(since:opened)
             if !kept {
                 let spun = feature.allRequirements.indices.filter { feature.spunOff?.contains(feature.requirementID(at:$0)) == true }.map { "\(feature.requirementID(at:$0)) · \(feature.allRequirements[$0].name)" }
                 Text("별도 \(feature.unit)로 분리한 요구사항(\(spun.joined(separator:", ")))은 위치와 이름을 그대로 두어야 합니다.").foregroundStyle(.red)
             }
             if let blocked { Text(blocked).foregroundStyle(amber).fixedSize(horizontal:false,vertical:true) }
+            HStack { Text("요구사항 \(rows.count)개"); Spacer(); Button("취소") { dismiss() }.buttonStyle(OrchButton()); Button("목록 저장") { submit(rows,opened) }.buttonStyle(OrchButton(.primary)).disabled(blocked != nil || rows.isEmpty || !kept || ![name,detail,setup,action,check].allSatisfy(\.isEmpty)) }
         }.padding(24).frame(width:800)
     }
 }

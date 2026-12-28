@@ -590,6 +590,9 @@ extension Workspace {
                 Button { focus(i); selected = 0; tab = 1 } label: { Label("빠져 있던 원문에서 요구사항 \(f.addedNames.count)개를 더했습니다: \(f.addedNames.joined(separator:", "))  ›",systemImage:"plus.circle").multilineTextAlignment(.leading).lineSpacing(3).contentShape(Rectangle()) }
                     .buttonStyle(.plain).foregroundStyle(green).accessibilityLabel("\(f.title)에 더한 요구사항 \(f.addedNames.count)개 보기")
             }
+            if !working, story.stuck(f,in:items) {
+                Text("검토할 요구사항 변경이 있어 빠진 내용을 더할 수 없습니다. 요구사항을 승인한 뒤 변경을 검토해 주세요.").foregroundStyle(amber).lineSpacing(3).fixedSize(horizontal:false,vertical:true)
+            }
             if f.step == 0, !working, let error = f.amendmentError { Text(verbatim:error).foregroundStyle(.red).lineSpacing(3).fixedSize(horizontal:false,vertical:true).textSelection(.enabled) }
             if story.dropped(f) {
                 let busy = removable([i]) == nil

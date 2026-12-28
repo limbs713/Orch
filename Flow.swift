@@ -273,11 +273,13 @@ struct Amendment: Codable {
 struct HeldAnswer: Codable {
     let question, answer, reference: String
 }
+struct Scenario: Codable, Equatable {
     let setup, action, check: String
     init(_ setup:String, _ action:String, _ check:String) {
         self.setup = setup; self.action = action; self.check = check
     }
 }
+struct Requirement: Codable, Equatable {
     let name, detail: String
     let cases: [Scenario]
     var references: [String]
