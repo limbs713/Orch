@@ -2731,6 +2731,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         // Agent 화면은 태스크와 태스크를 나누는 스토리를 같은 함수로 읽는다. 나누는 스토리의 id는 items에 없다.
         var plain = Feature.samples[2]; plain.workID = UUID(); let own = Self.story(), board = screen(changed + [plain],stories:[own])
         let task = board.agentInfo(u,1), split = board.agentInfo(own.id,0), usual = board.agentInfo(plain.workID!,0)
+        precondition(task.name == "희망 도서 › frontend" && task.title == "API·아키텍처 · ‘요구 0’ 요구사항의 API와 구조를 설계하고 있습니다" && task.work.map(\.id) == ["FR-01-01"] && task.work.map(\.name) == ["요구 0"])
         precondition(split.name == own.title && split.title == "태스크 나누기" && split.work.isEmpty && usual.name == plain.title && usual.title == plain.agentWork(0).title)
         var filling = AnalysisJob(agent:agent); filling.supplement = Supplement(lines:["줄"],round:1,draft:SplitResult(split:StorySplit(summary:"",skipped:[],excluded:[]),pieces:[],droppedQuotes:0,droppedUses:0))
         precondition(Workspace(jobs:[own.id:filling],items:changed,stories:[own],unread:[],vaultLink:nil,folders:[:]).agentInfo(own.id,0).title == "빠진 내용 배정")

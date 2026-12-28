@@ -118,6 +118,7 @@ struct FeatureDocuments {
         [설계서](../\(lldName)) · [API 명세](../\(apiName))
 
         ## TC 그룹핑 기준 (P0 / P1 / P2)
+        - P0: 각 요구사항의 기본 동작입니다. 실패하면 병합을 중단합니다.
         - P1: 오류, 경계값, 권한, 옵션을 확인합니다.
         - P2: 자동화가 어려워 수동으로 확인합니다.
 
@@ -238,8 +239,10 @@ struct FeatureDocuments {
         \(cell(f.unitEvidence ?? "아직 단위 테스트 결과가 없습니다."))
 
         ## 6. 트랜잭션·동시성
+        \(section(2, table("요구사항|충돌 방지 대책", plans.map { [$0.name, $0.mitigation] })))
 
         ## 7. 데이터 모델
+        \(section(1, table("요구사항|데이터 모델·제약", plans.map { [$0.name, known($0,$0.model)] })))
 
         ## 8. 외부 의존성
         \(section(1, external))

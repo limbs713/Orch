@@ -10,6 +10,7 @@ extension Workspace {
             if all.count - active.count > spun.count {
                     .foregroundStyle(amber)
             }
+            if !spun.isEmpty { Label("요구사항 \(spun.count)개는 별도 \(f.unit)로 분리하여 진행 중입니다. 사이드바에서 확인할 수 있습니다.",systemImage:"arrow.triangle.branch").foregroundStyle(green) }
         }
         switch page {
         case 0: overview

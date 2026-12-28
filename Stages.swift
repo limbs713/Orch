@@ -273,6 +273,7 @@ struct DraftReview: View {
     var body: some View {
         VStack(alignment:.leading,spacing:12) {
             Text("요구사항과 사용자 시나리오 작성").font(.title2.bold())
+            Text("원문에서 문장을 선택한 뒤 요구사항과 확인 방법을 직접 정리하세요.")
             HStack(alignment:.top,spacing:20) {
                 ScrollView {
                     LazyVStack(alignment:.leading,spacing:10) {
@@ -285,6 +286,7 @@ struct DraftReview: View {
                     }
                 }.frame(width:330)
                 VStack(alignment:.leading,spacing:10) {
+                    OrchInput(hint:"요구사항 이름",text:$name)
                     OrchInput(hint:"요구사항",text:$detail,axis:.vertical,lineLimit:2...4)
                     OrchInput(hint:"시작 조건",text:$setup)
                     OrchInput(hint:"사용자 행동",text:$action)

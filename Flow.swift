@@ -411,6 +411,7 @@ extension Feature {
         let ids = activeIndices.map { requirementID(at:$0) }
         guard let name = activeRequirements.first?.name else { return (stages[stage],[]) }
         let doing = [1:"API와 구조를 설계하고",2:"처리 순서를 작성하고",3:"코드를 작성하고"][stage] ?? "테스트를 작성하고"
+        return ("\(stages[stage]) · " + (ids.count > 1 ? "요구사항 \(ids.count)개" : "‘\(name)’ 요구사항") + "의 \(doing) 있습니다",ids)
     }
     func relatedIDs(for question:String) -> [String] {
         guard let decision = reviewDecisions.first(where:{ $0.question == question }) else { return [] }
@@ -537,6 +538,7 @@ extension Feature {
         let questions = links.added.flatMap { $0.decisions ?? [] }
         guard Set(questions.map(\.question)).count == questions.count,
               questions.allSatisfy({ present($0.question) && (2...4).contains($0.choices.count) && Set($0.choices).count == $0.choices.count && $0.choices.allSatisfy(present) }) else {
+            throw Invalid(errorDescription:"추가된 요구사항의 결정할 사항 형식이 맞지 않습니다. 다시 요청해 주세요.")
         }
         let holds = pendingHolds, resolved = links.resolved ?? []
         guard Set(resolved.map(\.question)).count == resolved.count,
@@ -705,6 +707,7 @@ class MemoryDefaults: UserDefaults {
         f.decide("정렬 기준은?",hold:true)
         assert(f.activeRequirements.isEmpty && f.waiting && f.requirements.count == 1)
         // [6] nothing left to design: approval is blocked
+        assert(f.blocker == "진행할 요구사항이 없습니다. 결정할 사항에서 답을 정하거나 보류를 해제해 주세요.")
         f.advance(); assert(f.step == 0)
         assert(f.holdReasons(for:"FR-01-01") == ["정렬 기준은?"] && !f.hasUnmappedHold)
         var shared = f
@@ -724,8 +727,12 @@ class MemoryDefaults: UserDefaults {
         // 에이전트가 맡은 일의 제목: 단계마다 하는 일을 문장으로 알리고, 보류한 요구사항은 뺀다.
         assert(draft.feature(project:"테스트",number:1,gates:[true,true,true])!.agentWork(0) == ("요구사항 · 새 스토리를 분석하고 있습니다",[]) && f.agentWork(0) == ("요구사항 · 기존 내용을 다시 분석하고 있습니다",[]))
         f.advance(); assert(f.step == 1)
+        assert(f.agentWork(0) == ("요구사항 · 추가 요청을 분석하고 있습니다",[]) && f.agentWork(1) == ("API·아키텍처 · ‘검색’ 요구사항의 API와 구조를 설계하고 있습니다",["FR-01-01"]))
         do {
             var g = f; g.drafted = ["검색","정렬","필터"].map { Requirement($0,"",references:[],f.requirements[0].cases[0]) }
+            assert(g.agentWork(3) == ("구현 · 요구사항 3개의 코드를 작성하고 있습니다",["FR-01-01","FR-02-01","FR-03-01"]))
+            assert(g.agentWork(2).title == "상세 설계 · 요구사항 3개의 처리 순서를 작성하고 있습니다" && g.agentWork(4).title == "단위 테스트 · 요구사항 3개의 테스트를 작성하고 있습니다")
+            g.spunOff = ["FR-01-01"]; assert(g.agentWork(3) == ("구현 · 요구사항 2개의 코드를 작성하고 있습니다",["FR-02-01","FR-03-01"]))
             g.spunOff = ["FR-01-01","FR-02-01","FR-03-01"]; assert(g.agentWork(3) == ("구현",[]))
         }
         let two = #"{"summary":"검색 기능","requirements":[{"name":"검색","detail":"검색어를 입력합니다.","references":["검색합니다."],"cases":[{"setup":"로그인","action":"검색","check":"결과 표시"}]},{"name":"정렬","detail":"결과를 정렬합니다.","references":["2초 안에 표시합니다."],"cases":[{"setup":"결과","action":"정렬","check":"순서"}]}],"nonfunctional":[],"decisions":[{"question":"정렬 기준은?","choices":["이름","날짜"],"requirementIDs":["FR-02-01"]},{"question":"정렬 방향은?","choices":["오름차순","내림차순"],"requirementIDs":["FR-02-01"]}]}"#
