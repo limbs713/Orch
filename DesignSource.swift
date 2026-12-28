@@ -331,6 +331,7 @@ extension Workspace {
     /// 디자인 근거를 찾을 수 없는 이유. 스토리를 나누는 동안 찾으면, 나눈 결과를 실행 중인 태스크에 합치지 못한다.
     func designBlock(_ f:Feature) -> String? {
         if locked { return "저장되지 않는 상태여서 찾을 수 없습니다." }
+        if busy(f) { return "이 \(f.unit)의 작업이 끝나면 찾을 수 있습니다." }
         return f.part.map { tasks[$0.story] != nil || jobs[$0.story] != nil } == true ? "스토리를 나누는 작업이 끝나면 찾을 수 있습니다." : nil
     }
     /// 분석을 다시 하지 않고 이미 정리한 요구사항에 화면만 연결한다. 연결, 이력, 사용량 말고는 바꾸지 않으므로 어느 단계에서나 할 수 있다. 이어받지 않으므로 pendingJob에 저장하지 않는다.

@@ -141,6 +141,7 @@ extension Workspace {
         guard !locked, stage < 7 else { return }
         let id = group ?? items[i].workID ?? UUID(); if group == nil { items[i].workID = id }
         guard tasks[id] == nil else { return }
+        designNotices[items[i].workID ?? id] = nil   // 결과는 태스크에 하나만 있다.
         if resume == nil, items.hold(id,stage:stage) { save(); return }
         items[id].lastStage = stage; items[id].analysisDate = Date()
         guard let agent = resume?.agent ?? Analyst.current(stage) else {
