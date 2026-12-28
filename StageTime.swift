@@ -57,6 +57,7 @@ extension Workspace {
         let ended = StageClock.shared.tick(running:Set(jobs.values.map(\.id)),asking:Set(requests.keys),now:now)
         let post = !notifier.on.contains(.problem) ? [] : jobs.compactMap { id,job -> Notice? in
             guard !waiting.contains(id), let i = items.place(id), viewing != id, viewing != items[i].workID else { return nil }
+            return StageClock.shared.notice(job,work(i,id),goal:goal,now:now)   // 기능의 작업이면 그 기능으로 알린다.
         }
         if !post.isEmpty || !ended.isEmpty { notifier.apply((post,ended)) }
     }

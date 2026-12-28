@@ -2778,6 +2778,8 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
             let first = list.items[0].waits; list.checkNotices(); precondition(list.items[0].waits == first); list.openAsking(row.notice); precondition(!list.showAgents && list.index == 0 && list.activeGroup == g[2] && list.selected == 1)
             let job = AnalysisJob(agent:agent,stage:1), record = Command.Record(n:1,id:"t",command:"npm test",reason:nil,cwd:"/"), asked = Workspace(jobs:[g[1]:job],requests:[job.id:[record]],items:told,stories:[s],unread:[],vaultLink:nil,folders:[:]).askingRows.first { $0.notice.kind == .command }
             precondition(asked?.notice.story == g[1] && asked?.since == record.asked)
+            // 목표 시간을 넘은 알림도 기능을 가리킨다.
+            var clock = StageClock(); precondition(clock.notice(job,list.work(0,g[1]),goal:30,now:job.started.addingTimeInterval(9_000))?.story == g[1])
         }
         precondition(agentGroups(told,[s],busy:[g[0],g[1]],waiting:[g[1]],viewing:0)[0].cards == [g[0]] && live(told,[s]).cardName(g[0],1) == "backend · 조회" && told[0].title == "backend")
         // 두 기능이 번갈아 끝나도 서로의 결과를 지우지 않는다. 상대 태스크는 세 API가 모두 승인되어야 설계를 시작한다.
