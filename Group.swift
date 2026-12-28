@@ -134,6 +134,7 @@ extension Feature {
         }
         self = next; return true
     }
+    /// 다시 나눈 뒤 설계하는 기능이 있으면 통합 테스트와 시스템 테스트를 다시 만들게 한다. 빈 목록은 invalidate처럼 다시 만들어야 한다는 뜻이다.
     private mutating func outdateTests() { for stage in 5...6 { if testFiles?[stage] != nil { testFiles?[stage] = [] }; stageNotes?[stage] = nil } }
     /// 기능마다 따로 진행하는 중인지. 예전 태스크와 이미 합친 태스크는 아니다.
     var grouped: Bool { groups?.isEmpty == false && merged != true }
@@ -170,6 +171,7 @@ extension Feature {
         f.edits = joined(edits,slice.edits) { base.owns(own,index:$0) }
         f.results = joined(results,slice.results) { base.owns(own,test:$0) }; f.observations = joined(observations,slice.observations) { base.owns(own,test:$0) }; f.retries = joined(retries,slice.retries) { base.owns(own,test:$0) }
         let known = history.count; f.history = history + slice.history.dropFirst(known).map { "‘\(group.name)’ · " + $0 }
+        self = f; if slice.step < 3 { outdateTests() }; settleGroups()
     }
     /// 작업 폴더와 브랜치, 문서를 가진 태스크의 id
     var home: UUID? { taskID ?? workID }
@@ -222,6 +224,7 @@ extension Feature {
             let ids = own.map { requirementID(at:$0) }.joined(separator:", ")
             f.reopenDesign("요구사항 변경 · \(ids)",note:"\(ids)의 요구사항이 변경되었습니다. 해당 항목만 다시 설계하고 나머지 항목의 API는 그대로 유지하세요.")
             f.analysisError = nil; for i in own { f.edits?[i] = nil }   // 실패한 기능도 다시 시작한다.
+            absorb(f,group.id)
         }
     }
     /// 다시 설계해야 하는 기능. 요구사항이 바뀌어 돌아온 기능의 설계를 시작할 때 쓴다.
@@ -521,6 +524,12 @@ enum GroupCheck {
         // 설계로 돌아가도 다른 기능의 설계는 그대로이고, 통합 테스트와 시스템 테스트는 다시 만든다.
         var design = f; let redesigned = design.returnGroups([g[1]],to:1,cause:"설계 결함",note:"고쳐 주세요.")
         precondition(redesigned && design.groups?.map(\.step) == [5,1,6] && design.slice(g[1])!.designLevel == 1 && design.slice(g[1])!.gates[1] && design.slice(g[0])!.plans.map(\.endpoint) == [f.plans[0].endpoint,f.plans[2].endpoint] && design.testFiles == [5:[],6:[]])
+        // 다시 나눈 뒤 새 기능을 더하면, 설계를 시작할 때 통합 테스트와 시스템 테스트를 다시 만들게 한다.
+        var wider = f; wider.amendments = ["원문"]; wider.proposal = Amendment(added:[Requirement("새 요구","내용",references:["원문"],Scenario("a","b","c"))],decisions:[],modified:[:]); _ = wider.applyAmendment(number:9)
+        precondition(wider.groups?.map(\.step) == [5,5,6,nil] && wider.testFiles?[5] == ["orch.postman_collection.json"]); let added = wider.groups!.last!.id, started = wider.approveGroups(); precondition(started == [added])
+        var fresh = wider.slice(added)!; try fresh.acceptDesign(GroupCheck.design(["FR-05-01"],"id"),stage:1); wider.absorb(fresh,added); precondition(wider.testFiles == [5:[],6:[]])
+        fresh = wider.slice(added)!; fresh.advance(); try fresh.acceptDesign(GroupCheck.detail(["FR-05-01"]),stage:2); fresh.advance(); build(&fresh,"새"); wider.absorb(fresh,added)
+        precondition(wider.merged == true && wider.step == 5 && wider.testFiles?[5] == [] && wider.testFiles?[6] == [] && wider.testFiles?[4]?.contains("src/새.test.ts") == true && wider.plans.count == 5,"\(wider.step) \(wider.testFiles ?? [:])")
         // 나눌 수 없으면 아무것도 바꾸지 않는다.
         try refuses(f,[]); try refuses(f,[g[0],UUID()]); try refuses(f,[g[0]],0); try refuses(f,[g[0]],5)
         var odd = f; odd.groups?[1].ids = []; try refuses(odd,[g[0]]); odd = f; odd.completedTasks = [0]; try refuses(odd,[g[0]]); odd = f; odd.groups?[0].state = nil; try refuses(odd,[g[0]])

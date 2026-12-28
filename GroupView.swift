@@ -144,6 +144,14 @@ enum GroupViewCheck {
         var returned = f; returned.groups![1].state!.testError = nil; let fourth = returned.slice(g[1])!
         precondition(NoticeStory(fourth,busy:false)!.todo.map(\.title) == ["단위 테스트를 생성해 주세요"] && NoticeStory(fourth,busy:false,waiting:true)!.todo.isEmpty)
         precondition(w.buildBlock(0,g[1]) == nil && w.buildBlock(0,g[2]) == "‘등록’ 기능이 단위 테스트를 통과하면 실행할 수 있습니다." && w.unitAction(0,g[2]) == nil && before.buildBlock(0,old.groups![1].id) == nil)
+        precondition(f.slice(g[0])!.status == "다른 기능 대기" && f.slice(g[1])!.status == "확인 필요" && task([]).status == "생성 대기")
+        // 요구사항 추가를 분석하는 동안 끝난 구현은 분석이 끝난 뒤에 한 번만 넘어간다. 사용자가 확인할 것이 있거나 단위 테스트 단계이면 넘어가지 않는다.
+        var built = task([3,2,2]); let own = built.groups![0].id; built.edits = [0:Feature.samples[1].plans[0]]; built.groups![0].work = GroupWork(); built.groups![0].state!.completedTasks = [0]; built.groups![0].state!.implementationNote = "a.ts"
+        let analyzing = live([built],tasks:[built.workID!]); analyzing.startBuild(0); precondition(analyzing.items[0].groups?.map(\.step) == [3,2,2])
+        let ended = live([built]); ended.startBuild(0); let count = ended.items[0].history.count; precondition(ended.items[0].groups?.map(\.step) == [4,2,2] && ended.items[0].builder == own && count > built.history.count,"\(ended.items[0].history)")
+        for test in ended.items[0].slice(own)!.checks(4) { ended.items[own].record(test.id,passed:true,note:"확인") }; ended.items[own].unitEvidence = "근거"; ended.items[own].qualityConfirmed = true
+        let recorded = ended.items[0].history.count; for _ in 0..<3 { ended.startBuild(0) }; precondition(ended.items[own].step == 4 && ended.items[own].blocker == nil && ended.items[0].history.count == recorded)
+        var checking = built; checking.groups![0].state!.commandChanges = [3:["old.test.ts"]]; let confirming = live([checking]); confirming.startBuild(0); precondition(confirming.items[0].groups?.map(\.step) == [3,2,2] && confirming.items[0].history == checking.history)
         // 실패한 채로 잠금을 가진 기능만 멈춘 것으로 본다.
         precondition(w.stuckBuild(0)?.workID == g[1] && w.groupState(0) == .attention && live([f],tasks:[g[1]]).stuckBuild(0) == nil)
         w.focus(0,group:g[0]); precondition(w.selected == 4 && w.f.passedUnit); w.focus(0,group:g[1]); precondition(w.selected == 4 && !w.f.passedUnit); w.focus(1); precondition(w.selected == 5)

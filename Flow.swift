@@ -139,6 +139,7 @@ struct Feature: Codable {
         return step == 7 ? .review : .waiting
     }
     var status: String {
+        if passedUnit { return "다른 기능 대기" }
         if managed && (4...6).contains(step) {
             if step == 5 && !awaitedAPIs.isEmpty { return "API 미정" }
             if failed { return "테스트 실패" }

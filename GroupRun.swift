@@ -52,8 +52,12 @@ extension [Feature] {
 }
 extension Workspace {
     /// nextBuild를 시작한다. 2초마다 모든 태스크에서 부르므로 시작할 것이 없으면 아무것도 바꾸지 않는다.
+    /// 잠금을 가진 기능이 설계를 고쳤거나 테스트에서 구현으로 돌아왔으면 그 기능을 다시 시작한다. 요구사항 추가를 분석하는 동안 구현이 끝나서 넘어가지 못했으면 분석이 끝난 뒤에 넘어간다.
     func startBuild(_ i:Int) {
         guard Feature.mergeStep > 3, !locked, items.indices.contains(i), items[i].grouped, items[i].proposal == nil, tasks[items[i].workID] == nil else { return }
+        guard let id = items[i].builder ?? items[i].nextBuild, tasks[id] == nil, jobs[id] == nil else { return }
+        if items[i].builder == id, let f = items[i].slice(id), f.continues, f.analysisError == nil { advance(i,group:id); return }
+        guard items[i].awaitsBuild(id) else { return }
         startAnalysis(i,group:id)
     }
     /// 기능을 태스크로 합친 뒤에 할 일

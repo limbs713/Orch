@@ -73,6 +73,7 @@ extension Workspace {
             if f.failed && f.step >= 4 { Button("원인 분류") { cause = 0; show("실패 원인") }.buttonStyle(OrchButton()) }
             if f.step >= 3 || notice != nil { Button("프로젝트 설정") { settingsProject = f.project; show("프로젝트 설정") }.buttonStyle(OrchButton()) }
             if Analyst.current(f.step) == nil { Button("에이전트 설정") { show("설정") }.buttonStyle(OrchButton(.primary)) }
+            else { Button(f.step == 0 ? "분석 시작" : "실행") { change { $0.repairCount = 0 }; items[index].absorbRequest(); startAnalysis(index) }.buttonStyle(OrchButton(.primary)) }
         }
     }
     /// 실패 안내. 고친 파일을 되돌린 결과는 다음 줄에 자르지 않고 보여 주고, 원인은 길면 줄이고 도움말에 전체를 넣는다.
