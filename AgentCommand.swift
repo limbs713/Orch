@@ -368,12 +368,15 @@ struct AgentCommand {
 
         // attributes: 커밋된 민감한 파일의 내용은 나오지 않고 다른 파일의 내용은 나온다. 대조군에서는 모두 나온다.
         let remote = base.appendingPathComponent("remote.git").path
+        for (file,text) in ["secret.txt":"MARK-A","Secret2.txt":"MARK-B","conf/.env.local":"MARK-C","secrets/x.txt":"MARK-D","server.key.go":"MARK-E","plain.txt":"MARK-PLAIN","TokenService.java":"MARK-SOURCE","secrets/loader.go":"MARK-LOADER","conf/secrets/db.yml":"MARK-F","conf/token/deep/a.dat":"MARK-G","conf/.env.d/a.go":"MARK-H","conf/a.p8":"MARK-I","conf/prod.secrets.exs":"MARK-J","conf/prod.decrypt.private.php":"MARK-K","conf/token/deep/ok.go":"MARK-OK","a.p8n":"MARK-P8N"] {
             let url = URL(fileURLWithPath:root).appendingPathComponent(file)
             try fm.createDirectory(at:url.deletingLastPathComponent(),withIntermediateDirectories:true); try Data((text + "\n").utf8).write(to:url)
         }
         try git("add","-A"); try git("commit","-qm","x"); try git("init","-q","--bare",remote); try git("remote","add","origin",remote)
         for command in ["git log -p","git show"] {
             let open = try run("/bin/zsh",["-f","-c",command]).text, closed = try run("/bin/zsh",["-f","-c",". \"$0\"; " + command,shell]).text
+            precondition(["MARK-A","MARK-B","MARK-C","MARK-D","MARK-E","MARK-F","MARK-G","MARK-H","MARK-I","MARK-J","MARK-K","MARK-OK","MARK-P8N","MARK-PLAIN","MARK-SOURCE","MARK-LOADER"].allSatisfy(open.contains),open)
+            precondition(["MARK-PLAIN","MARK-SOURCE","MARK-LOADER","MARK-OK","MARK-P8N"].allSatisfy(closed.contains) && closed.contains("secret.txt") && !["MARK-A","MARK-B","MARK-C","MARK-D","MARK-E","MARK-F","MARK-G","MARK-H","MARK-I","MARK-J","MARK-K"].contains(where:closed.contains),closed)
         }
         for option in ["--text","--binary","-a","-pa"] {   // 그래서 조회로 인정하지 않는다.
             let text = try run("/bin/zsh",["-f","-c",". \"$0\"; git log -p " + option,shell]).text; precondition(text.contains(option.hasPrefix("--b") ? "GIT binary patch" : "MARK-A"),option)

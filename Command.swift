@@ -853,6 +853,7 @@ extension Command {
 
         // 소스 파일 하나는 이름에 단어가 있어도 조회로 인정하고, 여러 경로나 pathspec 문법이 있으면 묻는다.
         table(.run(sandboxed:true,by:.query),["git show HEAD:src/TokenService.java","git log -p -- token/service.go","git diff HEAD~1 -- src/password_reset.go"])
+        table(.ask(always:false),["git show HEAD:token.json","git show HEAD:.env.ts","git show HEAD:server.key.go","git show HEAD:config/prod.secrets.exs","git show HEAD:config/prod.decrypt.private.php","git show HEAD:token","git log -p -- secrets","git diff HEAD:token.json..HEAD:a.go","git show ':(glob)token.go'","git show 'HEAD:token.json,a.go'","git show :token.json:a.go"])
         // 작업 중에 생긴 파일은 Read와 Grep의 hook이 막는다. 링크는 가리키는 파일도 본다. 기록은 남기지 않고, 판정하지 못하면 오류로 끝난다.
         do {
             let place = try job(), before = (try files(in:place).count,changes(in:place).count)
@@ -863,6 +864,7 @@ extension Command {
             }
             try fm.createDirectory(atPath:root + "/token",withIntermediateDirectories:true); try Data("x".utf8).write(to:URL(fileURLWithPath:root + "/late_token.odd")); try fm.createSymbolicLink(atPath:root + "/late.go",withDestinationPath:"late_token.odd")
             for tool in ["Read","Grep"] {
+                for path in ["late_token.odd",root + "/late_token.odd","sub/../late_token.odd",root + "/late.go",root + "/none/TOKEN","api.token","config/secrets.exs","prod.decrypt.private.php"] { let denied = try read(path,tool); expect(denied,"\(tool) \(path)") }
                 for path in ["TokenService.java",root + "/token/service.go","a.txt"] { let denied = try read(path,tool); expect(!denied,"\(tool) \(path)") }
             }
             let folder = try read("token","Grep"), whole = try read(nil,"Grep"); expect(!folder && !whole,"폴더의 검색")

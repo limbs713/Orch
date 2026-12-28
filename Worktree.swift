@@ -659,6 +659,8 @@ enum Worktree {
     static let guarded = ["id_rsa","id_ed25519",".pem",".key",".p12",".pfx",".jks",".keystore",".env"]
     /// 경로에 있으면 소스 코드가 아닌 파일을 막는 단어. 설정과 자료 파일에는 값이 있지만 소스에는 그 값을 다루는 코드가 있다.
     static let words = ["secret","credential","password","privatekey","private_key","apikey","api_key","token"]
+    /// guarded와 같지만 `.p8n`처럼 다른 확장자까지 막지 않도록 이름의 끝이거나 뒤에 점이 있을 때만 막는다. secret.exs와 secrets.exs는 Elixir의 비밀 값 파일이고, .decrypt.private.php는 Symfony의 복호화 키이다.
+    static let endings = [".p8",".ppk",".kdbx","secret.exs","secrets.exs",".decrypt.private.php"]
     static let sensitive = words + guarded + endings
     /// 이름에 위의 단어가 있어도 허용하는 소스 코드의 확장자. 값을 저장하는 데 쓰는 형식은 넣지 않는다.
     static let sources = ["swift","go","java","kt","scala","groovy","py","pyi","rb","php","cs","fs","vb","js","jsx","mjs","cjs","ts","tsx","mts","cts","vue","svelte","astro","css","scss","sass","less","jsp",
@@ -672,6 +674,8 @@ enum Worktree {
     }
     /// 단어가 이름에 있으면 막는다고 미리 적어 둘 자료의 확장자. 작업을 시작한 뒤에 생긴 파일에 적용된다.
     private static let data = ["json","jsonc","yml","yaml","xml","properties","toml","ini","conf","cfg","txt","csv","tsv","md","sql","sh","tfvars","plist","ipynb","log","bak","crt","cer","der","enc","gpg","db","sqlite","dat","bin","jwt","p8","ppk","kdbx","asc","old","orig","ps1","gradle","xls","xlsx","html"]
+    /// 이름이 아니라 확장자가 단어인 자료(api.token, db.secret). 위의 패턴은 확장자 앞에 단어가 있어야 하므로 따로 적는다.
+    private static let kinds = ["token","secret","secrets","credential","credentials","password"]
     static let denialLimit = 400
     /// 샌드박스는 모든 경로를 명령의 인자로 받으므로, 전체 경로의 합이 약 200KB를 넘으면 `ls`도 시작하지 못한다(E2BIG). 여유를 두고 넓은 패턴으로 바꾼다.
     static let denialBytes = 160_000
@@ -686,6 +690,7 @@ enum Worktree {
         guard let found = hiddenPaths(root,limit:limit) else { return (wide,true) }
         // 받은 패키지에는 이름에 단어가 있는 파일이 많으므로 훑지 않고 전체를 넓게 막는다.
         let packages = excluded.flatMap { folder in words.flatMap { ["**/\(folder)/**/*\($0)*","**/\(folder)/**/*\($0)*/**"] } }
+        let files = !growing ? [] : words.flatMap { word in data.flatMap { ["**/*\(word)*.\($0)","**/*\(word)*/**/*.\($0)"] } } + kinds.map { "**/*.\($0)" }
         let patterns = inner(guarded.map { "*\($0)*" } + endings.flatMap { ["*\($0)","*\($0).*"] }) + packages + files + found
         return patterns.reduce(0) { $0 + root.utf8.count + 1 + $1.utf8.count } > denialBytes ? (wide,true) : (patterns,false)
     }
@@ -1336,6 +1341,8 @@ enum Worktree {
         precondition(still == ["absent"] && Worktree.changedFiles(root).contains("main.swift"),"커밋한 함수를 찾지 못했습니다")
         try fm.createSymbolicLink(at:root.appendingPathComponent("link"),withDestinationURL:source)
         // 이름에 단어가 있어도 소스이면 허용한다. 비밀 값을 두는 형식, 모르는 확장자와 확장자가 없는 파일은 폴더 이름만 일치해도 막는다.
+        for path in ["TokenService.java","src/password_reset.go","design-tokens.css","SecretKey.SWIFT","token/service.go","secrets/loader.ts","api_key.d.ts","plain.json","a.unknown","token/a.p8n.ts","a.p8n","my.secret.ex","mysecrets.ex","decrypt.private.go"] { precondition(!Worktree.hidden(path),path) }
+        for path in ["token.json","Token.JSON",".env",".env.ts","conf/.env.d/a.go","server.key","server.key.ts","CERT.PEM","a.p12","id_rsa","id_rsa.go","secrets.yml","secrets/db.yml","secrets/plain.dat","token","token.odd","token.go.bak","token/README","token/a.html","key.P8","a.ppk/x.go","a.kdbx.go","prod.secret.exs","config/secrets.exs","prod.secrets.exs","Prod.Secrets.EXS","prod.decrypt.private.php","api.token","db.secret","credentials.sh","token.go/"] { precondition(Worktree.hidden(path),path) }
         precondition(Set(Worktree.sources).isDisjoint(with:["json","yml","yaml","xml","properties","toml","ini","conf","txt","csv","md","sql","sh","tfvars","plist","ipynb",""]))
         do {
             // 거부 규칙: 지금 있는 파일은 경로를 하나씩 적고, 받은 패키지는 훑지 않는다. 문법으로 읽힐 수 있는 글자는 *로 바꾼다.
@@ -1348,6 +1355,10 @@ enum Worktree {
             precondition(!made.wide && Set(exact.map { Array($0.utf8) }) == Set((["my*token*1*.dat","secrets/plain.dat","secrets/vendor","secrets/vendor/**","token.odd","token_link"] + ["token/메모","한글_token.dat"].flatMap { [$0.precomposedStringWithCanonicalMapping,$0.decomposedStringWithCanonicalMapping] }).map { Array($0.utf8) }),"\(exact)")
             precondition(!Worktree.denials(place.path,growing:false).patterns.contains { $0.hasSuffix("*.json") })
             precondition(made.patterns.contains("**/*.env*") && made.patterns.contains("**/node_modules/**/*token*") && made.patterns.contains("**/*token*/**/*.json") && !made.patterns.contains("**/*token*"))
+            // 작업을 시작한 뒤에 생길 파일: 아직 없는 이름도 패턴이 막고, 소스는 막지 않는다.
+            func caught(_ name:String) -> Bool { made.patterns.contains { $0.hasPrefix("**/") && fnmatch(String($0.dropFirst(3)),name,0) == 0 } }
+            for name in ["api.token","db.secret","app.secrets","aws.credential","aws.credentials","db.password","api_token.json","secrets.exs","prod.secrets.exs","prod.decrypt.private.php"] { precondition(caught(name),name) }
+            for name in ["TokenService.java","password_reset.go","api.token.ts","my.secret.ex"] { precondition(!caught(name),name) }
             // 상한을 넘거나 읽지 못하면 소스까지 모두 막는다.
             precondition(!Worktree.denials(place.path,limit:10).wide)
             let long = place.appendingPathComponent("long"), deep = long.appendingPathComponent((0..<3).map { _ in String(repeating:"p",count:200) }.joined(separator:"/")); try fm.createDirectory(at:deep,withIntermediateDirectories:true)
