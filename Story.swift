@@ -2752,8 +2752,29 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         // 답하지 않은 질문이 있어도 승인할 수 있고, 답할 것이 없는 기능만 시작한다. 별도 태스크로 떼어 내지 않는다.
         precondition(f.blocker == nil && f.openGroups == [g[0],g[1]] && f.waiting); let w = live([f,user],[s],locked:false); w.advance(0)
         precondition(w.items.count == 2 && w.items[0].step == 1 && started(w,0) && started(w,1) && w.items[0].slice(g[2]) == nil && w.items[0].deferred == [question] && w.workState(0) == .attention)
+        // 요구사항을 승인하기 전에는 질문에 답하거나 요구사항 변경을 적용해도 승인하거나 시작하지 않는다.
+        let change = Requirement("바뀐 요구","바뀐 내용",references:[api],Scenario("a","b","c"))
+        let early = live([f,user],[s],locked:false); early.items[0].decide(question,answer:"a"); early.splitHeld(0); precondition(early.items[0].answers?[question] == "a" && early.items[0].openGroups == g)
+        early.items[0].amendments = ["추가"]; early.items[0].proposal = Amendment(added:[],decisions:[],modified:[ids[0]:change]); early.modal = "요구사항 변경 검토"; early.applyAmendment()
+        precondition(early.items[0].step == 0 && early.items[0].proposal == nil && early.items[0].groups!.allSatisfy { $0.state == nil } && early.jobs.isEmpty && early.tasks.isEmpty && early.items[0].analysisError == nil)
+        // 승인하지 않은 기능의 질문은 태스크의 할 일로 한 번만 알린다. 요구사항 추가의 검토와 실패는 기능마다 다시 알리지 않는다.
+        var paused = w.items; paused[0].amendments = ["추가"]; paused[0].proposal = Amendment(added:[],decisions:[],modified:[ids[0]:change]); paused[0].amendmentError = "오류"; let asks = live(paused,[s]).noticeStories, todos = asks.flatMap(\.todo)
+        precondition(todos.filter { $0.kind == .decision }.map(\.id) == ["\(f.workID!).decision.0"] && todos.filter { $0.request == "amendment" }.map(\.story) == [f.workID!] && asks.filter { $0.amendment != nil }.map(\.id) == [f.workID!],"\(todos.map(\.id))")
+        // 검토하는 동안 답한 기능은 변경을 취소하거나 닫으면 시작한다.
+        for modified in [[ids[0]:change],[:]] {
+            let review = live(w.items,[s],locked:false); review.items[0].amendments = ["추가"]; review.items[0].proposal = Amendment(added:[],decisions:[],modified:modified); review.items[0].decide(question,answer:"a"); review.splitHeld(0); precondition(review.items[0].slice(g[2]) == nil)
+            review.modal = "요구사항 변경 검토"; if modified.isEmpty { review.applyAmendment() } else { review.cancelAmendment() }; precondition(started(review,2) && review.items[0].proposal == nil && review.modal.isEmpty)
+        }
+        // 기능마다 보류한 질문이 있으면 나누지 않고 나머지를 함께 진행하고, 답하면 별도 태스크로 분리한다. 자동 승인도 한 번만 한다.
+        var mixed = piece(s.id,"backend",4); mixed.step = 0; mixed.gates = [false,true,true]; let all = (1...4).map { "FR-0\($0)-01" }; mixed.decisions = [("가?",all[0]),("나?",all[2])].map { AnalysisDecision(question:$0.0,choices:["a","b"],requirementIDs:[$0.1]) }; mixed.deferred = ["가?","나?"]
+        mixed.groups = [WorkGroup(name:"조회",ids:Array(all[0...1])),WorkGroup(name:"등록",ids:Array(all[2...3]))]; let joint = live([mixed],[s],locked:false); precondition(joint.items[0].openGroups.isEmpty && joint.canAdvance(0)); joint.advance(0)
+        precondition(joint.items.count == 1 && joint.items[0].groups == nil && joint.items[0].step == 1 && joint.items[0].requirements.map(\.name) == ["요구 1","요구 3"] && joint.items[0].analysisState == "설정 필요" && !joint.canAdvance(0) && joint.items[0].history.contains("기능마다 보류한 질문이 있어 나누지 않고 함께 진행합니다."))
+        joint.items[0].decide("가?",answer:"a"); joint.splitHeld(0); precondition(joint.items.count == 2 && joint.items[1].requirements.map(\.name) == ["요구 0"])
         // 보류한 질문에 답하면 같은 태스크에서 그 기능을 시작한다.
         w.items[0].decide(question,answer:"a"); w.splitHeld(0); precondition(w.items.count == 2 && started(w,2) && w.items[0].slice(g[2])!.requirements.map(\.name) == ["요구 2"])
+        // 보류했다가 답한 기능의 요구사항을 바꿔도 다시 설계한다. 그 기능이 실패한 상태여도 시작한다.
+        var late = w.items; late[g[2]].analysisError = nil; try late[g[2]].acceptDesign(design(late[g[2]],["GET /l"]),stage:1); late[g[2]].analysisState = nil; late[g[2]].analysisError = "오류"
+        late[0].amendments = ["추가"]; late[0].proposal = Amendment(added:[],decisions:[],modified:[ids[2]:change]); let redo = live(late,[s],locked:false); redo.modal = "요구사항 변경 검토"; redo.applyAmendment(); precondition(started(redo,2) && !redo.items[0].slice(g[2])!.ready && redo.items[0].slice(g[2])!.requirements.map(\.name) == ["바뀐 요구"])
         // 화면에서 고른 기능의 버튼은 그 기능에만 적용된다. 요구사항 단계로는 돌아가지 않고, 다른 기능을 고르면 보이는 내용이 바뀐다.
         let shown = live(w.items,[s],locked:false); shown.focus(0,group:g[1]); precondition(shown.activeGroup == g[1] && shown.f.requirements.map(\.name) == ["요구 1"] && shown.groupRow(0,shown.items[0].groups![1]).state == .attention)
         shown.items[g[1]].analysisError = nil; try shown.items[g[1]].acceptDesign(design(shown.f,["GET /s"]),stage:1); shown.goBack(); precondition(shown.f.step == 1); shown.advance(0); precondition(shown.items[0].groups?.map(\.step) == [1,2,1] && shown.f.step == 2 && shown.selected == 2)

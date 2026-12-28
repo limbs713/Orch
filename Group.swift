@@ -141,6 +141,7 @@ extension Feature {
             let own = rows.filter { group.ids.contains(requirementID(at:$0)) }; guard !own.isEmpty, var f = slice(group.id) else { continue }
             let ids = own.map { requirementID(at:$0) }.joined(separator:", ")
             f.reopenDesign("요구사항 변경 · \(ids)",note:"\(ids)의 요구사항이 변경되었습니다. 해당 항목만 다시 설계하고 나머지 항목의 API는 그대로 유지하세요.")
+            f.analysisError = nil; for i in own { f.edits?[i] = nil }   // 실패한 기능도 다시 시작한다.
         }
     }
     /// 다시 설계해야 하는 기능. 요구사항이 바뀌어 돌아온 기능의 설계를 시작할 때 쓴다.

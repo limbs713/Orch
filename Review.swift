@@ -181,6 +181,7 @@ extension Workspace {
                 }
             } else {
                 Text("기존 요구사항에서 변경할 내용이 없습니다.")
+                HStack { Spacer(); Button("닫기") { applyAmendment() }.keyboardShortcut(.cancelAction) }
             }
         }.padding(26).frame(width:640).controlSize(.large)
     }

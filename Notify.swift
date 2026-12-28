@@ -77,13 +77,19 @@ struct NoticeStory: Equatable {
         // 디스크의 파일은 보지 않는다. 작업 폴더에서 git stash나 git rebase를 하는 동안 파일이 잠시 없어지면 생성하라고 잘못 알리고, 파일이 돌아오면 같은 일을 다시 알리게 된다.
         // ponytail: 등록한 파일을 완전히 지우면 화면의 버튼은 "테스트 생성"인데 알림은 실행이나 이동을 안내할 수 있다. 문제가 되면 일정 시간 넘게 없을 때만 바꾼다.
         // 다시 요청할 때까지 값이 남아 있으므로, 다른 작업이 끝날 때마다 다시 알리지 않도록 실행 중인지는 따지지 않는다.
+        // 요구사항 추가는 태스크의 일이므로 잘라 낸 기능에서는 다시 알리지 않는다.
+        amendment = f.taskID != nil ? nil : f.amendmentError.flatMap { $0.hasSuffix("작업을 중단했습니다.") ? nil : $0 }
         var list = commands.compactMap { Notice.command(f,stage:$0.stage,request:$0.request,command:$0.command) }
         func add(_ kind:NoticeKind,_ stage:Int,_ title:String,_ body:String,request:String? = nil) {
             list.append(Notice(kind:kind,story:id,stage:stage,request:request,title:title,place:place,body:body))
         }
         // 다른 작업이 실행 중이거나 완료된 스토리에서도 검토할 수 있다. 요구사항 단계로 돌아가 있는 동안에는 빠져 있던 원문을 더할 때만 검토하는 버튼이 있다.
+        if f.taskID == nil, f.amends, let proposal = f.proposal {
             let holds = proposal.resolved?.count ?? 0
             add(.approval,0,"추가한 요구사항의 변경 내용을 검토해 주세요","\(stages[0]) · 추가 \(proposal.added.count)건, 수정 \(proposal.modified.count)건" + (holds > 0 ? ", 보류 결정 \(holds)건" : ""),request:"amendment")
+        }
+        if !working && f.grouped && f.step > 0 {
+            let open = (f.groups ?? []).filter { $0.state == nil }.flatMap(f.openQuestions).unique
         }
         if !working && f.completedAt == nil && !(f.grouped && f.step > 0) {   // 요구사항을 승인한 뒤에는 기능마다 알린다.
             if !changed.isEmpty { add(.problem,1,"사용하는 API가 바뀌었습니다",changed.names + "의 API가 바뀌었습니다. 설계를 유지할지 다시 설계할지 정해 주세요.",request:"api") }

@@ -43,6 +43,8 @@ extension Workspace {
         let old = items[i].step
         guard !locked, tasks[items[i].workID] == nil, items[i].ready, items[i].blocker == nil else { return }
         if old < 3 && items[i].managed { items[i].snapshot("\(stages[old]) 승인") }
+        // 기능마다 보류한 질문이 있으면 승인할 수 있는 기능이 없으므로, 나누지 않고 보류하지 않은 요구사항을 함께 진행한다.
+        if items[i].grouped && old == 0 && items[i].openGroups.isEmpty { items[i].groups = nil; items[i].history.append("기능마다 보류한 질문이 있어 나누지 않고 함께 진행합니다.") }
         if items[i].grouped { if old == 0 { startGroups(i) }; return }
         items[i].advance(manual:manual)
         splitHeld(i)
@@ -82,6 +84,8 @@ extension Workspace {
     }
     /// Adds the feature split off from answered holds (its own work space) and starts its design.
     func splitHeld(_ i:Int) {
+        // 떼어 내지 않고 같은 태스크에서 설계를 시작한다. 요구사항을 승인하기 전의 답은 승인이 아니다.
+        if items[i].grouped { if items[i].step > 0 { startGroups(i) }; return }
         guard !locked, let item = items[i].spinOff(number:items.count+1) else { return }
         items.adopt(item); save(); startAnalysis(items.count-1)
     }

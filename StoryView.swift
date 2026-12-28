@@ -271,6 +271,7 @@ extension Workspace {
     func cancelAmendment() {
         let adding = f.adding; items[index].proposal = nil; items[index].dropRequest()
         if let adding, let id = f.home, let story = f.part?.story { stories[story]?.decline(adding,by:id,in:items) }
+        save(); modal = ""; splitHeld(index)   // 검토하는 동안 답한 기능을 시작한다.
     }
     /// 빠져 있던 원문을 더하려면 기존 요구사항을 바꿔야 하는 태스크의 검토 창을 연다.
     func reviewAddition(_ i:Int) { focus(i); selected = 0; show("요구사항 변경 검토") }

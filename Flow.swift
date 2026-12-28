@@ -583,6 +583,8 @@ extension Feature {
         let changed = rows.indices.filter { proposal.modified[requirementID(at:$0)] != nil && spunOff?.contains(requirementID(at:$0)) != true }
         for i in skipped { history.append("\(requirementID(at:i))는 별도 \(unit)로 분리되어 수정을 반영하지 않았습니다.") }
         noteUnused(askedLines,used:proposal.added + changed.map { proposal.modified[requirementID(at:$0)]! })
+        // 기능별로 진행하면 승인한 기능의 요구사항이다. 보류했다가 답한 질문은 deferred에 남아 있으므로 requirementIndices로는 알 수 없다.
+        let approved = Set((groups ?? []).filter { $0.state != nil }.flatMap(\.ids)), active = Set(grouped ? rows.indices.filter { approved.contains(requirementID(at:$0)) } : requirementIndices)
         for i in changed { let designs = rows[i].designs; rows[i] = proposal.modified[requirementID(at:i)]!; rows[i].designs = designs }   // 제안을 받은 뒤에 연결하거나 뺀 화면을 유지한다.
         drafted = rows
         let ids = changed.map { requirementID(at:$0) }.joined(separator:", ")
