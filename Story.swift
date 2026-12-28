@@ -2596,6 +2596,46 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         }
     }
 
+    /// 구현을 마치면 단위 테스트를 실행하고 통과하면 넘어간다. 실패하면 한 번만 실행하고 멈춘다.
+    @MainActor static func checkUnitFlow() async throws {
+        let fm = FileManager.default, source = Worktree.home.appendingPathComponent("unit"), project = UUID().uuidString
+        defer { try? fm.removeItem(at:Worktree.home); ProjectConfig.remove(project) }
+        try fm.createDirectory(at:source,withIntermediateDirectories:true); try Data("a\n".utf8).write(to:source.appendingPathComponent("a.txt"))
+        for args in [["init","-q"],["add","-A"],["commit","-qm","initial"]] { try Worktree.git(source,args,config:["user.name=Test","user.email=test@example.com"]) }
+        var f = piece(UUID(),"backend"); f.project = project; f.sourceFolder = source.path; f.gates = [true,true,true]
+        try f.acceptDesign(design(f,["GET /a"]),stage:1); f.advance(); try f.acceptDesign(details,stage:2); f.advance(); precondition(f.step == 3)
+        let root = try Worktree.prepare(path:source.path,id:f.workID!); f.workPath = root.path
+        f.completedTasks = [0]; f.implementationNote = "a.ts"; precondition(f.continues)
+        let test = "a.test.ts", ids = { var g = f; g.step = 4; return g.checks(4).map(\.id) }(), lines = ids.map { "ok \($0)" }.joined(separator:"\\n"), pass = "echo run >> runs.log; printf '\(lines)\\nTOTAL 85%%\\n'"
+        try Data("expect(1)\n".utf8).write(to:root.appendingPathComponent(test)); f.testFiles = [4:[test]]
+        func runs() -> Int { ((try? String(contentsOf:root.appendingPathComponent("runs.log"),encoding:.utf8)) ?? "").split(separator:"\n").count }
+        func go(_ command:String,unconfirmed:Bool = false,_ change:(inout Feature) -> Void = { _ in },from start:@MainActor (Workspace) -> Void = { $0.advance(0) }) async throws -> Feature {
+            try? fm.removeItem(at:root.appendingPathComponent("runs.log"))
+            var config = ProjectConfig(path:source.path,build:"true",unit:command); config.unconfirmed = unconfirmed ? [command] : nil; config.save(project)
+            var item = f; change(&item); let w = live([item],locked:false); start(w)
+            for _ in 0..<100 where !w.tasks.isEmpty { try await Task.sleep(for:.milliseconds(100)) }
+            w.unread = ["저장 복원 실패"]; precondition(w.tasks.isEmpty && w.testing.isEmpty && w.outputs.isEmpty); return w.items[0]
+        }
+        var done = try await go(pass); precondition(done.step == 5 && runs() == 1 && done.progress(4).hasSuffix("통과"),"\(done.step) \(runs()) \(done.testError ?? "") \(done.executionLogs?[4] ?? "")")
+        // 실패하면 한 번만 실행하고 멈춘 뒤 확인을 요청한다.
+        done = try await go("echo run >> runs.log; exit 1"); precondition(done.step == 4 && runs() == 1 && done.testError != nil && done.failed && done.state(busy:false) == .attention && done.unitWork(agent:true) == nil)
+        // 확인하지 않은 명령과 비어 있는 명령은 실행하지 않는다.
+        done = try await go(pass,unconfirmed:true); precondition(done.step == 4 && runs() == 0 && done.testError == nil)
+        done = try await go(" "); precondition(done.step == 4 && runs() == 0 && done.testError == nil)
+        // 통과해도 사용자가 확인할 것이 있으면 넘어가지 않고 이유를 알린다.
+        done = try await go(pass) { $0.stageNotes = [4:StageNote(unverified:["기존 테스트의 기대값을 바꿨습니다."])] }; precondition(done.step == 4 && runs() == 1 && done.blocker == nil && done.unitHold != nil)
+        done = try await go(pass) { $0.commandChanges = [4:["a.txt"]] }; precondition(done.step == 4 && done.blocker == nil && done.unitHold != nil)
+        // 직접 실행하면 통과해도 그 단계에 머문다.
+        done = try await go(pass,{ $0.step = 4 },from:{ $0.runTests(0) }); precondition(done.step == 4 && done.blocker == nil && runs() == 1)
+        // 명령이 기존 테스트를 바꾼 구현은 넘어가지 않으므로 테스트도 시작하지 않는다.
+        var held = f; held.commandChanges = [3:[test]]; precondition(!held.continues && held.unitWork(agent:true) == nil)
+        // 테스트 파일이 없으면 담당 에이전트가 있을 때만 만든다. 실패한 뒤에는 다시 만들지 않는다.
+        var empty = f; empty.step = 4; empty.testFiles = [:]; precondition(empty.unitWork(agent:true) == .generate && empty.unitWork(agent:false) == nil)
+        empty.analysisError = "오류"; precondition(empty.unitWork(agent:true) == nil)
+        // 구현과 테스트를 합쳐 세 개까지 실행한다. 설계는 세지 않고, 기다리는 테스트는 서로 막지 않는다.
+        let k = (0..<4).map { _ in UUID() }
+        precondition(testable([k[0]:3,k[1]:4,k[2]:1],[k[3]:false]) && !testable([k[0]:3,k[1]:4],[k[2]:true,k[3]:false]) && testable([:],[k[0]:false,k[1]:false,k[2]:false,k[3]:false]))
+    }
     /// 승인 창을 연 뒤에 바뀐 태스크는 승인하지 않고, 켜 둔 태스크만 승인한다.
     @MainActor static func checkApprovals() throws {
         let s = story(), other = story()

@@ -305,6 +305,7 @@ struct Workspace: View {
     @State var tasks: [UUID:Task<Void,Never>] = [:]
     @State var outputs: [UUID:String] = [:]
     @State var requests: [UUID:[Command.Record]] = [:]   // 실행 중인 작업의 번호별로 답을 기다리는 명령. checkNotices()가 1초마다 확인한다.
+    @State var testing: [UUID:Bool] = [:]   // 실행하는 테스트 명령. 값은 시작했는지이고, 자동으로 실행하는 테스트는 자리가 날 때까지 false이다.
     @State var paneError = ""
     @State var settingsProject = ""
     @State var editIndex = 0

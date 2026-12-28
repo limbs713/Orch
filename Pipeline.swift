@@ -40,6 +40,11 @@ extension Workspace {
         if items[i].step >= 4 { items[i].recoverTestFiles(); items[i].restoreProgress(); save() }
         syncDocuments(i)
         if items[i].step <= 3 && (rerun || items[i].blocker != nil) { startAnalysis(i) }
+        if old == 3 { continueUnit(i) }
+    }
+    /// 단위 테스트를 만들거나 실행한다. 구현을 마치고 넘어왔을 때와 테스트를 만든 뒤에 부른다. 실패하면 멈추고 다시 부르지 않는다.
+        case nil: break
+        }
     }
     func goBack() {
     }
@@ -48,10 +53,13 @@ extension Workspace {
         guard !locked, let item = items[i].spinOff(number:items.count+1) else { return }
         items.adopt(item); save(); startAnalysis(items.count-1)
     }
+    /// automatic이면 구현과 테스트의 동시 실행 수에 자리가 날 때까지 기다리고, 통과하면 다음 단계로 넘어간다. 사용자가 직접 실행하면 바로 시작하고 그 단계에 머문다.
         }
+        outputs[id] = automatic ? "다른 작업이 끝나면 테스트를 실행합니다." : "테스트 준비 중"; testing[id] = !automatic; save()
         // 바깥의 i를 가려서 await 뒤에 예전 위치를 쓰면 컴파일되지 않게 한다. `_ = i`는 쓰지 않는 값이라는 경고를 막는다.
         tasks[id] = Task { @MainActor [i = ()] in _ = i
             do {
+                while automatic && !testable(jobs.filter { !waiting.contains($0.key) }.mapValues(\.stage),testing) { try await Task.sleep(for:.milliseconds(500)) }
                 let evidence = try await Automation.run(feature:feature,root:root,stage:stage) { text in
                     await MainActor.run { outputs[id] = text }
                 }
@@ -69,6 +77,7 @@ extension Workspace {
                 let message = Task.isCancelled ? "테스트를 중단했습니다." : error.localizedDescription
                 items[id].testError = message; items[id].history.append("\(stages[stage]) · " + message)
             }
+            // 여기부터는 await가 없다.
         }
     }
     /// 저장이 잠겨 있으면 쓴 문서의 해시를 저장하지 못해서, 다음 실행에서 사용자가 고친 문서로 잘못 보게 되므로 쓰지 않는다.
@@ -103,6 +112,7 @@ extension Workspace {
         let job = resume ?? AnalysisJob(agent:agent,stage:stage)
         // runTests와 같은 이유로 바깥의 i를 가린다. 끝부분에서 다시 구한 i만 쓸 수 있다.
         tasks[id] = Task { @MainActor [i = ()] in _ = i
+            var next = false, unit = false, retry = false, discard: String?, undone = ""
             do {
                 if resume == nil {
                     try await turn(id)
@@ -114,6 +124,7 @@ extension Workspace {
                 if amending { items[id].amendmentError = nil } else { items[id].analysisState = "완료"; items[id].repairReason = nil }
                 if stage < 3 && !amending { items[id].repairCount = 0 }
                 items[id].history.append("\(stages[stage]) · 작업 완료")
+                next = stage == 3 && items[id].continues; unit = stage == 4
             } catch is APIWithdrawn where !Task.isCancelled {
                 again = true; items[id].analysisState = nil; items[id].analysisError = nil
                 items[id].history.append("상대 태스크의 API 설계를 다시 기다립니다.")
@@ -333,6 +344,8 @@ extension Workspace {
 
 /// 동시에 실행하는 에이전트의 수. 분석과 설계(0~2단계, 태스크 나누기 포함)와 구현과 테스트(3~6단계)를 따로 센다. 구현과 테스트는 빌드가 겹치면 메모리가 부족해지므로 3개로 제한한다.
 func agentLimit(_ stage:Int) -> Int { stage < 3 ? 5 : 3 }
+/// 자동으로 실행하는 테스트를 지금 시작해도 되는지. running은 순서를 기다리지 않는 작업의 단계이고 testing은 실행하는 테스트이다(값은 시작했는지).
+/// 기다리는 테스트도 turn에서 실행 중인 수에 들어가므로, 자리가 나면 새 에이전트보다 먼저 시작한다.
 /// waiting에 넣은 순서대로 차례를 기다린다. jobs는 작업별 단계이고, 같은 종류의 작업만 세므로 다른 종류의 앞선 작업은 기다리지 않는다. 실행 중인 수는 jobs에서 기다리는 작업을 뺀 수이므로 이어받은 작업도 센다. 취소하면 순서에서 빠진다.
 @MainActor func waitTurn(_ id:UUID,in waiting:Binding<[UUID]>,jobs:() -> [UUID:Int]) async throws {
     waiting.wrappedValue.append(id)

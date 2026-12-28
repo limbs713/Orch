@@ -3,6 +3,7 @@ import Foundation
 struct DesignDefect: LocalizedError { let errorDescription: String? }
 struct ImplementationDefect: LocalizedError { let errorDescription: String? }
 private struct AutomationError: LocalizedError { let errorDescription: String? }
+enum UnitWork { case generate, run }
 struct RunEvidence {
     let passed: Bool
     let log: String
@@ -252,6 +253,19 @@ extension Feature {
     var continues:Bool { step == 3 && blocker == nil && (commandChanges?[3] ?? []).isEmpty && !unreflected }
     /// 구현은 통과했지만 자동으로 넘어가지 않고 사용자의 확인을 기다리는 상태. 명령이 기존 테스트를 바꿨거나 고칠 내용을 반영하지 않았을 수 있다.
     var confirming:Bool { managed && step == 3 && blocker == nil && analysisError == nil && !continues }
+    /// 구현을 마친 뒤 자동으로 이어서 할 단위 테스트의 일. 실패했거나 이미 통과했거나, 사용자가 설정하거나 확인할 것이 있으면 nil이고 지금 화면에서 멈춘다. agent는 단위 테스트 담당 에이전트를 선택했는지이다.
+    func unitWork(agent:Bool) -> UnitWork? {
+        guard managed, step == 4, !failed, analysisError == nil, testError == nil, blocker != nil else { return nil }
+        guard testRoot != nil else { return agent ? .generate : nil }
+        let config = config
+        return config.unit.allSatisfy(\.isWhitespace) || config.needsConfirmation(config.unit) || detachedNotice != nil ? nil : .run
+    }
+    /// 단위 테스트를 통과했지만 자동으로 넘어가지 않는 이유. 에이전트는 기대값을 바꾼 기존 테스트를 확인하지 못한 것에 적는다.
+    var unitHold: String? {
+        guard step == 4 else { return nil }
+    }
+    /// 자동으로 실행한 단위 테스트를 통과해서 다음 단계로 넘어가도 되는지
+    var passesUnit: Bool { managed && step == 4 && blocker == nil && testError == nil && analysisError == nil && unitHold == nil }
     /// 에이전트가 찾은 구현 결함으로 구현 단계에 돌아간다. 테스트 단계에서 찾은 결함은 빌드로 확인할 수 없으므로 수정 요청으로도 남겨서, 고치지 않고 통과하면 사용자가 확인하게 한다.
     mutating func reopenImplementation(_ message:String,from stage:Int) { reopen(3,reason:message); repairReason = message; if stage > 3 { revisions[3] = message } }
     /// 실패 기록을 받고 자동으로 다시 실행한 에이전트가 아무것도 고치지 않았으면, 반복해도 결과가 같으므로 자동 수정을 멈춘다.
