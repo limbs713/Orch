@@ -572,6 +572,7 @@ extension Feature {
         }
         proposal = Amendment(added:result.added.map { var r = $0; r.designs = nil; return r },decisions:links.added.map { $0.decisions ?? [] },modified:Dictionary(uniqueKeysWithValues:modified),resolved:resolved.isEmpty ? nil : resolved)
     }
+    /// Applies the proposal: modified active requirements reopen API design here. Added ones become a new group while the groups run separately, otherwise a separate feature. Before approval both stay in this feature.
     mutating func applyAmendment(number:Int) -> (added:Feature?, reopened:Bool) {
         guard let proposal, var rows = drafted else { return (nil,false) }
         self.proposal = nil
@@ -583,6 +584,9 @@ extension Feature {
         let changed = rows.indices.filter { proposal.modified[requirementID(at:$0)] != nil && spunOff?.contains(requirementID(at:$0)) != true }
         for i in skipped { history.append("\(requirementID(at:i))는 별도 \(unit)로 분리되어 수정을 반영하지 않았습니다.") }
         noteUnused(askedLines,used:proposal.added + changed.map { proposal.modified[requirementID(at:$0)]! })
+        if !changed.isEmpty { snapshot("요구사항 변경 전") }
+        // 합친 뒤에 테스트하던 태스크는 다시 기능으로 나누어, 새 기능과 바뀐 기능만 설계한다. 나눌 수 없으면 아무것도 바뀌지 않는다.
+        if !grouped, !proposal.added.isEmpty || changed.contains(where:requirementIndices.contains) { _ = resplit() }
         // 기능별로 진행하면 승인한 기능의 요구사항이다. 보류했다가 답한 질문은 deferred에 남아 있으므로 requirementIndices로는 알 수 없다.
         let approved = Set((groups ?? []).filter { $0.state != nil }.flatMap(\.ids)), active = Set(grouped ? rows.indices.filter { approved.contains(requirementID(at:$0)) } : requirementIndices)
         for i in changed { let designs = rows[i].designs; rows[i] = proposal.modified[requirementID(at:i)]!; rows[i].designs = designs }   // 제안을 받은 뒤에 연결하거나 뺀 화면을 유지한다.
@@ -595,12 +599,46 @@ extension Feature {
             for i in changed { edits?[i] = nil }
         }
         var item: Feature?
+        if !proposal.added.isEmpty && grouped { addGroup(proposal) }
+        else if !proposal.added.isEmpty {
             let decisions = proposal.decisions.enumerated().flatMap { i,list in list.map { AnalysisDecision(question:$0.question,choices:$0.choices,requirementIDs:[requirementID(at:i)]) } }
             item = branch(proposal.added,decisions:decisions,answers:[:],number:number,history:"요구사항 추가")
         }
         for r in resolved { decide(r.question,answer:r.answer) }
         history.append("요구사항 추가 · 추가 \(proposal.added.count)건, 수정 \(changed.count)건\(resolved.isEmpty ? "" : ", 보류 결정 \(resolved.count)건") 반영")
         return (item,reopened)
+    }
+    /// 추가한 요구사항을 새 기능 하나로 만든다. 뒤에 붙이므로 기존 번호와 답, 다른 기능의 설계는 그대로이다. 요구사항을 승인한 뒤이면 답하지 않은 질문을 보류한 것으로 두어 답을 받는다.
+    private mutating func addGroup(_ proposal:Amendment) {
+        guard let rows = drafted else { return }
+        drafted = rows + proposal.added; groupAdded(from:rows.count)
+        guard let last = groups?.indices.last else { return }
+        groups?[last].reason = "승인한 뒤에 추가한 요구사항입니다."
+        // 지운 요구사항의 번호가 질문에 남아 있으면 같은 번호를 받는 새 항목이 그 질문을 따르게 되므로 먼저 지운다. 같은 질문이 이미 있으면 답과 보류를 함께 쓴다(applyAddition과 같다).
+        let known = Set(rows.indices.map { requirementID(at:$0) })
+        var all = (decisions ?? []).map { AnalysisDecision(question:$0.question,choices:$0.choices,requirementIDs:$0.requirementIDs?.filter(known.contains)) }
+        for (i,questions) in proposal.decisions.enumerated() {
+            let id = requirementID(at:rows.count + i)
+            for q in questions {
+                if let k = all.firstIndex(where:{ $0.question == q.question }) { all[k] = AnalysisDecision(question:q.question,choices:all[k].choices,requirementIDs:all[k].requirementIDs.map { $0 + [id] }) }
+                else { all.append(AnalysisDecision(question:q.question,choices:q.choices,requirementIDs:[id])) }
+            }
+        }
+        if decisions != nil || !all.isEmpty { decisions = all }
+        if step > 0 { let open = proposal.decisions.joined().map(\.question).filter { answers?[$0] == nil }; if !open.isEmpty { deferred = (deferred ?? []).union(open) } }
+        history.append("‘\(groups![last].name)’ 기능을 추가했습니다.")
+    }
+    /// 변경 검토에서 "적용"을 누르면 추가한 요구사항이 어떻게 되는지. applyAmendment와 같은 조건으로 정한다.
+    var additionNotice: String? {
+        guard let proposal, !proposal.added.isEmpty else { return nil }
+        if adding != nil { return "적용하면 추가한 요구사항을 이 \(unit)에 더합니다. 요구사항을 승인하면 설계를 시작합니다." }
+        var copy = self; let joins = copy.grouped || copy.resplit()
+        let answered = Set((answers ?? [:]).keys).union((proposal.resolved ?? []).map(\.question)), asked = Set(proposal.decisions.joined().map(\.question))
+        guard joins else { return "적용하면 추가한 요구사항을 별도 \(unit)로 만듭니다. " + (asked.isEmpty ? "설계는 바로 시작합니다." : "그 \(unit)에서 결정할 사항 \(asked.count)개에 답하고 요구사항을 승인하면 설계를 시작합니다.") }
+        let open = asked.subtracting(answered).count
+        return "적용하면 추가한 요구사항을 이 \(unit)의 새 기능으로 만듭니다. " + (step == 0 ? "요구사항을 승인하면 설계를 시작합니다." : open == 0 ? "설계는 바로 시작합니다." : "결정할 사항 \(open)개에 답하면 설계를 시작합니다.")
+            + (Self.mergeStep <= 3 ? " 구현은 모든 기능의 설계를 승인해야 시작하므로, 나머지 기능의 구현도 새 기능의 설계를 기다립니다." : " 통합 테스트는 모든 기능의 단위 테스트를 통과해야 시작하므로, 나머지 기능도 새 기능을 기다립니다.")
+            + (step > 0 && open > 0 ? " 기다리지 않으려면 답하기 전에 기능 목록에서 ‘떼어 내기’를 눌러 별도 \(unit)로 옮길 수 있습니다." : "")
     }
     /// 1단계를 다시 연다. 요구사항별 설계(edits)는 지우지 않으므로 designPrompt가 다시 설계할 때 참고 자료로 전달한다.
     mutating func reopenDesign(_ reason:String,note:String) {
@@ -1044,6 +1082,7 @@ class MemoryDefaults: UserDefaults {
         assert(relocated(lines((0,.done),(1,.active)),lines((1,.active),(2,.active))) == [1] && relocated(lines((0,.done),(1,.active),(2,.done)),lines((2,.done),(3,.active))) == [1] && relocated(lines((0,.done),(1,.active)),lines((1,.done),(2,.active))) == [0,1])
         // id가 없는 스토리는 위치로 비교하고, 처음 실행해서 id가 생긴 것은 새 스토리로 보지 않는다
         assert(relocated(lines((nil,.active),(nil,.active)),lines((nil,.active),(nil,.done))) == [1] && relocated(lines((nil,.active),(nil,.done)),lines((nil,.done))) == [] && relocated(lines((nil,.active),(0,.done)),lines((1,.active),(0,.done))) == [] && relocated(lines((nil,.active)),lines((nil,.active),(0,.active))) == [1])
+        try noticeCheck(); try GroupCheck.run(); try groupAmendCheck(); try stageTimeCheck()
         // 이름 수정: 공백 제거, 빈 이름은 거부, Obsidian에 저장한 스토리는 처음 이름을 기억한다
         var named = draft.feature(project:"테스트",number:20,gates:[false,false,false])!
         let first = named.title, events = named.history.count
@@ -1064,6 +1103,57 @@ class MemoryDefaults: UserDefaults {
         // 어긋나는 내용을 질문으로 넣고 양쪽의 내용을 적게 한다. 요구사항 추가의 지시문에는 넣지 않는다.
         assert(prompts.map { $0.contains("원문과 그 밖의 자료(관련 문서, 소스 등)의 내용이 서로 어긋나고 그 차이에 따라 동작이 달라지면, 한쪽을 골라 적지 말고 decisions에 질문으로 넣으세요. question에는 무엇이 어떻게 다른지 양쪽의 내용을 적으세요. 원문이 바꾸라고 한 현재 동작이나 값은 어긋남이 아니므로 묻지 마세요(예: 배송비를 3,000원에서 5,000원으로 변경).") } == [true,false])
         print("Analysis checks passed")
+    }
+    /// 기능별로 진행하는 태스크에 추가한 요구사항은 새 기능이 되고, 기존 번호와 답, 다른 기능의 단계와 설계는 그대로이다.
+    static func groupAmendCheck() throws {
+        let ids = (1...6).map { String(format:"FR-%02d-01",$0) }
+        func row(_ name:String,_ detail:String = "내용") -> Requirement { Requirement(name,detail,references:["원문"],Scenario("a","b","c")) }
+        func advance(_ f:inout Feature,_ g:UUID,_ own:[String],to step:Int) throws {
+            var s = f.slice(g)!; if s.step == 1 { try s.acceptDesign(GroupCheck.design(own,"id"),stage:1); s.advance() }
+            try s.acceptDesign(GroupCheck.detail(own),stage:2); if step > 2 { s.advance() }; precondition(s.step == step); f.absorb(s,g)
+        }
+        func state(_ f:Feature,_ g:UUID) throws -> Data { let e = JSONEncoder(); e.outputFormatting = .sortedKeys; return try e.encode(f.groups!.first { $0.id == g }!) }
+        var f = Feature(project:"P",title:"backend",spec:"원문",endpoint:"",expected:"",gates:[true,true,true]); f.workID = UUID(); f.part = StoryPart(story:UUID(),storyTitle:"S",quotes:[])
+        f.drafted = (1...4).map { row("요구 \($0)") }; f.drafted![0].designs = [DesignLink(DesignScreen(name:"화면",image:"a.png",ratio:1.6))]
+        f.decisions = [AnalysisDecision(question:"정한 것?",choices:["a","b"],requirementIDs:[ids[0]]),AnalysisDecision(question:"보류한 것?",choices:["a","b"],requirementIDs:[ids[3],ids[4]])]
+        f.answers = ["정한 것?":"a"]; f.groups = [WorkGroup(name:"조회",ids:[ids[0],ids[2]]),WorkGroup(name:"등록",ids:[ids[1]]),WorkGroup(name:"집계",ids:[ids[3]])]
+        let g = f.groups!.map(\.id), request = Amendment(added:[row("필터"),row("정렬")],decisions:[[],[AnalysisDecision(question:"기준은?",choices:["이름","날짜"],requirementIDs:nil)]],modified:[:])
+        // 요구사항을 승인하기 전이면 새 기능만 만들고 시작하지 않는다. 질문은 보류하지 않고 그대로 묻는다.
+        var early = f; early.amendments = ["원문"]; early.proposal = request; let notStarted = early.additionNotice!
+        precondition(early.applyAmendment(number:9).added == nil && early.step == 0 && early.groups?.count == 4 && early.groups!.allSatisfy { $0.state == nil } && early.deferred == nil && early.unansweredCount == 2 && notStarted.contains("요구사항을 승인하면 설계를 시작합니다."),notStarted)
+        precondition(Set(f.approveGroups()) == Set(g.prefix(2)) && f.deferred == ["보류한 것?"])
+        try advance(&f,g[0],[ids[0],ids[2]],to:3); try advance(&f,g[1],[ids[1]],to:2); f.amendments = ["원문"]
+        // 질문이 있으면 답할 때까지 멈춘다.
+        var asked = f; asked.proposal = request; precondition(asked.additionNotice!.contains("새 기능으로") && asked.additionNotice!.contains("결정할 사항 1개에 답하면") && asked.additionNotice!.contains("‘떼어 내기’") && asked.additionNotice!.contains("나머지 기능의 구현도"),asked.additionNotice!)
+        let applied = asked.applyAmendment(number:9), new = asked.groups!.last!
+        precondition(applied.added == nil && !applied.reopened && asked.proposal == nil && asked.grouped && asked.groups?.count == 4 && new.ids == [ids[4],ids[5]] && new.name == "필터" && new.state == nil && asked.step == f.step && asked.openGroups.isEmpty && asked.openQuestions(new) == ["기준은?"])
+        for id in g { let old = try state(f,id), now = try state(asked,id); precondition(old == now) }
+        precondition(Array(asked.drafted!.prefix(4)) == f.drafted! && asked.answers == f.answers && asked.deferred == ["보류한 것?","기준은?"] && asked.decisions!.map(\.requirementIDs) == [[ids[0]],[ids[3]],[ids[5]]] && asked.edits?.keys.sorted() == f.edits?.keys.sorted() && asked.spunOff == nil)
+        precondition(asked.slice(g[0])!.requirements.map(\.name) == ["요구 1","요구 3"] && asked.slice(g[1])!.ready && asked.history.last == "요구사항 추가 · 추가 2건, 수정 0건 반영")
+        // 저장했다가 다시 실행해도 다른 기능의 단계가 돌아가지 않고, 새 기능은 답한 뒤에만 시작한다.
+        asked = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(asked)); asked.restoreProgress(); precondition(asked.groups?.map(\.step) == [3,2,nil,nil])
+        var done = asked; done.decide("기준은?",answer:"이름"); precondition(done.approveGroups() == [new.id] && done.groups?.map(\.step) == [3,2,nil,1] && done.slice(new.id)!.requirements.map(\.name) == ["필터","정렬"] && done.undesigned == [new.id])
+        // 답하기 전에는 떼어 내서 나머지가 기다리지 않게 할 수 있다.
+        var apart = asked; let gone = apart.detachGroup(new.id,number:9)!; precondition(gone.requirements.map(\.name) == ["필터","정렬"] && gone.unansweredCount == 1 && gone.step == 0 && apart.groups?.map(\.step) == [3,2,nil] && apart.deferred == ["보류한 것?"])
+        // 질문이 없으면 바로 시작할 수 있다. 같은 태스크에 이미 답한 질문이면 그 답을 쓴다. 바뀐 요구사항이 있는 기능만 함께 다시 설계한다.
+        var plain = f; plain.proposal = Amendment(added:[row("조회")],decisions:[[AnalysisDecision(question:"정한 것?",choices:["a","b"],requirementIDs:nil)]],modified:[ids[1]:row("요구 2","바뀐 내용")])
+        precondition(plain.additionNotice!.contains("설계는 바로 시작합니다.") && !plain.additionNotice!.contains("떼어 내기")); let mixed = plain.applyAmendment(number:9)
+        precondition(mixed.reopened && mixed.added == nil && plain.groups?.map(\.step) == [3,1,nil,nil] && plain.groups?.last?.name == "조회 2" && plain.undesigned == [g[1]] && plain.openGroups == [plain.groups!.last!.id] && plain.answers == f.answers && plain.drafted?[0] == f.drafted?[0])
+        // 기능이 없는 태스크, 구현 전에 합친 태스크, 리뷰 중인 태스크에서는 지금처럼 별도 태스크로 만든다.
+        var alone = f; alone.groups = nil; alone.step = 2; var joined = f; joined.decide("보류한 것?",answer:"a"); joined.approveGroup(g[2]); try advance(&joined,g[1],[ids[1]],to:3); try advance(&joined,g[2],[ids[3]],to:3); precondition(joined.merged == true && joined.step == 3)
+        var reviewing = joined; reviewing.step = 7
+        for var item in [alone,joined,reviewing] {
+            let before = item; item.proposal = request; let notice = item.additionNotice!, added = item.applyAmendment(number:9).added
+            precondition(added?.requirements.map(\.name) == ["필터","정렬"] && added?.step == 0 && added?.unansweredCount == 1 && item.step == before.step && item.drafted == before.drafted && item.groups?.count == before.groups?.count && item.deferred == before.deferred && notice.contains("별도 태스크로 만듭니다. 그 태스크에서 결정할 사항 1개에"),notice)
+        }
+        // 테스트 중인 태스크는 다시 나눌 수 있을 때만 새 기능이 된다. 안내는 실제 결과와 같다.
+        joined.completedTasks = Set(0..<4); joined.implementationNote = "a.ts"; joined.step = 4; joined.results = Dictionary(uniqueKeysWithValues:joined.checks(4).map { ($0.id,"통과") }); joined.unitEvidence = "근거"; joined.qualityConfirmed = true
+        for (merge,step) in [(3,5),(5,4),(5,5),(5,6)] {
+            var item = joined; item.step = step; var probe = item; let splits = probe.resplit(); precondition(!splits || merge == 5 && step >= 5)
+            item.proposal = request; let notice = item.additionNotice!, added = item.applyAmendment(number:9).added
+            var changed = joined; changed.step = step; changed.proposal = Amendment(added:[],decisions:[],modified:[ids[1]:row("요구 2","바뀐 내용")])
+            precondition(changed.applyAmendment(number:9).reopened && changed.step == 1 && changed.grouped == splits && (!splits || changed.undesigned == [g[1]]),"\(merge) \(step)")
+        }
     }
     /// 작업을 기다리는 동안 앞의 스토리를 삭제하고 새 스토리를 추가해도 결과는 자기 `workID`의 스토리에만 저장된다.
     @MainActor static func liveItems(_ keys:[UUID]) async {

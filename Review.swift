@@ -173,6 +173,7 @@ extension Workspace {
                         }
                     }.textSelection(.enabled)
                 }.frame(height:380)
+                if let notice = f.additionNotice { Text(notice).font(.callout).lineSpacing(3).fixedSize(horizontal:false,vertical:true) }
                 HStack { Spacer()
                     Button("취소") { cancelAmendment() }.keyboardShortcut(.cancelAction)
                     Button("적용") {
