@@ -1,5 +1,6 @@
 import SwiftUI
 
+/// "실행 중" 목록의 묶음 하나. cards는 실행 중인 작업의 번호(jobs나 testing의 키)이고 waits는 순서를 기다리는 작업의 번호이다. 태스크를 나누는 작업의 번호는 스토리의 id이다.
 struct AgentGroup: Equatable, Identifiable { let id:UUID, title:String, project:String, cards:[UUID]; var waits = [UUID]() }
 /// 실행하거나 순서를 기다리는(waiting) 작업을 스토리별로 묶는다. 보고 있는 스토리(story는 보던 스토리 화면, 없으면 viewing 태스크의 스토리)가 먼저이고 나머지는 사이드바의 순서이다. 묶음 안에서는 태스크를 나누는 작업이 먼저이고 나머지는 스토리 화면의 순서이다.
 func agentGroups(_ items:[Feature],_ stories:[Story],busy:Set<UUID>,waiting:[UUID],viewing:Int,story:UUID? = nil) -> [AgentGroup] {
@@ -95,6 +96,11 @@ extension Workspace {
     }
     /// 진행 과정을 보고 있는 저장소 분석
     func openedAnalysis(_ queue:AnalysisQueue) -> (path:String,job:AnalysisJob)? { queue.jobs.first { $0.value.id == session }.map { ($0.key,$0.value) } }
+    /// 동시에 실행하는 수를 넘어 순서를 기다리는 작업이나 테스트인지
+    func queued(_ id:UUID?) -> Bool { id.map { waiting.contains($0) || testing[$0] == false } == true }
+    /// 순서를 기다리는 작업을 뺀, 실행 중인 작업의 수. 테스트도 센다.
+    var runningJobs: Int { let all = works; return Set(all.stages.keys).subtracting(all.waiting).count }
+    func agentCounts(_ queue:AnalysisQueue) -> (running:Int,waiting:Int) { (runningJobs + queue.running.count,works.waiting.count + queue.waiting.count) }
     /// 저장된 프로젝트의 이름과 저장소의 경로. 카드마다 모든 프로젝트의 설정을 읽지 않도록 화면을 그릴 때 한 번만 읽는다.
     var savedProjects: [(name:String,paths:[String])] { ProjectConfig.names.map { ($0,ProjectConfig.load($0).folders.map(\.path)) } }
     /// 분석하는 저장소의 이름과 그 저장소를 연결한 프로젝트. 이름은 함께 분석하는 저장소와 연결한 프로젝트의 저장소에서 구분한다. 저장하지 않은 프로젝트의 저장소이면 프로젝트가 없다.
@@ -261,9 +267,11 @@ extension Workspace {
     @ViewBuilder func runningList(_ queue:AnalysisQueue) -> some View {
         let counts = agentCounts(queue), saved = queue.running.isEmpty && queue.waiting.isEmpty ? [] : savedProjects
         HStack(spacing:8) {
+            Text("실행 중 \(counts.running)").font(.title3.bold()).monospacedDigit().help("저장소 분석과 테스트를 포함한 수입니다. 저장소 분석은 오른쪽의 동시 실행 수에 들어가지 않습니다.")
             if counts.waiting > 0 { badge("대기 \(counts.waiting)",purple) }
             if !asking.isEmpty { badge("확인 필요 \(asking.count)",amber) }
             Spacer(minLength:0)
+            ForEach(agentLoads(all.stages,waiting:all.waiting),id:\.name) { load in
                 HStack(spacing:7) {
                     Text(load.name).foregroundStyle(.secondary)
                     HStack(spacing:3) { ForEach(0..<load.limit,id:\.self) { RoundedRectangle(cornerRadius:2).fill($0 < load.count ? liveBlue : ink.opacity(0.12)).frame(width:12,height:8) } }
@@ -274,6 +282,7 @@ extension Workspace {
         if !asking.isEmpty { askingList(asking) }
         if counts == (0,0) {
             Label("실행 중인 에이전트가 없습니다.",systemImage:"terminal").frame(maxWidth:.infinity).padding(30).background(mist,in:RoundedRectangle(cornerRadius:12))
+        } else { Text("줄을 누르면 진행 과정을 볼 수 있습니다." + (testing.isEmpty ? "" : " 테스트는 해당 단계의 화면이 열립니다.")).font(.callout).foregroundStyle(.secondary) }
         ForEach(groups) { group in agentGroup(group.id,group.title,project:group.project,cards:group.cards,waits:group.waits) { sessionRow($0) } }
         ForEach(analysisGroups(queue.running,waiting:queue.waiting,in:saved),id:\.projects) { group in
             agentGroup(group.projects,group.projects.isEmpty ? "저장소 분석" : group.projects.joined(separator:", "),cards:group.paths,waits:group.waits) { analysisRow(queue,$0,saved) }
@@ -312,6 +321,7 @@ extension Workspace {
         }
         return agentInfo(id,stage).title.components(separatedBy:" · ")[0]
     }
+    /// 스토리나 태스크 하나의 줄. 하나에 실행 중인 에이전트나 테스트는 하나뿐이다(jobs와 testing의 키는 workID이고, 태스크를 나누는 작업은 스토리의 id이다).
     @ViewBuilder func sessionRow(_ id:UUID) -> some View {
         if let job = jobs[id] {
             let name = cardName(id,job.stage), asking = !commandRequests(id).isEmpty
@@ -319,6 +329,10 @@ extension Workspace {
                 if asking { Text("명령 실행 승인을 기다리고 있습니다.").foregroundStyle(amber).help("명령 실행 승인을 기다리고 있습니다.") }
                 else { statusLine(id,job,work:agentInfo(id,job.stage).work) }
             }
+        } else if let started = testing[id], let item = items.first(where:{ $0.workID == id }) {
+            // 에이전트가 아니므로 진행 과정이 없다. 누르면 테스트의 상태와 결과가 있는 태스크 화면을 연다.
+            let name = cardName(id,item.step), status = started ? "테스트 명령을 실행하고 있습니다." : "다른 작업이 끝나면 테스트를 실행합니다."
+            AgentRow(name:name,help:name,stage:item.step,job:nil,queued:!started,stop:{ tasks[id]?.cancel() },open:{ if let i = items.firstIndex(where:{ $0.workID == id }) { focus(i) } }) { Text(status).help(status) }
         }
     }
     /// 분석하거나 순서를 기다리는 저장소 하나의 줄. 에이전트를 시작하기 전에는 작업이 없어서 열 수 없다.
@@ -766,6 +780,8 @@ extension Workspace {
             return Workspace(jobs:jobs,requests:requests,waiting:waits ? ids : [],openWaits:open ? [story.id] : [],items:items,stories:[story],unread:[],vaultLink:nil,folders:[:])
         }
         let long = String(repeating:"아주 긴 이름 ",count:30), boards = [board(1,"가"),board(1,long),board(1,long,asking:true),board(1,long,waits:true)]
+        let tests = [true,false].map { started in var f = boards[1].items[0]; f.step = 4; return Workspace(testing:[f.workID!:started],items:[f],stories:[],unread:[],vaultLink:nil,folders:[:]) }
+        let rows = (boards + tests).map { height($0.sessionRow($0.items[0].workID!)) }
         precondition(Set(rows).count == 1 && rows[0] > 0,"줄의 높이가 다름: \(rows)")
         let queue = AnalysisQueue { _,_,_ in throw CancellationError() }
         func list(_ view:Workspace) -> Int { height(VStack(alignment:.leading,spacing:14) { view.runningList(queue) }) }

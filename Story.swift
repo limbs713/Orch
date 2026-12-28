@@ -1263,6 +1263,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         checkLines(); checkCards(); print("사이드바의 순서와 상태, 카드의 순서, 저장소 안내, 실행 중 목록의 묶음 확인 완료")
         try checkScreens(); print("달라진 API의 비교, 자동 승인을 멈춘 이유, 태스크의 상태와 순서 대기, Agent 화면의 이름, 실행 중 카드의 이름, 태스크 화면의 안내 간격 확인 완료")
         try await checkAsking(); print("명령 승인 요청의 상태와 답, 항상 허용의 저장과 삭제, 알림을 눌렀을 때의 화면 확인 완료")
+        try await checkUnitFlow(); checkTesting(); print("구현 뒤의 단위 테스트 자동 실행, 멈추는 조건과 동시 실행 수, Agent 화면의 테스트 확인 완료")
         try checkApprovals(); print("한꺼번에 승인할 태스크와 승인하기 직전의 확인 완료")
         try checkEditing(); print("확인 창과 자동 승인, 다시 나누기와 태스크 추가의 조건, 질문 목록, 상대 태스크에 요청하는 API 확인 완료")
         checkRemoval(); print("삭제할 수 있는 조건과 삭제한 뒤의 화면, 확인 문구 확인 완료")
@@ -2719,6 +2720,39 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         // 구현과 테스트를 합쳐 세 개까지 실행한다. 설계는 세지 않고, 기다리는 테스트는 서로 막지 않는다.
         let k = (0..<4).map { _ in UUID() }
         precondition(testable([k[0]:3,k[1]:4,k[2]:1],[k[3]:false]) && !testable([k[0]:3,k[1]:4],[k[2]:true,k[3]:false]) && testable([:],[k[0]:false,k[1]:false,k[2]:false,k[3]:false]))
+    }
+    /// Agent 화면은 테스트를 태스크의 줄로 보여 주고, 실행 중인 수를 자동 테스트의 시작 조건과 같은 기준으로 센다.
+    @MainActor static func checkTesting() {
+        let s = story(), items = (0..<5).map { n in var f = piece(s.id,"t\(n)"); f.step = 4; return f }, ids = items.map { $0.workID! }, agent = Analyst(account:UUID(),cli:"Codex",model:"m",effort:"High",server:"",api:false), queue = AnalysisQueue { _,_,_ in throw CancellationError() }
+        func screen(_ stages:[Int:Int],_ testing:[Int:Bool],waiting:[Int] = []) -> Workspace {
+            Workspace(jobs:Dictionary(uniqueKeysWithValues:stages.map { (ids[$0.key],AnalysisJob(agent:agent,stage:$0.value)) }),waiting:waiting.map { ids[$0] },testing:Dictionary(uniqueKeysWithValues:testing.map { (ids[$0.key],$0.value) }),items:items,stories:[s],unread:[],vaultLink:nil,folders:[:])
+        }
+        func seen(_ w:Workspace) -> String {
+            let counts = w.agentCounts(queue), all = w.works, builds = agentLoads(all.stages,waiting:all.waiting)[1], groups = agentGroups(items,[s],busy:Set(all.stages.keys),waiting:all.waiting,viewing:0)
+            func rows(_ found:[UUID]) -> String { found.map { String(ids.firstIndex(of:$0)!) }.joined() }
+            // 자리가 있다고 보여 줄 때만 기다리는 테스트를 시작한다.
+            precondition(testable(w.jobs.filter { !w.waiting.contains($0.key) }.mapValues(\.stage),w.testing) == (builds.count < builds.limit))
+            return "\(counts.running) \(counts.waiting) \(builds.count)/\(builds.limit) " + groups.map { rows($0.cards) + "|" + rows($0.waits) }.joined(separator:",")
+        }
+        let found = [screen([:],[1:true]),screen([:],[1:false]),screen([0:3,2:1,4:3],[1:true,3:false],waiting:[4]),screen([0:3,2:6],[1:true,3:false]),screen([0:3,2:6,4:4],[1:true])].map(seen)
+        precondition(found == ["1 0 1/3 1|","0 1 0/3 |1","3 2 2/3 012|34","3 1 3/3 012|3","4 0 4/3 0124|"],"\(found)")
+        // 기다리는 테스트는 태스크의 제목과 카드에서도 순서 대기이고, 시작하면 작업 중이다. 테스트가 없는 태스크는 기다리지 않는다.
+        let cards = live(items,[s],tasks:Array(ids[1...2])); cards.testing = [ids[1]:true,ids[2]:false]
+        precondition(ids[0...2].map { cards.queued($0) } == [false,false,true] && [1,2].map { cards.workStatus($0,cards.workState($0)) } == ["작업 중","순서 대기"])
+        // Return을 누르면 그때의 위치에서 태스크를 찾아 열고, ⌘.을 누르면 그 테스트만 중단한다. 창은 화면에 올리지 않는다.
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let w = live(items,[s],agents:true); w.testing = [ids[1]:true,ids[2]:false]; for id in ids[1...2] { w.tasks[id] = Task { try? await Task.sleep(for:.seconds(60)) } }
+        let window = NSWindow(contentRect:NSRect(x:0,y:0,width:724,height:88),styleMask:[.titled],backing:.buffered,defer:true); window.isReleasedWhenClosed = false
+        let view = NSHostingView(rootView:VStack(spacing:0) { w.sessionRow(ids[1]); w.sessionRow(ids[2]) }.frame(width:724)); window.contentView = view; window.makeFirstResponder(view); defer { window.contentView = nil }
+        func press(_ key:String,_ code:UInt16,_ flags:NSEvent.ModifierFlags = []) {
+            let e = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:flags,timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:window.windowNumber,context:nil,characters:key,charactersIgnoringModifiers:key,isARepeat:false,keyCode:code)!
+            if flags.isEmpty || !window.performKeyEquivalent(with:e) { window.sendEvent(e) }
+            let end = Date().addingTimeInterval(0.2); repeat { view.layoutSubtreeIfNeeded(); RunLoop.main.run(until:Date().addingTimeInterval(0.02)) } while Date() < end
+        }
+        w.items.insert(items[0],at:0); w.items[0].workID = UUID(); press("\t",48); press("\r",36)
+        precondition(!w.showAgents && w.openStory == nil && w.index == 2 && w.f.workID == ids[1] && w.selected == 4,"연 태스크: \(w.showAgents) \(w.index) \(w.selected)")
+        press(".",47,.command); precondition(w.tasks[ids[1]]!.isCancelled && !w.tasks[ids[2]]!.isCancelled)
+        w.showAgents = true; press("\t",48); press("\r",36); press(".",47,.command); precondition(!w.showAgents && w.f.workID == ids[2] && w.tasks[ids[2]]!.isCancelled,"기다리는 테스트")
     }
     /// 승인 창을 연 뒤에 바뀐 태스크는 승인하지 않고, 켜 둔 태스크만 승인한다.
     @MainActor static func checkApprovals() throws {

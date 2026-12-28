@@ -227,6 +227,7 @@ extension Workspace {
     /// 동시에 실행하는 수를 넘으면 같은 종류의 앞선 작업이 끝날 때까지 기다린다. jobs에 넣은 뒤에 부르고, 이어받은 작업에서는 부르지 않는다.
     func turn(_ id:UUID) async throws {
         outputs[id] = "다른 작업이 끝나면 시작합니다."
+        try await waitTurn(id,in:$waiting) { works.stages }
         outputs[id] = nil; jobs[id] = jobs[id].map { $0.renewed(Analyst.current($0.stage)) }
     }
     /// undone에는 고친 파일을 되돌린 결과를 넣는다. 실패 안내의 다음 줄에 붙인다.
@@ -419,6 +420,11 @@ extension Workspace {
 func agentLimit(_ stage:Int) -> Int { stage < 3 ? 5 : 3 }
 /// 자동으로 실행하는 테스트를 지금 시작해도 되는지. running은 순서를 기다리지 않는 작업의 단계이고 testing은 실행하는 테스트이다(값은 시작했는지).
 /// 기다리는 테스트도 turn에서 실행 중인 수에 들어가므로, 자리가 나면 새 에이전트보다 먼저 시작한다.
+func testable(_ running:[UUID:Int],_ testing:[UUID:Bool]) -> Bool { let all = allWorks(running,testing), build = agentLoads(all.stages,waiting:all.waiting)[1]; return build.count < build.limit }
+/// 에이전트의 작업과 테스트를 합친 작업별 단계와 순서를 기다리는 작업. 테스트는 언제나 구현과 테스트에 들어가고, 시작하지 않았으면 순서를 기다린다.
+func allWorks(_ jobs:[UUID:Int],_ testing:[UUID:Bool],waiting:[UUID] = []) -> (stages:[UUID:Int],waiting:[UUID]) {
+    (jobs.merging(testing.mapValues { _ in 4 }) { stage,_ in stage },waiting + testing.filter { !$0.value }.keys)
+}
 /// waiting에 넣은 순서대로 차례를 기다린다. jobs는 작업별 단계이고, 같은 종류의 작업만 세므로 다른 종류의 앞선 작업은 기다리지 않는다. 실행 중인 수는 jobs에서 기다리는 작업을 뺀 수이므로 이어받은 작업도 센다. 취소하면 순서에서 빠진다.
 @MainActor func waitTurn(_ id:UUID,in waiting:Binding<[UUID]>,jobs:() -> [UUID:Int]) async throws {
     waiting.wrappedValue.append(id)
