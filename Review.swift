@@ -76,10 +76,12 @@ extension Workspace {
         }
     }
     var overview: some View {
+        let finding = jobs[f.workID]?.designs == true, busy = jobs[f.workID]?.stage == 0 && !finding
         let rows = f.allRequirements
         let summary = f.analysisSummary ?? rows.first?.detail
         return VStack(alignment:.leading,spacing:16) {
             HStack {
+                badge(finding ? "디자인 근거 찾는 중" : busy ? "분석 중" : rows.isEmpty ? "분석 전" : f.hasAnalysis ? "AI 분석" : "직접 작성",purple)
                 Text(summary ?? (busy ? "에이전트가 원문에서 요구사항과 사용자 시나리오를 정리하고 있습니다." : "분석을 시작하면 에이전트가 원문을 검토합니다.")).bold()
                 Spacer()
                 if let url = f.source { Link("원본 티켓 ↗",destination:url) }
@@ -95,6 +97,13 @@ extension Workspace {
                 Text(f.title).bold()
                 Button("입력한 원문 보기") { tab = 3 }
             } else {
+                if f.drafted != nil {
+                    HStack(spacing:10) {
+                        if f.step == 0 { Button("요구사항 편집") { show("요구사항 작성") }.disabled(busy || finding) }
+                        DesignFindButton(project:f.project,blocked:designBlock(f)) { findDesigns(index) }
+                    }
+                    if let notice = designNotices[f.workID] { Text(verbatim:notice).fixedSize(horizontal:false,vertical:true) }
+                }
                 requirementRows
                 if !f.questions.isEmpty {
                     Text("결정할 사항").font(.headline)

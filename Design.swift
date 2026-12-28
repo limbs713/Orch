@@ -518,6 +518,7 @@ extension Workspace {
         return VStack(alignment:.leading,spacing:16) {
             if f.step > stage { badge("승인 완료",purple) }
             if plans.isEmpty {
+                Label(jobs[f.workID].map({ $0.designs != true }) == true && f.step == stage ? "에이전트가 설계를 작성하고 있습니다." : f.step < stage ? "앞 단계를 승인하면 설계를 시작할 수 있습니다." : "아직 작성된 설계가 없습니다.",systemImage:"doc.text")
             }
             else if page == 0 {
                 if stage == 1 {

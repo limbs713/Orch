@@ -28,6 +28,8 @@ struct AnalysisJob: Codable, Identifiable {
     var retried:Bool?
     /// 태스크를 나눈 결과에서 빠진 줄을 배정하는 작업의 내용. 앱을 다시 실행해 이어받아도 앞에서 나눈 결과를 잃지 않도록 작업과 함께 저장한다.
     var supplement:Supplement?
+    /// 요구사항은 그대로 두고 디자인 근거만 찾는 작업인지. 앱을 다시 실행해도 이어받지 않는다.
+    var designs:Bool?
     /// "중단" 버튼의 도움말. 작업을 모두 버리지 않을 때만 있다.
     var stopHelp:String { supplement == nil ? "" : "나눈 결과는 그대로 두고 빠진 내용의 배정만 멈춥니다." }
     /// 작업을 시작할 때의 시간 제한(분). 실행하는 동안 설정을 바꿔도 이 값을 쓴다.
@@ -78,6 +80,7 @@ struct AnalysisJob: Codable, Identifiable {
         }
     }
     /// 차례가 왔을 때 지금 선택한 에이전트로 다시 만든 작업. 기다리는 동안 설정이 바뀌었으면 예전 에이전트로는 실행할 수 없다. 시작 시각도 지금으로 바뀐다.
+    func renewed(_ agent:Analyst?) -> AnalysisJob { var job = AnalysisJob(id:id,agent:agent ?? self.agent,stage:stage); job.designs = designs; return job }
     /// 작업 폴더를 만들고 작업을 저장한다. 이 뒤에 앱이 종료되면 restore로 다시 읽는다. 실행하기 전에 미리 저장한 작업이면 폴더가 이미 있다.
     func store() throws {
         let fm = FileManager.default
@@ -471,6 +474,8 @@ extension AnalysisJob {
         task.standardOutput = writer
         task.standardError = try FileHandle(forWritingTo:file("stderr"))
         // 앱을 종료해서 남은 분석 에이전트는 다시 실행한 앱이 이어받지 않고 사본을 지우므로, 읽던 사본이 없어지면 스스로 끝낸다.
+        // 디자인 근거를 찾는 작업은 사본이 없으므로 앱이 종료되었는지 확인한다.
+        func stopped() -> Bool { designs == true && kill(owner,0) != 0 || FileManager.default.fileExists(atPath:file("cancel").path) || !FileManager.default.fileExists(atPath:directory.path) || writes != true && root.map { !FileManager.default.fileExists(atPath:$0) } == true }
         guard !stopped() else { throw CancellationError() }
         try task.run()
         // 워커가 먼저 죽으면 앱이 이 기록으로 에이전트를 찾아 끝낸다. 쓰지 못해도 워커가 끝낼 수 있으므로 계속한다.

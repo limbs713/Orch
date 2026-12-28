@@ -336,6 +336,7 @@ struct Workspace: View {
     @State var testing: [UUID:Bool] = [:]   // 실행하는 테스트 명령. 값은 시작했는지이고, 자동으로 실행하는 테스트는 자리가 날 때까지 false이다.
     @State var preparing = Set<UUID>()   // 작업 폴더를 준비하는 태스크
     @State var paneError = ""
+    @State var designNotices: [UUID:String] = [:]   // 스토리마다 마지막으로 디자인 근거를 찾은 결과. 저장하지 않는다.
     @State var settingsProject = ""
     @State var editIndex = 0
     @State var cause = 0
@@ -416,6 +417,7 @@ struct Workspace: View {
                 }.padding(.horizontal,26).frame(height:54)
                 Divider()
                 ScrollView {
+                    DiagramSection(state:stage,f:f,selected:selected,agentStage:jobs[f.workID].flatMap { $0.designs == true ? nil : $0.stage },openAgent:{ showAgents = true },select:{ selected = $0; tab = 0 },compare:{ pair = $0; show("설계와 테스트 비교") },reviewComments:reviewComments,queued:queued(f.workID)) { taskTitle } note: { taskNotes } lower: {
                         VStack(alignment:.leading,spacing:16) {
                         HStack {
                             Text("0\(selected+1)").font(.headline).foregroundStyle(purple)

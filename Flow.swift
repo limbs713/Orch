@@ -334,6 +334,8 @@ extension Feature {
         let previous = allRequirements
         return previous.indices.allSatisfy { spunOff?.contains(requirementID(at:$0)) != true || (rows.indices.contains($0) && rows[$0].name == previous[$0].name) }
     }
+    /// screens는 지금 등록된 디자인 화면이다. 에이전트가 고른 화면의 형식이 틀려도 분석은 받아들인다.
+    mutating func acceptAnalysis(_ text: String,screens:[DesignScreen] = []) throws {
         struct Output: Decodable {
             let summary: String
             let requirements: [Requirement]
@@ -375,10 +377,13 @@ extension Feature {
         }
         designLevel = 0
         analysisSummary = result.summary
+        let previous = (drafted ?? []).map { (name:$0.name,links:$0.designs ?? []) }
         drafted = result.requirements.map { r in
+            // 응답의 designs는 쓰지 않고 연결한 화면을 이어 준다. 에이전트가 찾은 화면은 응답에 새로 고른 화면이 있으면 아래의 linkAnalyzed가 바꾼다. 이름이 같은 요구사항이 여러 개이면 모두 합친다.
             var r = r; let kept = previous.filter { $0.name == r.name }.flatMap(\.links).reduce(into:[DesignLink]()) { links,link in if !links.contains(where:{ $0.screen == link.screen }) { links.append(link) } }
             r.designs = kept.isEmpty ? nil : kept; return r
         }
+        let lost = previous.filter { old in !result.requirements.contains { $0.name == old.name } }.reduce(0) { $0 + $1.links.count { $0.reason == nil } }
         nonfunctional = result.nonfunctional
         decisions = result.decisions
         func cited(_ rows:Lossy<[QualityRequirement]>?) -> [QualityRequirement]? {
@@ -390,6 +395,7 @@ extension Feature {
         answers = answers?.filter { prompts.contains($0.key) }
         edits = nil; proposal = nil; addedIDs = nil; unusedLines = nil; amendmentError = nil   // 전체를 다시 분석했으면 앞의 요청을 더하지 못했다는 안내는 필요 없다.
         history.append("Analyst · 기능 요구사항 \(result.requirements.count)건과 사용자 시나리오 \(scenarioCount)건 분석 완료")
+        if let text = linkAnalyzed(text,screens) { history.append(text) }
         if lost > 0 { history.append("이름이 바뀌거나 없어진 요구사항의 디자인 근거 \(lost)개를 이어 주지 못했습니다. 필요하면 다시 추가해 주세요.") }
     }
     var shortTitle: String { title }

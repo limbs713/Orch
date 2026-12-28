@@ -281,6 +281,7 @@ struct NoticeWatch: ViewModifier {
     }
 }
 extension Workspace {
+    /// 디자인 근거를 찾는 작업은 단계를 바꾸지 않으므로 실행 중으로 보지 않는다. 그러지 않으면 끝날 때 이미 알린 할 일을 다시 알린다.
     /// 사용자가 지금 보고 있는 스토리
         guard NSApplication.shared.isActive, NSApplication.shared.keyWindow != nil, !["설정","프로젝트 설정","새 스토리"].contains(modal) else { return nil }
         guard showAgents else { return openedStory?.id ?? f.workID }

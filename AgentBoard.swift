@@ -112,6 +112,7 @@ extension Workspace {
     func agentInfo(_ id:UUID,_ stage:Int) -> (name:String,title:String,work:[(id:String,name:String)]) {
         if let story = stories[id] { return (story.title,jobs[id]?.supplement == nil ? story.work : "빠진 내용 배정",[]) }
         let item = items[id], (title,ids) = item.agentWork(stage)
+        if jobs[id]?.designs == true { return (item.agentName,"디자인 근거를 찾고 있습니다",[]) }
         return (item.agentName,title,zip(ids,item.activeRequirements.map(\.name)).map { (id:$0,name:$1) })
     }
     /// 지금 하는 일 한 줄. 에이전트가 끝났거나 아직 응답이 없으면(current가 nil) 앱이 알린 상태의 마지막 줄을 쓴다.
@@ -168,6 +169,7 @@ extension Workspace {
                 Divider()
                 ApprovalCard(requests:commandRequests(id),unit:item.unit,root:item.workPath,repository:folderTitle(item.config.path,in:ProjectConfig.load(item.project).folders.map(\.path)),queue:Command.queue(queuedBuilds,asking:jobs.values.count { requests[$0.id]?.isEmpty == false })) { answer($0,to:$1) }.id(job.id).padding(16).layoutPriority(1)
             }
+            if !split && job.designs != true {   // 디자인 근거를 찾는 작업은 다시 시작하지 않으므로 추가 지시를 받지 않는다.
                 Divider()
                 ExtraInstruction { text in instructions[id] = text; tasks[id]?.cancel() }.disabled(instructions[id] != nil).padding(16)
             }
