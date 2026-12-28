@@ -342,6 +342,7 @@ extension Workspace {
     var versionView: some View {
         DesignComparison(feature:f, busy:tasks[f.workID] != nil) { target in
             guard tasks[f.workID] == nil else { return }
+            change { $0.snapshot("\(stages[target]) 재검토 전"); $0.invalidate(after:target); $0.reopen(target,reason:"설계 변경 및 재승인"); $0.analysisError = nil }
             save(); focus(index); modal = ""
         }
     }
@@ -358,6 +359,7 @@ private struct DesignComparison: View {
     init(feature:Feature,busy:Bool,reopen:@escaping (Int)->Void) {
         self.feature = feature; self.busy = busy; self.reopen = reopen
         // 상대 API가 정해지기를 기다리는 중이면 요구사항은 그대로 두고 API 설계부터 다시 한다.
+        target = feature.taskID == nil && (feature.awaitedAPIs.isEmpty || feature.step < 2) ? 0 : 1
     }
     var body: some View {
         let versions = feature.versions ?? []
@@ -390,6 +392,7 @@ private struct DesignComparison: View {
             }
                 Divider()
                 HStack {
+                    OrchSelect("다시 검토할 단계",selection:$target,options:((feature.taskID == nil ? 0 : 1)..<min(feature.step,3)).map { ($0,stages[$0]) }).frame(width:280)
                     Spacer(); Button("재검토 시작") { confirm = true }.buttonStyle(OrchButton(.danger)).disabled(busy)
                 }
                 Text("\(stages[target])부터 다시 승인해야 합니다. 이후 설계와 구현·테스트 기록은 초기화되며, 작업 폴더의 파일은 유지됩니다.").font(.callout)

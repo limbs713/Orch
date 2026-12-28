@@ -346,6 +346,7 @@ struct Workspace: View {
     @State var stories = restore([Story].self,key:storiesKey).value ?? []
     @State var unread = unreadNotices()
     @State var index = 0
+    @State var group: UUID?   // 태스크 화면에서 고른 기능
     @State var selected = 1
     @State var tab = 0
     @State var modal = ""
@@ -385,6 +386,9 @@ struct Workspace: View {
         resumeSplits(); resumeHelps()
     }
     /// 태스크나 기존 스토리를 연다. story를 넘기면 그 스토리의 화면을 연다. 첫 스토리를 나누는 중이라 태스크가 하나도 없으면 스토리 화면을 연다.
+    /// 기능별로 진행하는 태스크이면 고른 기능을 유지하고, 다른 태스크를 열면 첫 기능을 고른다.
+    func focus(_ i:Int,story:UUID? = nil,group next:UUID? = nil) {
+        if items.indices.contains(i) { group = next ?? (i == index && group.flatMap { items[i].slice($0) } != nil ? group : (items[i].groups ?? []).first { items[i].slice($0.id) != nil }?.id) }
     var body: some View {
         HStack(spacing:0) {
             sidebar.frame(width:224).background(mist)
@@ -471,6 +475,7 @@ struct Workspace: View {
                 }
             } else if modal == "설계 편집" {
                 PlanEditor(plan:f.plans[editIndex],stage:f.step) { updated in
+                    change { $0.saveEdit(updated,at:editIndex) }
                     save(); syncDocuments(index); modal = ""
                 }
             } else if modal == "요구사항 변경 검토" { amendmentReview
@@ -639,6 +644,8 @@ struct Workspace: View {
                     else { Button("요구사항 추가") { show("요구사항 추가") }.disabled(amendBlock(f) != nil) }
                 }
                 Button("현재 단계로 돌아가기") { focus(index) }
+            } else if f.grouped && f.step > 0 {
+                Text("결정할 사항에 답하면 설계를 시작합니다.").foregroundStyle(amber); Spacer(); Button("결정하기") { showDecisions(index) }
             } else if f.managed && (4...6).contains(f.step) && jobs[f.workID] == nil {
                 testControls
             } else if f.held && jobs[f.workID] == nil && f.analysisError == nil {
@@ -660,6 +667,7 @@ struct Workspace: View {
                     Button { tab = 1 } label: {
                         Label("\(f.spunOff?.isEmpty == false ? "별도로 진행하거나 보류된" : "보류된") 요구사항을 제외하고 \(f.activeRequirements.count)개만 설계합니다.  ›",systemImage:"pause.circle")
                     }.buttonStyle(.plain).foregroundStyle(amber)
+                } else if f.step > (f.taskID == nil ? 0 : 1) { backButton }
                 Spacer()
                 Button("수정 요청") { show("수정 요청") }
                 if f.hasNextResult { Button("\(stages[f.step+1]) 다시 실행") { advance(index,rerun:true) }.disabled(blocker != nil) }
@@ -748,6 +756,7 @@ struct Workspace: View {
         switch modal {
         case "실패 원인":
             if target < 4 { startAnalysis(index) }
+        case "수정 요청": change { $0.revise(note) }; tab = 0
             startAnalysis(index)
         case "리뷰 의견 반영":
             // 다른 브랜치에서는 구현과 테스트를 시작하지 못하고 테스트 결과만 지워진다. 화면을 그릴 때마다 git을 실행하지 않도록 여기에서만 확인한다.

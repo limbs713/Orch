@@ -2728,6 +2728,11 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         precondition(w.items.count == 2 && w.items[0].step == 1 && started(w,0) && started(w,1) && w.items[0].slice(g[2]) == nil && w.items[0].deferred == [question] && w.workState(0) == .attention)
         // 보류한 질문에 답하면 같은 태스크에서 그 기능을 시작한다.
         w.items[0].decide(question,answer:"a"); w.splitHeld(0); precondition(w.items.count == 2 && started(w,2) && w.items[0].slice(g[2])!.requirements.map(\.name) == ["요구 2"])
+        // 화면에서 고른 기능의 버튼은 그 기능에만 적용된다. 요구사항 단계로는 돌아가지 않고, 다른 기능을 고르면 보이는 내용이 바뀐다.
+        let shown = live(w.items,[s],locked:false); shown.focus(0,group:g[1]); precondition(shown.activeGroup == g[1] && shown.f.requirements.map(\.name) == ["요구 1"] && shown.groupRow(0,shown.items[0].groups![1]).state == .attention)
+        shown.items[g[1]].analysisError = nil; try shown.items[g[1]].acceptDesign(design(shown.f,["GET /s"]),stage:1); shown.goBack(); precondition(shown.f.step == 1); shown.advance(0); precondition(shown.items[0].groups?.map(\.step) == [1,2,1] && shown.f.step == 2 && shown.selected == 2)
+        shown.goBack(); precondition(shown.f.step == 1 && shown.items[0].groups?.map(\.step) == [1,1,1]); shown.show("수정 요청"); shown.note = "고쳐 주세요."; shown.apply(); precondition(shown.items[0].slice(g[1])!.revisions[1] == "고쳐 주세요." && shown.items[0].slice(g[0])!.revisions.isEmpty)
+        shown.unread = ["저장 복원 실패"]; shown.focus(1); precondition(shown.activeGroup == nil && shown.f.title == "frontend"); shown.focus(0); precondition(shown.activeGroup == g[0])
         // 두 기능이 번갈아 끝나도 서로의 결과를 지우지 않는다. 상대 태스크는 세 API가 모두 승인되어야 설계를 시작한다.
         for i in 0..<3 { w.items[g[i]].analysisError = nil; w.items[g[i]].analysisState = nil }
         let tasks = [1,0].map { i in Task { @MainActor in for _ in 0..<3 { w.items[g[i]].history.append("기록 \(i)"); await Task.yield() }; try! w.items[g[i]].acceptDesign(design(w.items[g[i]],[path(i)]),stage:1) } }; for t in tasks { await t.value }

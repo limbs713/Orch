@@ -38,6 +38,8 @@ extension Workspace {
     }
 
     func advance(_ i:Int,group:UUID? = nil,rerun:Bool = false,manual:Bool = false) {
+        // 화면에서 고른 기능의 버튼은 태스크의 위치만 넘긴다.
+        if let group = group ?? (i == index && items[i].grouped ? activeGroup : nil) { advanceGroup(i,group,rerun:rerun,manual:manual); return }
         let old = items[i].step
         guard !locked, tasks[items[i].workID] == nil, items[i].ready, items[i].blocker == nil else { return }
         if old < 3 && items[i].managed { items[i].snapshot("\(stages[old]) 승인") }
@@ -59,6 +61,7 @@ extension Workspace {
         let old = f.step
         items[i].absorb(f,id); save()
         guard moved else { return }
+        if index == i && showsWork && activeGroup == id && selected == old { focus(i) }
     }
     /// 답할 것이 없는 기능을 모두 승인하고 설계를 시작한다. 요구사항을 승인할 때와, 보류한 질문에 답했을 때 부른다.
     func startGroups(_ i:Int) {
@@ -73,6 +76,8 @@ extension Workspace {
         }
     }
     func goBack() {
+        guard !locked, !f.grouped, tasks[f.workID] == nil, jobs[f.workID] == nil, ((f.taskID == nil ? 1 : 2)...3).contains(f.step) else { return }   // 기능은 요구사항 단계로 돌아가지 않는다.
+        change { if $0.managed { $0.snapshot("\(stages[$0.step-1]) 재검토 전") }; $0.goBack() }; save(); focus(index)
     }
     /// Adds the feature split off from answered holds (its own work space) and starts its design.
     func splitHeld(_ i:Int) {
@@ -133,6 +138,7 @@ extension Workspace {
     }
     /// group을 넘기면 그 기능만 실행한다. 작업의 키(id)는 태스크의 workID나 기능의 id이고, 값은 items[id]로 읽고 쓴다.
     func startAnalysis(_ i:Int,group:UUID? = nil,resume:AnalysisJob? = nil,stage requested:Int? = nil) {
+        if group == nil, resume == nil, requested == nil, i == index, items[i].grouped, let own = activeGroup { startAnalysis(i,group:own); return }
         let stage = resume?.stage ?? requested ?? work(i,group).step
         guard group.map({ items[i].slice($0) != nil }) ?? (!items[i].grouped || stage == 0) else { return }
         // A stage-0 job after review analyzes added requirements only; it must not change or block this pipeline.
