@@ -428,6 +428,7 @@ enum Worktree {
     #endif
     /// 분석용 사본을 두는 곳. 임시 폴더를 함께 쓰면 다른 사용자 폴더로 실행한 Orch나 검사 프로그램이 실행 중인 앱의 사본을 지울 수 있다.
     static let copies = home.deletingLastPathComponent().appendingPathComponent(home.lastPathComponent + "-Sources")
+    struct Problem: LocalizedError {
         var errorDescription: String?
         init(_ text:String) { errorDescription = text }
     }
@@ -812,7 +813,10 @@ enum Worktree {
             return name
         }
     }
+    /// 기능의 상태를 고정하는 ref. kind는 start나 shelf이다.
+    static func groupRef(_ task:UUID,_ group:UUID,_ kind:String) -> String { "refs/orch/\(task)/\(group)/\(kind)" }
     /// 읽지 못한 폴더는 제외하지만 worktree를 읽지 못하면 실패한다. 실패하거나 취소되면 사본을 남기지 않는다.
+    static func copySources(_ folders:[ProjectConfig],id:UUID,worktree:URL? = nil,tree:String? = nil) throws -> SourceCopy {
         let base = copies.appendingPathComponent(id.uuidString)
         do {
             for url in [copies,base] { try fm.createDirectory(at:url,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700]) }
@@ -921,9 +925,12 @@ enum Worktree {
         return relative.split(separator:"/").contains { url.appendPathComponent(String($0)); return (try? fm.destinationOfSymbolicLink(atPath:url.path)) != nil }
     }
     /// 같은 디스크 파일이면 같은 값: 심볼릭 링크를 풀고 유니코드 정규화와 대소문자 무시(APFS 기본값)를 적용한다.
+    static func key(_ path:String,_ root:URL) -> String {
         URL(fileURLWithPath:path.hasPrefix("/") ? path : root.path + "/" + path).resolvingSymlinksInPath().path.precomposedStringWithCanonicalMapping.lowercased()
     }
+    typealias Difference = (status:String,path:String,old:String,new:String)
     /// 두 tree에서 내용이나 권한이 다른 파일. old와 new는 내용의 Git 객체 번호이다.
+    static func compare(_ root:URL,_ old:String,_ new:String) throws -> [Difference] {
         guard old != new else { return [] }
         let listing = try git(root,["diff","--raw","--no-abbrev","-z","--no-renames",old,new],limit:20_000_000)
         guard !listing.hasSuffix("일부 변경 내용만 표시합니다.") else { throw Problem("변경된 파일이 너무 많아 확인할 수 없습니다.") }
@@ -1104,6 +1111,7 @@ enum Worktree {
     }
     /// 복원을 모두 끝낸 뒤에 추가된 파일을 지운다. 파일마다 Git을 실행하면 200개에 약 30초가 걸리므로 묶어서 처리하고, 묶음이 크면 그동안 사용자가 고친 파일을 덮어쓰므로 100개나 약 20MB까지만 묶는다.
     /// skip은 묶음을 복원하기 바로 전과 파일을 지우기 바로 전에 부른다. true이면 그 파일을 그대로 둔다. 되돌린 파일은 done에 넣는다.
+    static func restore(_ root:URL,to snapshot:String,_ found:[Difference],done:inout [String],skip:(String) -> Bool = { _ in false }) throws {
         let list = fm.temporaryDirectory.appendingPathComponent("orch-paths-\(UUID().uuidString)"), index = fm.temporaryDirectory.appendingPathComponent("orch-index-\(UUID().uuidString)")
         defer { for url in [list,index] { try? fm.removeItem(at:url) } }
         // `git restore`는 작업 폴더만 복원해도 index를 잠그므로, 사용자가 Git을 실행하는 중에도 복원하도록 사본을 쓴다. index가 없으면 사본 없이 빈 index로 복원한다.

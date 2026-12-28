@@ -532,6 +532,7 @@ struct Workspace: View {
                 // 요청한 작업을 이어서 하는 것이므로 창이 열려 있어도 시작한다.
                 for i in items.released { startAnalysis(i) }
                 for (i,id) in items.releasedGroups { startAnalysis(i,group:id) }
+                for i in items.indices { startBuild(i) }
                 splitNew()
             }
         }

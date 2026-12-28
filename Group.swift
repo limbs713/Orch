@@ -9,6 +9,11 @@ struct WorkGroup: Codable, Identifiable {
     var needs: [UUID]?            // 먼저 구현해야 하는 기능
     var provides, uses: [String]? // 만드는 API와 다른 태스크에서 받아 쓰는 API
     var state: GroupState?        // 요구사항을 승인하기 전에는 없다.
+    // 아래의 값은 absorb가 GroupState를 새로 만들어도 남아야 하므로 여기에 둔다.
+    var work: GroupWork?
+    var touched: [String]?        // 잠금을 푼 뒤에도 남기는, 이 기능이 고친 파일
+    var designed: Date?           // 상세 설계를 승인한 시각
+    var shelf: String?            // 보관한 커밋. 아직 쓰지 않는다.
     var step: Int? { state?.step }
 }
 /// 기능마다 따로 진행하는 값. Feature의 같은 이름의 값과 뜻이 같다. 값을 추가하면 Feature.groupLinks에도 넣는다.
@@ -55,6 +60,9 @@ extension Feature {
     private var partLoose: [UUID]? { get { part?.loose } set { part?.loose = newValue } }
     private var partSeen: [UUID:[String]]? { get { part?.seen } set { part?.seen = newValue } }
 
+    #if CHECK
+    #else
+    #endif
     /// 기능마다 따로 진행하는 중인지. 예전 태스크와 이미 합친 태스크는 아니다.
     var grouped: Bool { groups?.isEmpty == false && merged != true }
     /// 번호로 나누는 값의 키(요구사항의 위치, 테스트 ID의 앞부분)가 ids에 속하는지
@@ -279,6 +287,7 @@ enum GroupCheck {
         let labels = Set(Mirror(reflecting:f).children.compactMap(\.label)), linked = Set(Feature.groupLinks.map(\.name).filter { !$0.contains(".") })
         precondition(labels == shared.union(linked) && shared.isDisjoint(with:linked),"묶는 방법을 정하지 않은 값: \(labels.symmetricDifference(shared.union(linked)))")
         precondition(Set(Mirror(reflecting:GroupState()).children.compactMap(\.label)) == Set(Feature.groupLinks.map { $0.name.replacingOccurrences(of:"part.",with:"") }) && Feature.groupLinks[0].name == "step")
+        // 나중에 추가한 값이 있는 데이터와 없는 예전 데이터를 모두 읽는다.
         // 분석의 답: 모든 요구사항이 한 번씩 있어야 하고, 서로 기다리면 합친다.
         let ids = (1...4).map { String(format:"FR-%02d-01",$0) }
         func read(_ rows:String) -> [WorkGroup]? { WorkGroup.read("{\"groups\":[\(rows)]}",requirements:ids) }

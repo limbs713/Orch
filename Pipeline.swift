@@ -75,6 +75,7 @@ extension Workspace {
         for id in ids { startAnalysis(i,group:id) }
     }
     /// 단위 테스트를 만들거나 실행한다. 구현을 마치고 넘어왔을 때와 테스트를 만든 뒤에 부른다. 실패하면 멈추고 다시 부르지 않는다.
+    func continueUnit(_ i:Int,group:UUID? = nil) {
         case nil: break
         }
     }
@@ -90,6 +91,7 @@ extension Workspace {
         items.adopt(item); save(); startAnalysis(items.count-1)
     }
     /// automatic이면 구현과 테스트의 동시 실행 수에 자리가 날 때까지 기다리고, 통과하면 다음 단계로 넘어간다. 사용자가 직접 실행하면 바로 시작하고 그 단계에 머문다.
+    func runTests(_ i:Int,group:UUID? = nil,automatic:Bool = false) {
         }
         outputs[id] = automatic ? "다른 작업이 끝나면 테스트를 실행합니다." : "테스트 준비 중"; testing[id] = !automatic; save()
         let asked = Date()

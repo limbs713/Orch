@@ -872,6 +872,7 @@ enum Automation {
             precondition(names.allSatisfy { prompt.contains("\"name\":\"\($0)\"") } && prompt.contains("\"reason\":\"app/src/a.ts 확인\"") && prompt.components(separatedBy:"\"change\":\"app/src/b.ts처럼 바꿉니다.\"").count == 5,prompt)
         }
         try checkConditions(root); try checkNotes(kept); try checkExistingTests(kept,root)
+        try await GroupRunCheck.run()
         print("Generation, persistence, execution, rerun, file removal, coverage, cancellation, existing test detection and agent disk changes with revert passed")
     }
     /// 앱이 거부하는 결과와, 그 조건을 알려 주는 지시문의 구절을 짝지어 대조한다. 표에 있는 조건은 코드에서 없애거나 지시문에서 빼면 실패하고, conditions에 문장만 추가하고 위반한 결과를 추가하지 않아도 실패한다.
