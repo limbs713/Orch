@@ -2420,6 +2420,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         let w = live([],[own]), request = Feature(project:project,title:"희망 도서 정책",spec:"",endpoint:"",expected:"")
         func split() async throws -> (text:String,record:String) { let text = try await w.consult(request,stage:0,split:own.id) { _ in }; return (text,w.stories[own.id]?.history.last ?? "") }
         mock.with { $0.files = ["docs/희망 도서 정책.md":"희망 도서 정책 본문"] }
+        let found = try await split(); precondition(found.text.contains("희망 도서 정책 본문") && found.text.contains("요구사항이나 승인한 설계와 다른 내용은 사용하지 마세요.") && found.record == "태스크 나누기 · 관련 문서 1개 참조: 희망 도서 정책",found.record)
         mock.with { $0.failing = { _,_ in "읽기 오류" } }
         let failed = try await split(); precondition(failed.text.isEmpty && failed.record.hasPrefix("태스크 나누기 · 관련 문서를 참조하지 못했습니다. ") && failed.record.contains("읽기 오류"),failed.record)
         try use("B"); mock.with { $0.failing = { _,_ in nil }; $0.log = [] }
