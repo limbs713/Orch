@@ -63,6 +63,78 @@ extension Feature {
     #if CHECK
     #else
     #endif
+    /// 합친 태스크를 다시 기능으로 나눌 수 있는지. 구현 전에 합친 태스크도 5단계부터는 나눌 수 있다. 구현부터 함께 하는 동안(mergeStep 3)에는 나눠도 바로 다시 합쳐지므로 나누지 않는다.
+    var splittable: Bool { Self.mergeStep >= 5 && merged == true && groups?.isEmpty == false && (5...6).contains(step) }
+    /// 합친 태스크를 다시 기능으로 나눈다. 모든 기능을 단위 테스트까지 통과한 것으로 두므로, 돌려보낸 기능이 없으면 다음에 settleGroups가 다시 합친다. 실패하면 false이고 아무것도 바꾸지 않는다.
+    mutating func resplit() -> Bool {
+        guard splittable, let list = groups, list.allSatisfy({ $0.state != nil }) else { return false }
+        // 합친 뒤에 요구사항이 바뀌어 기능을 정할 수 없으면 나누지 않는다.
+        let ids = list.flatMap(\.ids), rows = requirementIndices, active = Set(rows.map { requirementID(at:$0) })
+        guard Set(ids).count == ids.count, active.isSubset(of:ids), list.allSatisfy({ !active.isDisjoint(with:$0.ids) }) else { return false }
+        var next = self, cut = self; next.merged = nil; next.failed = false; next.analysisError = nil; next.testError = nil
+        // 코드가 바뀔 것이므로 통합 테스트와 시스템 테스트의 결과를 지운다. 직접 확인한 통과는 reopen처럼 남긴다.
+        for test in checks(5) + checks(6) where !(test.manual && result(test.id) == "통과") { next.results?[test.id] = nil; next.observations?[test.id] = nil }
+        // 1~4단계의 값은 기능에, 나머지는 태스크에 둔다. 양쪽에 두면 다시 합칠 때 겹친다.
+        func divide<T>(_ key:WritableKeyPath<Feature,[Int:T]?>) {
+            let all = self[keyPath:key] ?? [:], own = all.filter { (1...4).contains($0.key) }, rest = all.filter { !(1...4).contains($0.key) }
+            cut[keyPath:key] = own.isEmpty ? nil : own; next[keyPath:key] = rest.isEmpty ? nil : rest
+        }
+        divide(\.testFiles); divide(\.executionLogs); divide(\.commandChanges); divide(\.refused); divide(\.vaultReferences)
+        next.step = 4
+        func owns(_ g:WorkGroup,_ object:APIObject) -> Bool { g.state?.apiObjects?.contains { object.name == "\($0.name)(\(g.name))" || object.name == $0.name && object.fields.map(\.line) == $0.fields.map(\.line) } == true }
+        for (i,g) in list.enumerated() {
+            var state = g.state!
+            state.step = 4; state.gates = gates; state.revisions = [:]; state.failed = false; state.designLevel = 2; state.held = nil; state.loose = part?.loose
+            state.analysisError = nil; state.testError = nil; state.pendingJob = nil; state.runStarted = nil; state.repairCount = nil; state.repairReason = nil
+            state.stageTimes = nil   // 태스크의 합계에 이미 들어 있다.
+            let notes = (jobInstructions ?? [:]).filter { (1...4).contains($0.key) }; if !notes.isEmpty { state.jobInstructions = (state.jobInstructions ?? [:]).merging(notes) { $1 } }
+            // 합칠 때 이름을 바꾼 객체는 바꾼 이름으로 돌려준다. 설계(edits)도 바꾼 이름을 쓴다.
+            let objects = (apiObjects ?? []).filter { o in owns(g,o) || !list.contains { owns($0,o) } }; state.apiObjects = objects.isEmpty ? nil : objects
+            // 버전과 메모는 기능 이름을 붙이기 전의 값을 돌려주고 태스크에서 뺀다. 그러지 않으면 다시 합칠 때 두 번 들어간다.
+            for v in state.versions ?? [] { next.versions?.removeAll { $0.label == "\(g.name) · \(v.label)" && $0.date == v.date } }
+            for (stage,note) in state.stageNotes ?? [:] {
+                func take(_ key:WritableKeyPath<StageNote,[String]?>) -> [String]? {
+                    let kept = (note[keyPath:key] ?? []).filter { next.stageNotes?[stage]?[keyPath:key]?.contains("\(g.name): \($0)") == true }
+                    next.stageNotes?[stage]?[keyPath:key]?.removeAll { line in kept.contains { line == "\(g.name): \($0)" } }
+                    return kept.isEmpty ? nil : kept
+                }
+                let own = StageNote(unverified:take(\.unverified),suggestions:take(\.suggestions)); state.stageNotes?[stage] = own.sections.isEmpty ? nil : own
+            }
+            next.groups?[i].state = state
+        }
+        if next.versions?.isEmpty == true { next.versions = nil }
+        next.stageNotes = next.stageNotes?.filter { !$0.value.sections.isEmpty }; if next.stageNotes?.isEmpty == true { next.stageNotes = nil }
+        for (i,g) in list.enumerated() { let step = next.slice(g.id)?.nextStep; next.groups?[i].state?.step = step }
+        // 기능의 예전 값을 합쳤을 때 태스크의 지금 값이 되면 예전 값을 쓰고, 합친 뒤에 바뀌었으면 모든 기능이 지금 값을 가진다.
+        var again = next; again.mergeGroups()
+        let same: [String:Bool] = ["architectureData":again.architectureData == architectureData,"apiCommon":again.apiCommon?.headers == apiCommon?.headers && again.apiCommon?.version == apiCommon?.version,"designFolders":again.designFolders == designFolders,"vaultReferences":again.vaultReferences == vaultReferences,
+            "testFiles":again.testFiles == testFiles,"executionLogs":again.executionLogs == executionLogs,"commandChanges":again.commandChanges == commandChanges,"refused":again.refused == refused,"implementationNote":again.implementationNote == implementationNote,
+            "unitEvidence":again.unitEvidence == unitEvidence,"qualityConfirmed":again.qualityConfirmed == qualityConfirmed,"part.apis":again.part?.apis == part?.apis,"part.seen":again.part?.seen == part?.seen]
+        let done = Set(rows.enumerated().filter { completedTasks?.contains($0.offset) == true }.map(\.element)), date = Date()
+        for (i,g) in list.enumerated() {
+            for link in Self.groupLinks where same[link.name] == false { link.save(cut,&next.groups![i].state!) }
+            guard let f = next.slice(g.id) else { return false }
+            next.groups?[i].state?.completedTasks = Set(f.requirementIndices.enumerated().filter { done.contains($0.element) }.map(\.offset))
+            // 구현 전에 합친 태스크에는 아래의 값이 없다. 구현 순서를 정하고, 다시 구현할 때 예전에 고친 파일도 확인하는 데 쓴다.
+            if g.touched == nil, let root = workPath.map({ URL(fileURLWithPath:$0) }) { let paths = (implementationNote ?? "").components(separatedBy:"\n").filter { Worktree.present([$0],root:root) }; next.groups?[i].touched = paths.isEmpty ? nil : paths }
+            // 앱을 다시 실행할 때의 확인에서 앞 단계로 돌아갈 기능이 있으면 나누지 않는다.
+            guard var check = next.slice(g.id) else { return false }; let step = check.step; check.restoreProgress(); guard check.step == step else { return false }
+        }
+        next.history.append("기능 \(list.count)개로 다시 나누었습니다."); self = next
+        return true
+    }
+    /// 다시 나눈 뒤 고른 기능만 이전 단계(1~4)로 돌려보낸다. 실패하면 false이고 아무것도 바꾸지 않는다.
+    mutating func returnGroups(_ ids:[UUID],to target:Int,cause:String,note:String) -> Bool {
+        var next = self
+        guard (1...4).contains(target), !ids.isEmpty, next.resplit() else { return false }
+        for id in ids.unique {
+            guard var f = next.slice(id) else { return false }
+            f.classify(target,cause:cause,note:note); guard f.step == target else { return false }
+            next.absorb(f,id)
+        }
+        self = next; return true
+    }
+    private mutating func outdateTests() { for stage in 5...6 { if testFiles?[stage] != nil { testFiles?[stage] = [] }; stageNotes?[stage] = nil } }
     /// 기능마다 따로 진행하는 중인지. 예전 태스크와 이미 합친 태스크는 아니다.
     var grouped: Bool { groups?.isEmpty == false && merged != true }
     /// 번호로 나누는 값의 키(요구사항의 위치, 테스트 ID의 앞부분)가 ids에 속하는지
@@ -164,6 +236,8 @@ extension Feature {
     }
     /// 요구사항을 직접 고쳐서 번호가 바뀌었으면 이름으로 찾아 맞춘다. 이름이 겹치거나 새 요구사항이 있어 정할 수 없으면 나누지 않고 함께 진행한다.
     mutating func regroup(from old:[Requirement]) {
+        // 합친 태스크의 요구사항을 직접 고치면 번호가 기능과 맞지 않을 수 있으므로 다시 나누지 않게 한다.
+        if merged == true, drafted?.map(\.name) != old.map(\.name) { groups = nil }
         guard grouped, let rows = drafted else { return }
         let names = rows.map(\.name), before = old.map(\.name)
         guard Set(names).count == names.count, Set(before).count == before.count, Set(names).isSubset(of:before) else { groups = nil; return }
@@ -178,6 +252,8 @@ extension Feature {
         let steps = groups.compactMap(\.step), next = steps.isEmpty ? 0 : min(steps.min()!,Self.mergeStep-1)
         if step != next { step = next }
         designLevel = groups.map { $0.state?.designLevel ?? 0 }.min()
+        // 단위 테스트를 통과하지 않은 기능이 수정 잠금을 가지고 있으면 고친 파일이 남아 있을 수 있으므로 합치지 않는다.
+        if steps.count == groups.count && groups.allSatisfy({ ($0.step ?? 0) >= Self.mergeStep && ($0.work == nil || ($0.step ?? 0) >= 5) }) { mergeGroups() }
     }
     /// 기능마다 따로 있던 값을 태스크로 합친다. 합친 뒤에는 예전 태스크처럼 진행한다.
     private mutating func mergeGroups() {
@@ -224,6 +300,27 @@ extension Feature {
         let seen = all.reduce(into:[UUID:[String]]()) { $0.merge($1.part?.seen ?? [:]) { $1 } }; part?.seen = seen.isEmpty ? nil : seen
         deferred = deferred?.filter { answers?[$0] == nil }   // 답을 정해서 같은 태스크에서 진행한 요구사항이 빠지지 않게 한다.
         stageTimes = totalTimes   // merged를 바꾸기 전에 더한다.
+        let built = all.allSatisfy { $0.step >= 5 }
+        if built {
+            // 태스크에 있던 5·6단계의 값은 남기고 기능의 1~4단계 값을 더한다.
+            func builds<T>(_ key:KeyPath<Feature,[Int:T]?>,_ join:(T,T) -> T) -> [Int:T]? { gather([self[keyPath:key]] + all.map { $0[keyPath:key]?.filter { (1...4).contains($0.key) } },join) }
+            testFiles = builds(\.testFiles) { ($0 + $1).unique }; commandChanges = builds(\.commandChanges) { Set($0 + $1).sorted() }; refused = builds(\.refused) { a,b in a + b.filter { !a.contains($0) } }
+            for stage in 1...4 {
+                let logs = slices.reduce(into:[(String,String)]()) { list,s in if let log = s.1.executionLogs?[stage], !list.contains(where:{ $0.1 == log }) { list.append((s.0,log)) } }
+                if !logs.isEmpty { executionLogs = (executionLogs ?? [:]).merging([stage:logs.count == 1 ? logs[0].1 : logs.map { "‘\($0)’\n\($1)" }.joined(separator:"\n\n")]) { $1 } }
+            }
+            let notes = all.compactMap(\.implementationNote).unique; implementationNote = notes.count < 2 ? notes.first : notes.flatMap { $0.components(separatedBy:"\n") }.unique.joined(separator:"\n")
+            let done = Set(all.flatMap { f in f.requirementIndices.enumerated().filter { f.completedTasks?.contains($0.offset) == true }.map(\.element) })
+            completedTasks = Set(requirementIndices.enumerated().filter { done.contains($0.element) }.map(\.offset))
+            // 단위 테스트는 저장소 전체에서 실행하므로 마지막에 통과한 기능의 결과가 지금 코드의 결과이다. 통과한 순서는 이력에 있다.
+            let last = slices.map { name,f in (history.lastIndex { $0.hasPrefix("‘\(name)’ · ") && $0.hasSuffix("\(stages[4]) 완료") } ?? -1,f) }.max { $0.0 < $1.0 }?.1
+            unitEvidence = last?.unitEvidence; qualityConfirmed = last?.qualityConfirmed
+            // 모두 단위 테스트를 통과했으므로 남은 잠금을 푼다. 고친 파일은 다시 나눌 때 쓰도록 남긴다.
+            groups = groups?.map { g in var g = g; let paths = ((g.touched ?? []) + (g.work?.touched ?? [])).unique; g.touched = paths.isEmpty ? nil : paths; g.work = nil; return g }
+        }
+        merged = true; designLevel = 2; failed = false; revisions = built ? revisions.filter { $0.key >= 5 } : [:]
+        if built { step = 4; step = nextStep } else { step = Self.mergeStep }
+        history.append(built ? "기능 \(all.count)개가 모두 단위 테스트를 통과해서 함께 \(stages[step])를 진행합니다." : "기능 \(all.count)개의 설계를 모두 승인해서 함께 구현합니다.")
     }
     /// 기능마다 앞 단계의 조건을 다시 확인한다.
     mutating func restoreGroups() {
@@ -333,6 +430,7 @@ enum GroupCheck {
         a = f.slice(g[0])!; a.advance(); f.absorb(a,g[0]); precondition(f.step == 2 && f.merged == nil)
         f.versions = [DesignVersion(label:"요구사항 승인",date:.distantPast,fields:["a":"b"])]; f.vaultReferences = [0:VaultReferences(documents:[VaultDocument(path:"docs/a.md",name:"a")])]
         f.answers = ["기준은?":"a"]; f.approveGroup(g[2]); var c = f.slice(g[2])!; precondition(c.requirements.map(\.name) == ["요구 4"] && c.designFields["결정 · 기준은?"] == "a")
+        try c.acceptDesign(design([ids[3]],"id"),stage:1); c.advance(); try c.acceptDesign(detail([ids[3]]),stage:2); c.advance(); var parted = f; f.absorb(c,g[2])
         precondition(f.merged == true && !f.grouped && f.step == 3 && f.ready && f.deferred == [])
         // 보류했다가 답한 질문을 남겨 두면 그 요구사항이 빠지므로, 합친 태스크에서도 그 요구사항이 빠지지 않아야 한다.
         // 승인 전에 요구사항을 더하거나 고쳐도 모든 요구사항이 기능 하나에 들어 있다.
@@ -361,6 +459,66 @@ enum GroupCheck {
         precondition(f.apiObjects?.map(\.name) == ["Item","Item(등록)"] && f.plans[1].responses[0].object == "Item(등록)" && f.plans[0].responses[0].object == "Item" && f.architectureData?.links.count == 1)
         precondition(f.stageNotes?[1]?.unverified == ["조회: 확인 id","등록: 확인 name"] && f.part?.apis?[g[2]]?.shape.count == 3 && f.versions?.first?.label == "요구사항 승인" && f.versions?[1].label.hasPrefix("조회 · ") == true && f.vaultReferences?[0]?.documents.count == 1)
         f.restoreProgress(); precondition(f.step == 3)
+        // 여기부터는 구현과 단위 테스트까지 기능별로 한다. 예전처럼 구현부터 함께 한 태스크도 나눌 수 있다.
+        parted.absorb(c,g[2]); precondition(parted.merged == nil && parted.step == 3 && parted.groups?.map(\.step) == [3,3,3])
+        parted.link(0,[screen]); parted.questionHelp = ["기준은?":QuestionHelp(choices:["a","b"])]; parted.waits = ["x":start]; parted.addTime(0,work:5,wait:0)
+        for (id,name) in [(g[0],"조회"),(g[2],"집계"),(g[1],"등록")] {
+            parted.groups?[g.firstIndex(of:id)!].work = GroupWork(since:start,start:"a",touched:["src/\(name).ts"])
+            // 단위 테스트를 통과하지 않은 기능이 잠금을 가지고 있으면 합치지 않는다. 통과했으면 풀고 합친다.
+            var locked = parted; Feature.mergeStep = 3; locked.settleGroups(); precondition(locked.merged == nil && locked.builder != nil); Feature.mergeStep = 5
+            var s = parted.slice(id)!; build(&s,name); parted.absorb(s,id)
+        }
+        precondition(parted.merged == true && parted.step == 5 && parted.groups!.allSatisfy { $0.work == nil } && parted.groups?.map(\.touched) == [["src/조회.ts"],["src/등록.ts"],["src/집계.ts"]])
+        precondition(parted.completedTasks == [0,1,2,3] && parted.implementationNote == "src/조회.ts\nsrc/등록.ts\nsrc/집계.ts" && parted.testFiles == [4:["src/조회.test.ts","src/등록.test.ts","src/집계.test.ts"]] && parted.unitEvidence == "근거 등록" && parted.qualityConfirmed == true)
+        precondition(parted.executionLogs?[4] == "‘조회’\n기록 조회\n\n‘등록’\n기록 등록\n\n‘집계’\n기록 집계" && parted.commandChanges?[3]?.count == 4 && parted.refused?[3]?.count == 1 && parted.stageTimes?[3] == StageTime(work:30,wait:3) && parted.history.last == "기능 3개가 모두 단위 테스트를 통과해서 함께 통합 테스트를 진행합니다.")
+        try rejoin(parted,g,together:false)
+    }
+    private static let start = Date(timeIntervalSince1970:1000)
+    /// 구현과 단위 테스트를 통과한 것으로 만든다.
+    private static func build(_ f:inout Feature,_ name:String) {
+        f.finishImplementation(["src/\(name).ts"],sources:["src/\(name).ts"]); f.commandChanges = [3:["a.test.ts","\(name).test.ts"]]; f.refused = [3:[.init(command:"npm publish",reason:"차단")]]; f.addTime(3,work:10,wait:1); f.advance()
+        f.registerTests(["src/\(name).test.ts"],stage:4); for t in f.checks(4) { f.results = (f.results ?? [:]).merging([t.id:"통과"]) { $1 } }
+        f.executionLogs = [4:"기록 \(name)"]; f.unitEvidence = "근거 \(name)"; f.qualityConfirmed = true; f.advance(); precondition(f.step == 5,f.blocker ?? "")
+    }
+    /// 합친 태스크를 다시 나누고 합쳐도 5·6단계의 자동 결과를 빼면 같다. together이면 구현부터 함께 한 태스크이다.
+    private static func rejoin(_ merged:Feature,_ g:[UUID],together:Bool) throws {
+        func text(_ f:Feature,_ change:(inout Feature) -> Void = { _ in }) throws -> String {   // UUID가 키인 값은 저장하는 순서가 정해지지 않으므로 따로 비교한다.
+            var f = f; change(&f); f.part?.apis = nil; f.part?.seen = nil; f.groups = f.groups?.map { var g = $0; g.state?.apis = nil; g.state?.seen = nil; return g }
+            let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys; return String(decoding:try encoder.encode(f),as:UTF8.self)
+        }
+        func refuses(_ f:Feature,_ ids:[UUID],_ target:Int = 3) throws { var x = f; precondition(!x.returnGroups(ids,to:target,cause:"구현 결함",note:"a")); let kept = try text(x) == text(f); precondition(kept) }
+        var f = merged; if together { build(&f,"전체") }
+        f.testFiles = (f.testFiles ?? [:]).merging([5:["orch.postman_collection.json"],6:["orch.spec.ts"]]) { $1 }; f.executionLogs?[5] = "통합"; f.revisions[5] = "고쳐 주세요."; f.addTime(5,work:7,wait:0); f.snapshot("합친 뒤")
+        f.edits?[3]?.noAPI = NoAPI(reason:"이유",targets:[.init(kind:"배치",name:"정리",change:"바꿉니다.")]); f.edits?[3]?.customResponses = []   // 직접 확인할 요구사항
+        for t in f.checks(5) + f.checks(6) { f.results?[t.id] = "통과"; f.observations = (f.observations ?? [:]).merging([t.id:"확인"]) { $1 } }
+        let hand = f.checks(6).filter(\.manual).map(\.id), auto = (f.checks(5) + f.checks(6)).map(\.id).filter { !hand.contains($0) }; precondition(!hand.isEmpty && !auto.isEmpty)
+        let step = Feature.mergeStep; Feature.mergeStep = 3; precondition(!f.splittable && f.step == 5); var no = f; precondition(!no.resplit()); try refuses(f,[g[0]]); Feature.mergeStep = 5; defer { Feature.mergeStep = step }; precondition(f.splittable)
+
+        var apart = f; let split = apart.resplit(); precondition(split && apart.grouped && apart.step == 4 && apart.groups?.map(\.step) == [5,5,6] && !apart.splittable && apart.groups!.allSatisfy { $0.designed != nil })
+        precondition(auto.allSatisfy { apart.results?[$0] == nil && apart.observations?[$0] == nil } && hand.allSatisfy { apart.results?[$0] == "통과" } && apart.totalTimes == f.totalTimes)
+        let a = apart.slice(g[0])!, b = apart.slice(g[1])!
+        precondition(a.apiObjects?.map(\.name) == ["Item"] && b.apiObjects?.map(\.name) == ["Item(등록)"] && b.plans[0].responses[0].object == "Item(등록)" && a.versions?.contains { $0.label.contains("조회") } != true && a.stageNotes?[1]?.unverified == ["확인 id"])
+        precondition(a.testFiles == [4:[together ? "src/전체.test.ts" : "src/조회.test.ts"]] && a.unitEvidence == (together ? "근거 전체" : "근거 조회") && a.completedTasks == [0,1] && apart.testFiles?.keys.sorted() == [5,6])
+        // 저장했다가 읽고, 앱을 다시 실행할 때의 확인을 하면 다시 합쳐진다.
+        func plain(_ f:inout Feature) { f.groups = nil; f.history = []; f.completedTasks = nil; f.deferred = nil; for id in auto { f.results?[id] = nil; f.observations?[id] = nil } }
+        var again = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(apart)); again.restoreProgress(); precondition(again.merged == true && again.step == 5)
+        let one = try text(again,plain), two = try text(f,plain); precondition(one == two,"\(one)\n\(two)")
+        precondition(again.part?.apis == f.part?.apis && again.part?.seen == f.part?.seen && Array(again.history.dropLast(2)) == f.history && again.stageTimes == f.stageTimes && again.waits == f.waits && again.drafted == f.drafted && again.completedTasks == f.completedTasks && again.deferred == f.deferred); again.restoreProgress(); precondition(again.step == 5)
+        var twice = again; let more = twice.resplit(); twice.settleGroups(); let three = try text(twice,plain); precondition(more && three == one)
+
+        // 한 기능만 돌아가고, 다시 끝내면 그 기능의 새 결과로 합쳐진다.
+        var back = f; let returned = back.returnGroups([g[0]],to:3,cause:"구현 결함",note:"고쳐 주세요."), own = back.slice(g[0])!
+        precondition(returned && back.groups?.map(\.step) == [3,5,6] && back.step == 3 && back.merged == nil && auto.allSatisfy { back.results?[$0] == nil } && hand.allSatisfy { back.results?[$0] == "통과" })
+        precondition(own.revisions == [3:"고쳐 주세요."] && own.completedTasks == [] && own.plans.count == 2 && own.checks(4).allSatisfy { back.results?[$0.id] == nil } && back.slice(g[1])!.completedTasks == [0] && back.slice(g[1])!.checks(4).allSatisfy { back.results?[$0.id] == "통과" })
+        back.restoreProgress(); precondition(back.groups?.map(\.step) == [3,5,6]); var redo = back.slice(g[0])!; build(&redo,"조회2"); back.absorb(redo,g[0])
+        precondition(back.merged == true && back.step == 5 && back.unitEvidence == "근거 조회2" && back.implementationNote?.contains("src/조회2.ts") == true && back.testFiles?[5] == ["orch.postman_collection.json"] && back.revisions[5] == "고쳐 주세요." && back.stageTimes?[3] == f.stageTimes![3]! + StageTime(work:10,wait:1) && back.versions?.count == f.versions?.count && back.plans.count == 4)
+        // 설계로 돌아가도 다른 기능의 설계는 그대로이고, 통합 테스트와 시스템 테스트는 다시 만든다.
+        var design = f; let redesigned = design.returnGroups([g[1]],to:1,cause:"설계 결함",note:"고쳐 주세요.")
+        precondition(redesigned && design.groups?.map(\.step) == [5,1,6] && design.slice(g[1])!.designLevel == 1 && design.slice(g[1])!.gates[1] && design.slice(g[0])!.plans.map(\.endpoint) == [f.plans[0].endpoint,f.plans[2].endpoint] && design.testFiles == [5:[],6:[]])
+        // 나눌 수 없으면 아무것도 바꾸지 않는다.
+        try refuses(f,[]); try refuses(f,[g[0],UUID()]); try refuses(f,[g[0]],0); try refuses(f,[g[0]],5)
+        var odd = f; odd.groups?[1].ids = []; try refuses(odd,[g[0]]); odd = f; odd.completedTasks = [0]; try refuses(odd,[g[0]]); odd = f; odd.groups?[0].state = nil; try refuses(odd,[g[0]])
+        odd = f; odd.saveDraft(odd.drafted!.reversed()); precondition(odd.groups == nil && !odd.splittable)
     }
 }
 #endif
