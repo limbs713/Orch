@@ -2771,6 +2771,14 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         // 알림과 Agent 목록은 기능마다 하나이다. 승인을 기다리는 기능과 실패한 기능을 따로 알리고, 태스크의 승인은 알리지 않는다.
         var told = w.items; told[0].groups![2].state?.analysisError = nil; try told[g[2]].acceptDesign(design(told[g[2]],["GET /n"]),stage:1); told[g[2]].gates = [true,true,true]
         let notices = live(told,[s]).noticeStories.flatMap(\.todo); precondition(notices.contains { $0.story == g[2] && $0.kind == .approval } && notices.contains { $0.story == g[0] && $0.kind == .problem } && !notices.contains { $0.story == told[0].workID },"\(notices.map(\.id))")
+        // "확인이 필요한 것"도 기능마다 나온다. 시각은 태스크에 저장하고, 누르면 그 기능을 고르고, 기능의 작업이 묻는 명령도 나온다.
+        do {
+            let list = live(told,[s],agents:true,locked:false); Notifier.shared.stories = []; defer { Notifier.shared.stories = nil }; list.checkNotices()
+            let row = list.askingRows.first { $0.notice.story == g[2] }!; precondition(row.notice.kind == .approval && row.since != nil && list.items[0].waits?[row.notice.id] == row.since && list.items[0].waits?["\(g[0]).problem.1"] != nil && list.askingTitle(g[2]) == s.title)
+            let first = list.items[0].waits; list.checkNotices(); precondition(list.items[0].waits == first); list.openAsking(row.notice); precondition(!list.showAgents && list.index == 0 && list.activeGroup == g[2] && list.selected == 1)
+            let job = AnalysisJob(agent:agent,stage:1), record = Command.Record(n:1,id:"t",command:"npm test",reason:nil,cwd:"/"), asked = Workspace(jobs:[g[1]:job],requests:[job.id:[record]],items:told,stories:[s],unread:[],vaultLink:nil,folders:[:]).askingRows.first { $0.notice.kind == .command }
+            precondition(asked?.notice.story == g[1] && asked?.since == record.asked)
+        }
         precondition(agentGroups(told,[s],busy:[g[0],g[1]],waiting:[g[1]],viewing:0)[0].cards == [g[0]] && live(told,[s]).cardName(g[0],1) == "backend · 조회" && told[0].title == "backend")
         // 두 기능이 번갈아 끝나도 서로의 결과를 지우지 않는다. 상대 태스크는 세 API가 모두 승인되어야 설계를 시작한다.
         for i in 0..<3 { w.items[g[i]].analysisError = nil; w.items[g[i]].analysisState = nil }

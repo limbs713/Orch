@@ -322,6 +322,7 @@ extension Workspace {
     /// 사용자의 답이나 승인, 버튼을 기다리는 것. 알림을 끈 종류도 넣는다.
     var askingRows: [(notice:Notice,since:Date?,more:Int)] {
         let list = noticeStories, saved = items.compactMap(\.waits) + stories.compactMap(\.waits)
+        let asked = items.flatMap(\.workIDs).flatMap { id in commandRequests(id).map { ["\(id).command.\($0.id)":$0.record.asked] } }   // 태스크와 그 기능의 작업
         return noticeRows(list,since:(saved + asked).reduce(into:[:]) { $0.merge($1) { first,_ in first } })
     }
     /// 할 일이 있는 스토리의 이름

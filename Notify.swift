@@ -154,6 +154,8 @@ func noticeWaits(_ saved:[String:Date]?,_ todo:[Notice],known:Set<String>?,now:D
     for notice in todo where notice.kind != .command { waits[notice.id] = saved?[notice.id] ?? (known?.contains(notice.id) == false ? now : nil) }
     return waits.isEmpty ? nil : waits
 }
+/// 태스크와 그 기능들의 할 일. 기능의 할 일이 생긴 시각도 태스크에 저장한다.
+func noticeTodos(_ f:Feature,_ todo:[UUID:[Notice]]) -> [Notice] { f.workIDs.flatMap { todo[$0] ?? [] } }
 /// "확인이 필요한 것"의 줄. 한 태스크의 명령은 가장 오래된 것 하나로 합치고 나머지의 수를 more에 넣는다. 오래 기다린 것이 먼저이다.
 /// 시각을 모르는 것은 앱을 켜기 전부터 기다려 가장 오래 멈췄을 수 있으므로 맨 앞에 원래 순서대로 놓는다. 명령은 요청에 시각이 있으므로 해당하지 않는다.
 func noticeRows(_ stories:[NoticeStory],since:[String:Date]) -> [(notice:Notice,since:Date?,more:Int)] {
@@ -339,6 +341,7 @@ extension Workspace {
         guard !locked else { return }
         let todo = Dictionary(list.map { ($0.id,$0.todo) },uniquingKeysWith:{ first,_ in first }), now = Date(); var changed = false
         for i in items.indices {
+            let waits = noticeWaits(items[i].waits,noticeTodos(items[i],todo),known:known,now:now)
             if waits != items[i].waits { items[i].waits = waits; changed = true }
         }
         for i in stories.indices {
@@ -364,7 +367,10 @@ extension Workspace {
         if target.kind == .command, commandRequests(target.story).contains(where:{ $0.id == target.request }) { showAgents = true; session = target.story; notifier.selectedRequest = target.request; return }
         openTodo(target.story,stage:target.stage,kind:target.kind)
     }
+    /// 할 일이 있는 단계를 연다. story가 기능의 id이면 그 태스크를 열고 기능을 고른다. 알림과 Agent 화면의 "확인이 필요한 것"이 함께 쓴다.
     func openTodo(_ story:UUID,stage:Int,kind:NoticeKind) {
+        guard let i = items.place(story) else { focus(index,story:story); return }   // 태스크를 나누는 스토리
+        focus(i,group:items[i].workID == story ? nil : story); selected = stage
         if kind == .decision { tab = 6 }
     }
 }
@@ -725,6 +731,13 @@ func noticeCheck() throws {
         assert(noticeWaits(waits,[],known:[approval],now:t1) == nil && noticeWaits(nil,open,known:[],now:t2) == [approval:t2])
         let failure = NoticeStory(failed,busy:false)!.todo; assert(noticeWaits(waits,open + failure,known:[approval],now:t1) == [approval:t0,problem:t1] && noticeWaits(waits,failure,known:[approval],now:t1) == [problem:t1])
         assert(both.todo.count == 2 && noticeWaits(nil,both.todo,known:[],now:t0) == nil)   // 명령은 요청에 시각이 있다.
+        // 기능의 할 일이 생긴 시각은 태스크에 저장한다. 한 기능의 결과를 합쳐도 남고, 처리한 기능의 것만 지운다.
+        var split = ready, state = GroupState(); state.step = 1; state.analysisError = "오류"; split.step = 1; split.groups = ["FR-01-01","FR-02-01"].map { WorkGroup(name:$0,ids:[$0],state:state) }
+        let parts = split.groups!.map(\.id), errors = parts.map { "\($0).problem.1" }
+        func todos(_ f:Feature) -> [Notice] { noticeTodos(f,Dictionary(uniqueKeysWithValues:([f] + parts.compactMap { f.slice($0) }).map { ($0.workID!,NoticeStory($0,busy:false)!.todo) })) }
+        split.waits = noticeWaits(nil,todos(split),known:[],now:t0); assert(errors.allSatisfy { split.waits?[$0] == t0 },"\(todos(split))")
+        let filled = split.waits; var part = split.slice(parts[0])!; part.analysisError = nil; split.absorb(part,parts[0]); assert(split.waits == filled)
+        split.waits = noticeWaits(split.waits,todos(split),known:Set(errors),now:t1); assert(split.waits?[errors[0]] == nil && split.waits?[errors[1]] == t0)
         // 저장했다가 읽어도 같고, 시각이 없는 예전 데이터도 읽는다.
         let kept = edited(ready) { $0.waits = waits }, whole = Story(project:"P",title:"A",spec:"",gates:[],history:[],waits:waits)
         func old<T:Codable>(_ value:T) throws -> T {
