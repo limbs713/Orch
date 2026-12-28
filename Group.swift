@@ -1,0 +1,230 @@
+import Foundation
+
+/// 태스크 안에서 함께 설계하고 구현하는 요구사항의 모음. 화면에서는 "기능"이라고 부른다. 나중에 추가하는 값은 옵셔널이어야 한다.
+struct WorkGroup: Codable, Identifiable {
+    var id = UUID()
+    var name: String
+    var ids: [String]             // 요구사항 번호(FR-01-01)
+    var reason: String?           // 묶은 이유
+    var needs: [UUID]?            // 먼저 구현해야 하는 기능
+    var provides, uses: [String]? // 만드는 API와 다른 태스크에서 받아 쓰는 API
+    var state: GroupState?        // 요구사항을 승인하기 전에는 없다.
+    var step: Int? { state?.step }
+}
+/// 기능마다 따로 진행하는 값. Feature의 같은 이름의 값과 뜻이 같다. 값을 추가하면 Feature.groupLinks에도 넣는다.
+struct GroupState: Codable {
+    var step: Int?, gates: [Bool]?, revisions: [Int:String]?, failed: Bool?
+    var analysisState, analysisError, analysisAgent: String?, analysisDate: Date?
+    var architectureData: ArchitectureData?, versions: [DesignVersion]?, designLevel: Int?
+    var lastStage: Int?, pendingJob: UUID?, jobInstructions: [Int:String]?, vaultReferences: [Int:VaultReferences]?
+    var executionLogs: [Int:String]?, testFiles: [Int:[String]]?, commandChanges: [Int:[String]]?, refused: [Int:[Command.Refused]]?
+    var stageNotes: [Int:StageNote]?, testError: String?, repairCount: Int?, repairReason: String?, designFolders: [String]?
+    var apiCommon: APICommon?, apiObjects: [APIObject]?
+    var implementationNote: String?, completedTasks: Set<Int>?, unitEvidence: String?, qualityConfirmed: Bool?
+}
+/// Feature의 값 하나와 GroupState의 값 하나를 잇는다. 읽을 때와 쓸 때 같은 목록을 써서 한쪽만 빠지지 않게 한다.
+struct GroupLink {
+    let name: String
+    let load: (GroupState,inout Feature) -> Void, save: (Feature,inout GroupState) -> Void, restore: (Feature,inout Feature) -> Void
+    init<T>(_ name:String,_ own:WritableKeyPath<Feature,T>,_ kept:WritableKeyPath<GroupState,T?>,_ initial:T) {
+        self.name = name
+        load = { $1[keyPath:own] = $0[keyPath:kept] ?? initial }; save = { $1[keyPath:kept] = $0[keyPath:own] }; restore = { $1[keyPath:own] = $0[keyPath:own] }
+    }
+    init<T>(_ name:String,_ own:WritableKeyPath<Feature,T?>,_ kept:WritableKeyPath<GroupState,T?>) {
+        self.name = name
+        load = { $1[keyPath:own] = $0[keyPath:kept] }; save = { $1[keyPath:kept] = $0[keyPath:own] }; restore = { $1[keyPath:own] = $0[keyPath:own] }
+    }
+}
+extension Feature {
+    /// 태스크의 step을 바꾸면 다른 값이 함께 지워지므로 step이 맨 앞이어야 한다.
+    static let groupLinks: [GroupLink] = [
+        GroupLink("step",\.step,\.step,0), GroupLink("gates",\.gates,\.gates,[true,true,true]), GroupLink("revisions",\.revisions,\.revisions,[:]), GroupLink("failed",\.failed,\.failed,false),
+        GroupLink("analysisState",\.analysisState,\.analysisState), GroupLink("analysisError",\.analysisError,\.analysisError), GroupLink("analysisAgent",\.analysisAgent,\.analysisAgent), GroupLink("analysisDate",\.analysisDate,\.analysisDate),
+        GroupLink("architectureData",\.architectureData,\.architectureData), GroupLink("versions",\.versions,\.versions), GroupLink("designLevel",\.designLevel,\.designLevel),
+        GroupLink("lastStage",\.lastStage,\.lastStage), GroupLink("pendingJob",\.pendingJob,\.pendingJob), GroupLink("jobInstructions",\.jobInstructions,\.jobInstructions), GroupLink("vaultReferences",\.vaultReferences,\.vaultReferences),
+        GroupLink("executionLogs",\.executionLogs,\.executionLogs), GroupLink("testFiles",\.testFiles,\.testFiles), GroupLink("commandChanges",\.commandChanges,\.commandChanges), GroupLink("refused",\.refused,\.refused),
+        GroupLink("stageNotes",\.stageNotes,\.stageNotes), GroupLink("testError",\.testError,\.testError), GroupLink("repairCount",\.repairCount,\.repairCount), GroupLink("repairReason",\.repairReason,\.repairReason), GroupLink("designFolders",\.designFolders,\.designFolders),
+        GroupLink("apiCommon",\.apiCommon,\.apiCommon), GroupLink("apiObjects",\.apiObjects,\.apiObjects),
+        GroupLink("implementationNote",\.implementationNote,\.implementationNote), GroupLink("completedTasks",\.completedTasks,\.completedTasks), GroupLink("unitEvidence",\.unitEvidence,\.unitEvidence), GroupLink("qualityConfirmed",\.qualityConfirmed,\.qualityConfirmed),
+    private var partHeld: Bool? { get { part?.held } set { part?.held = newValue } }
+    private var partAPIs: [UUID:Spec]? { get { part?.apis } set { part?.apis = newValue } }
+    private var partSeen: [UUID:[String]]? { get { part?.seen } set { part?.seen = newValue } }
+
+    /// 기능마다 따로 진행하는 중인지. 예전 태스크와 이미 합친 태스크는 아니다.
+    var grouped: Bool { groups?.isEmpty == false && merged != true }
+    /// 번호로 나누는 값의 키(요구사항의 위치, 테스트 ID의 앞부분)가 ids에 속하는지
+    private func owns(_ ids:Set<String>,index:Int) -> Bool { ids.contains(requirementID(at:index)) }
+    private func owns(_ ids:Set<String>,test:String) -> Bool { test.split(separator:".").dropFirst().first.map { ids.contains("FR-\($0)-01") } == true }
+
+    /// 기능 하나를 태스크 모양으로 잘라 낸 것. 다른 기능의 요구사항은 분리한 것(spunOff)으로 보므로 요구사항 번호와 테스트 ID가 그대로이다.
+    /// 요구사항을 승인한 기능만 잘라 낼 수 있다. 0단계에서는 분리한 요구사항도 목록에 나오기 때문이다.
+    func slice(_ id:UUID) -> Feature? {
+        guard grouped, let group = groups?.first(where:{ $0.id == id }), let state = group.state else { return nil }
+        let own = Set(group.ids)
+        for link in Self.groupLinks { link.load(state,&f) }
+        f.spunOff = (spunOff ?? []).union((groups ?? []).flatMap(\.ids)).subtracting(own)
+        // 답이 없는 질문은 남긴다. 빼면 restoreProgress가 다른 기능의 질문을 이 기능의 미답으로 센다.
+        f.deferred = deferred?.filter { answers?[$0] == nil }
+        f.edits = edits?.filter { owns(own,index:$0.key) }; if f.edits?.isEmpty == true { f.edits = nil }
+        f.results = results?.filter { owns(own,test:$0.key) }; f.observations = observations?.filter { owns(own,test:$0.key) }; f.retries = retries?.filter { owns(own,test:$0.key) }
+        return f
+    }
+    /// 잘라 낸 기능에서 바뀐 값을 태스크에 합친다. 자른 뒤에 태스크가 바뀌지 않았어야 하므로 slice와 absorb 사이에 await를 두지 않는다.
+    mutating func absorb(_ slice:Feature,_ id:UUID) {
+        guard grouped, let i = groups?.firstIndex(where:{ $0.id == id }), let group = groups?[i] else { return }
+        let own = Set(group.ids), base = self
+        var state = GroupState(); for link in Self.groupLinks { link.save(slice,&state) }
+        f.groups = groups; f.groups?[i].state = state
+        for link in Self.groupLinks { link.restore(base,&f) }
+        f.spunOff = spunOff; f.deferred = deferred
+        func joined<K,V>(_ all:[K:V]?,_ mine:[K:V]?,_ owned:(K) -> Bool) -> [K:V]? {
+            let rest = (all ?? [:]).filter { !owned($0.key) }.merging((mine ?? [:]).filter { owned($0.key) }) { $1 }; return rest.isEmpty ? nil : rest
+        }
+        f.edits = joined(edits,slice.edits) { base.owns(own,index:$0) }
+        f.results = joined(results,slice.results) { base.owns(own,test:$0) }; f.observations = joined(observations,slice.observations) { base.owns(own,test:$0) }; f.retries = joined(retries,slice.retries) { base.owns(own,test:$0) }
+        let known = history.count; f.history = history + slice.history.dropFirst(known).map { "‘\(group.name)’ · " + $0 }
+    }
+    /// 기능의 요구사항을 승인해서 설계를 시작할 수 있게 한다.
+    mutating func approveGroup(_ id:UUID) {
+        history.append("‘\(groups![i].name)’ · \(roles[0]) · \(stages[0]) 직접 승인"); settleGroups()
+    }
+    /// 기능들의 단계에서 태스크의 단계를 정하고, 모두 마쳤으면 합친다.
+    mutating func settleGroups() {
+        guard grouped, let groups else { return }
+        let steps = groups.compactMap(\.step), next = steps.isEmpty ? 0 : min(steps.min()!,Self.mergeStep-1)
+        if step != next { step = next }
+        designLevel = groups.map { $0.state?.designLevel ?? 0 }.min()
+    }
+    /// 기능마다 따로 있던 값을 태스크로 합친다. 합친 뒤에는 예전 태스크처럼 진행한다.
+    private mutating func mergeGroups() {
+        let slices = (groups ?? []).compactMap { g in slice(g.id).map { (g.name,$0) } }
+        func gather<T>(_ values:[[Int:T]?],_ join:(T,T) -> T) -> [Int:T]? { let all = values.reduce(into:[Int:T]()) { $0.merge($1 ?? [:],uniquingKeysWith:join) }; return all.isEmpty ? nil : all }
+        let folders = slices.map(\.1.designFolders), same = folders.allSatisfy { $0 == folders[0] }
+        var plans = edits ?? [:], objects = [APIObject](), specs = [UUID:Spec]()
+        for (name,f) in slices {
+            var renamed = [String:String]()
+            for var object in f.apiObjects ?? [] {
+                if let known = objects.first(where:{ $0.name == object.name }) {
+                    if known.fields.map(\.line) == object.fields.map(\.line) { continue }
+                    // 이름이 같고 내용이 다르면 둘 다 남긴다.
+                    renamed[object.name] = "\(object.name)(\(name))"; object.name = renamed[object.name]!
+                }
+                objects.append(object)
+            }
+            for (key,own) in f.edits ?? [:] {
+                var plan = own
+                if !renamed.isEmpty { plan.customResponses = own.customResponses?.map { var r = $0; r.object = r.object.map { renamed[$0] ?? $0 }; return r } }
+                // 설계할 때의 폴더 이름이 기능마다 다르면 경로의 뜻이 하나로 정해지지 않으므로, 이 태스크의 폴더 이름을 미리 뺀다.
+                if !same, let folder = f.designFolders?.first, let calls = own.customDetail?.calls { plan.customDetail?.calls = Worktree.local(calls,folder:folder) }
+                plans[key] = plan
+            }
+            // 같은 상대의 다른 명세로 설계했으면 지금 명세와 언제나 다르게 보여서 "API 변경"으로 알리게 한다.
+        }
+        let all = slices.map(\.1)
+        edits = plans.isEmpty ? nil : plans; apiObjects = objects.isEmpty ? nil : objects; designFolders = same ? folders.first ?? nil : nil
+        func text(_ values:[String?]) -> String? { values.compactMap { $0 }.unique.joined(separator:"\n").nonEmpty }
+        let headers = text(all.map(\.apiCommon?.headers)), version = text(all.map(\.apiCommon?.version)); apiCommon = headers == nil && version == nil ? nil : APICommon(headers:headers,version:version)
+        let parts = all.flatMap { $0.architectureData?.components ?? [] }.reduce(into:[ArchitectureData.Component]()) { list,c in if !list.contains(where:{ $0.name == c.name }) { list.append(c) } }
+        let links = all.flatMap { $0.architectureData?.links ?? [] }.reduce(into:[ArchitectureData.Link]()) { list,link in
+            if let i = list.firstIndex(where:{ $0.from == link.from && $0.to == link.to && $0.action == link.action }) { let ends = ((list[i].endpoints ?? []) + (link.endpoints ?? [])).unique; list[i].endpoints = ends.isEmpty ? nil : ends } else { list.append(link) }
+        }
+        architectureData = parts.isEmpty ? nil : ArchitectureData(components:parts,links:links)
+            func add(_ x:[String]?,_ y:[String]?) -> [String]? { let all = (x ?? []) + (y ?? []); return all.isEmpty ? nil : all }
+            return StageNote(unverified:add(a.unverified,b.unverified),suggestions:add(a.suggestions,b.suggestions))
+        }
+        part?.apis = specs.isEmpty ? nil : specs
+        let seen = all.reduce(into:[UUID:[String]]()) { $0.merge($1.part?.seen ?? [:]) { $1 } }; part?.seen = seen.isEmpty ? nil : seen
+        deferred = deferred?.filter { answers?[$0] == nil }   // 답을 정해서 같은 태스크에서 진행한 요구사항이 빠지지 않게 한다.
+    }
+    /// 기능마다 앞 단계의 조건을 다시 확인한다.
+    mutating func restoreGroups() {
+        for id in (groups ?? []).filter({ $0.state != nil }).map(\.id) { if var f = slice(id) { f.restoreProgress(); absorb(f,id) } }
+    }
+}
+extension WorkGroup {
+    /// 요구사항 분석의 답에서 기능을 읽는다. 모든 요구사항이 한 기능에만 있어야 하고, 형식이 틀리거나 하나로 묶었으면 nil이다. 분석 결과는 버리지 않고 지금처럼 함께 진행한다.
+    static func read(_ answer:String,requirements:[String]) -> [WorkGroup]? {
+        struct Row: Decodable { let name:String, ids:[String]; let reason:Lossy<String>?, needs, provides, uses:Lossy<[String]>? }
+        struct Output: Decodable { let groups:[Row] }
+        let names = rows.map { $0.name.trimmingCharacters(in:.whitespacesAndNewlines) }, all = rows.flatMap(\.ids)
+        guard names.allSatisfy({ !$0.isEmpty }), Set(names).count == names.count, rows.allSatisfy({ !$0.ids.isEmpty }), all.count == requirements.count, Set(all) == Set(requirements) else { return nil }
+        func texts(_ value:Lossy<[String]>?) -> [String]? { let list = (value?.value ?? []).compactMap { $0.trimmingCharacters(in:.whitespacesAndNewlines).nonEmpty }.unique; return list.isEmpty ? nil : list }
+        for i in rows.indices { let needs = (texts(rows[i].needs) ?? []).compactMap { need in names.firstIndex(of:need).flatMap { $0 == i ? nil : made[$0].id } }; made[i].needs = needs.isEmpty ? nil : needs }
+        made = untangled(made)
+        return made.count > 1 ? made : nil
+    }
+    /// 서로 먼저 구현해야 하는 기능은 순서를 정할 수 없으므로 하나로 합친다.
+    static func untangled(_ groups:[WorkGroup]) -> [WorkGroup] {
+        var list = groups
+        func reach(_ id:UUID) -> Set<UUID> {
+            var seen = Set<UUID>(), rest = list.first { $0.id == id }?.needs ?? []
+            while let next = rest.popLast() { if seen.insert(next).inserted { rest += list.first { $0.id == next }?.needs ?? [] } }
+            return seen
+        }
+        while let i = list.indices.first(where:{ reach(list[$0].id).contains(list[$0].id) }) {
+            let id = list[i].id, ring = list.filter { $0.id == id || reach(id).contains($0.id) && reach($0.id).contains(id) }, gone = Set(ring.map(\.id))
+            func texts(_ key:KeyPath<WorkGroup,[String]?>) -> [String]? { let all = ring.flatMap { $0[keyPath:key] ?? [] }.unique; return all.isEmpty ? nil : all }
+            let needs = ring.flatMap { $0.needs ?? [] }.unique.filter { !gone.contains($0) }
+            list.removeAll { $0.id != id && gone.contains($0.id) }
+            for j in list.indices where list[j].id != id { if let old = list[j].needs { list[j].needs = old.map { gone.contains($0) ? id : $0 }.unique } }
+        }
+        return list
+    }
+}
+
+#if ANALYSIS_CHECK
+enum GroupCheck {
+    /// 모든 기능이 함께 쓰는 값. Feature에 값을 추가하면 여기나 groupLinks 가운데 한 곳에 넣어야 한다.
+        "workID","workPath","baselineCoverage","agentUsage","docsError","writtenDocs","completedAt","baseCommit","sourceBranch","sourceFolder","mergeCheck","mergedTip","vaultSavedAt","vaultError","vaultTitle","part",
+    static func design(_ ids:[String],_ field:String) -> String {
+        let rows = ids.map { #"{"fr":"\#($0)","endpoint":"GET /\#($0)","input":"{}","auth":"사용자","model":"제약","responses":[{"status":200,"condition":"성공","body":"{}","object":"Item"},{"status":400,"condition":"오류","body":"{}"}]}"# }
+        return #"{"architecture":{"components":[{"name":"화면","role":"요청"},{"name":"서비스","role":"처리"}],"links":[{"from":"화면","to":"서비스","action":"요청"}]},"contracts":["# + rows.joined(separator:",") + #"],"objects":[{"name":"Item","fields":[{"name":"\#(field)"}]}],"unverified":["확인 \#(field)"]}"#
+    }
+    static func detail(_ ids:[String]) -> String { #"{"details":["# + ids.map { #"{"fr":"\#($0)","function":"run()","calls":["a.ts:run · 처리"],"storage":"없음","result":"결과","risk":"예외","mitigation":"대응"}"# }.joined(separator:",") + "]}" }
+    static func run() throws {
+        var f = Feature(project:"P",title:"backend",spec:"원문",endpoint:"",expected:"",gates:[true,true,true]); f.workID = UUID(); f.analysisSummary = "요약"
+        let labels = Set(Mirror(reflecting:f).children.compactMap(\.label)), linked = Set(Feature.groupLinks.map(\.name).filter { !$0.contains(".") })
+        precondition(labels == shared.union(linked) && shared.isDisjoint(with:linked),"묶는 방법을 정하지 않은 값: \(labels.symmetricDifference(shared.union(linked)))")
+        precondition(Set(Mirror(reflecting:GroupState()).children.compactMap(\.label)) == Set(Feature.groupLinks.map { $0.name.replacingOccurrences(of:"part.",with:"") }) && Feature.groupLinks[0].name == "step")
+        // 분석의 답: 모든 요구사항이 한 번씩 있어야 하고, 서로 기다리면 합친다.
+        let ids = (1...4).map { String(format:"FR-%02d-01",$0) }
+        func read(_ rows:String) -> [WorkGroup]? { WorkGroup.read("{\"groups\":[\(rows)]}",requirements:ids) }
+        let made = read(#"{"name":"조회","ids":["FR-01-01","FR-03-01"],"provides":["목록 API"," "],"reason":3},{"name":"등록","ids":["FR-02-01"],"needs":["조회","없음"]},{"name":"집계","ids":["FR-04-01"]}"#)!
+        precondition(made.map(\.ids) == [[ids[0],ids[2]],[ids[1]],[ids[3]]] && made[1].needs == [made[0].id] && made[0].provides == ["목록 API"] && made[0].reason == nil)
+        for bad in [#"{"name":"가","ids":["FR-01-01"]},{"name":"나","ids":["FR-02-01","FR-03-01"]}"#,#"{"name":"가","ids":["FR-01-01","FR-02-01"]},{"name":"나","ids":["FR-02-01","FR-03-01"]}"#,#"{"name":"가","ids":["FR-01-01","FR-02-01","FR-03-01","FR-04-01"]}"#,#"{"name":"가","ids":["FR-01-01","FR-02-01","FR-03-01"]},{"name":"가","ids":["FR-04-01"]}"#,#"{"name":"가","ids":"x"}"#] { precondition(read(bad) == nil,bad) }
+        let ring = read(#"{"name":"가","ids":["FR-01-01"],"needs":["나"]},{"name":"나","ids":["FR-02-01"],"needs":["가"]},{"name":"다","ids":["FR-03-01","FR-04-01"],"needs":["나"]}"#)!
+        precondition(ring.map(\.ids) == [["FR-01-01","FR-02-01"],["FR-03-01","FR-04-01"]] && ring[1].needs == [ring[0].id] && ring[0].needs == nil)
+
+        // 예전 태스크에는 groups가 없고, 그대로 읽고 진행한다.
+        f.drafted = (1...4).map { Requirement("요구 \($0)","내용",references:["원문"],Scenario("a","b","c")) }
+        f.decisions = [AnalysisDecision(question:"기준은?",choices:["a","b"],requirementIDs:[ids[3]])]; f.part = StoryPart(story:UUID(),storyTitle:"S",quotes:[])
+        var fields = try JSONSerialization.jsonObject(with:JSONEncoder().encode(f)) as! [String:Any]; precondition(fields["groups"] == nil && fields["merged"] == nil); fields["groups"] = nil
+        let old = try JSONDecoder().decode(Feature.self,from:JSONSerialization.data(withJSONObject:fields)); precondition(!old.grouped && old.slice(UUID()) == nil)
+
+        // 답하지 않은 질문이 있는 기능은 두고 나머지를 승인한다.
+        let g = made.map(\.id); f.groups = made; f.deferred = ["기준은?"]; precondition(f.grouped && f.slice(g[0]) == nil)
+        f.approveGroup(g[0]); f.approveGroup(g[1]); precondition(f.step == 1 && f.groups?.map(\.step) == [1,1,nil])
+        var a = f.slice(g[0])!, b = f.slice(g[1])!
+        // 한 기능의 설계는 다른 기능의 값을 바꾸지 않는다. 다른 기능에 답하지 않은 질문이 있어도 승인할 수 있다.
+        b = f.slice(g[1])!; b.part?.held = true; f.absorb(b,g[1])
+        precondition(f.step == 1 && f.plans.isEmpty && f.workPath == "/w" && f.part?.held == nil && f.part?.apis == nil && f.edits?.keys.sorted() == [0,2] && f.slice(g[1])!.held && !f.slice(g[0])!.held && f.slice(g[0])!.plans.count == 2 && f.spunOff == nil && f.deferred == ["기준은?"])
+        a = f.slice(g[0])!; a.advance(); precondition(a.step == 2,"\(a.history.suffix(2))"); try a.acceptDesign(detail([ids[0],ids[2]]),stage:2); f.absorb(a,g[0])
+        precondition(f.step == 1 && f.slice(g[1])!.held && f.slice(g[1])!.edits == nil && f.history.contains("‘조회’ · Architect · API·아키텍처 직접 승인"))
+        precondition(f.step == 2 && f.groups?.map(\.step) == [2,3,nil] && f.merged == nil)
+        // 저장했다가 읽어도 같고, 앱을 다시 실행할 때의 확인이 단계를 되돌리지 않는다.
+        let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
+        let data = try encoder.encode(f); var again = try JSONDecoder().decode(Feature.self,from:data); let same = try encoder.encode(again); precondition(data == same)
+        again.restoreProgress(); precondition(again.groups?.map(\.step) == [2,3,nil] && again.step == 2)
+        // 한 기능만 앞 단계로 돌아간다.
+        var back = again.slice(g[1])!; back.reopenDesign("재검토",note:"고쳐 주세요."); again.absorb(back,g[1]); precondition(again.groups?.map(\.step) == [2,1,nil] && again.slice(g[0])!.ready && !again.slice(g[1])!.ready)
+        // 승인하지 않은 기능이 남으면 합치지 않고, 마지막 기능까지 끝나면 합쳐서 구현으로 간다.
+        a = f.slice(g[0])!; a.advance(); f.absorb(a,g[0]); precondition(f.step == 2 && f.merged == nil)
+        f.answers = ["기준은?":"a"]; f.approveGroup(g[2]); var c = f.slice(g[2])!; precondition(c.requirements.map(\.name) == ["요구 4"] && c.designFields["결정 · 기준은?"] == "a")
+        precondition(f.merged == true && !f.grouped && f.step == 3 && f.ready && f.deferred == [])
+        // 보류했다가 답한 질문을 남겨 두면 그 요구사항이 빠지므로, 합친 태스크에서도 그 요구사항이 빠지지 않아야 한다.
+        precondition(f.requirements.count == 4 && f.plans.map(\.endpoint) == ids.map { "GET /\($0)" } && f.blocker == "구현한 항목을 모두 체크해 주세요.","\(f.requirements.count) \(f.blocker ?? "")")
+        precondition(f.apiObjects?.map(\.name) == ["Item","Item(등록)"] && f.plans[1].responses[0].object == "Item(등록)" && f.plans[0].responses[0].object == "Item" && f.architectureData?.links.count == 1)
+        f.restoreProgress(); precondition(f.step == 3)
+    }
+}
+#endif

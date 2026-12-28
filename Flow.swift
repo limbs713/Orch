@@ -114,6 +114,8 @@ struct Feature: Codable {
     var retries: [String:Int]?
     var unitEvidence: String?
     var qualityConfirmed: Bool?
+    var groups: [WorkGroup]?  // 함께 진행하는 요구사항의 모음(화면의 "기능"). 없으면 모든 요구사항을 함께 진행한다.
+    var merged: Bool?         // 기능마다 따로 있던 값을 태스크로 합쳤는지. 합친 뒤에는 groups를 진행에 쓰지 않는다.
     var waiting: Bool { step < 3 && (gates[step] || unansweredCount > 0 || activeRequirements.isEmpty || unreviewed) }
     var running: Bool { step < 3 && !waiting && !failed }
     /// 승인한 요구사항에 새 요구사항을 추가할 수 있는지
@@ -192,6 +194,7 @@ extension [Feature] {
     subscript(id:UUID) -> Feature {
         get {
             if let item = first(where:{ $0.workID == id }) { return item }
+            for item in self { if let part = item.slice(id) { return part } }   // 기능의 id이면 그 기능만 잘라 낸 것
             #if CHECK
             preconditionFailure("스토리를 찾지 못했습니다: \(id)")
             #else
@@ -200,6 +203,7 @@ extension [Feature] {
         }
         set {
             if let i = firstIndex(where:{ $0.workID == id }) { self[i] = newValue; return }
+            if let i = firstIndex(where:{ $0.groups?.contains { $0.id == id } == true }) { self[i].absorb(newValue,id); return }
             #if CHECK
             preconditionFailure("스토리를 찾지 못했습니다: \(id)")
             #endif

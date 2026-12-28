@@ -44,6 +44,7 @@ extension Feature {
         return (list[0].hasPrefix("API") ? "구성 요소, " : "API ") + list.joined(separator:", ") + "를 검토해 주세요."
     }
     mutating func restoreProgress() {
+        if grouped { restoreGroups(); return }
         let saved = step
         for stage in 0..<saved where managed || stage == 0 || stage >= 3 {
             var prior = self

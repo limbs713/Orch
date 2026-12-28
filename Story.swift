@@ -896,6 +896,7 @@ extension Feature {
         if added.isEmpty && changed.isEmpty { if resolved.isEmpty { history.append("\(from)은 기존 요구사항에 이미 있는 내용이어서 맡은 원문에만 더했습니다.") } } else { invalidate(after:0) }
     }
 }
+extension Array where Element: Hashable {
     /// 순서를 지키고 같은 것은 한 번만 넣은 목록
     var unique: [Element] { var seen = Set<Element>(); return filter { seen.insert($0).inserted } }
 }
