@@ -58,8 +58,21 @@ struct StoryPart: Codable, Equatable {
     var seen: [UUID:[String]]?    // 설계를 유지하기로 했을 때 확인한 명세의 모양
     var origin: UUID?             // 다른 태스크에서 분리되었으면 원래 태스크의 workID
 }
+struct Need: Codable, Equatable {
+    var workID: UUID, api: String
+    /// 태스크를 직접 추가해서 어떤 API인지 모를 때의 값. 어느 기능의 API인지 찾을 수 없다.
+    static let unknown = "요구사항에 필요한 API"
+}
 /// API 명세. text는 에이전트에게 전달하는 내용이고 shape은 바뀌었는지 비교하는 내용이다.
 struct Spec: Codable, Equatable { var text: [String:String], shape: [String] }
+extension Spec {
+    /// 기능마다 따로 받은 같은 상대의 명세를 합친다. 같은 endpoint의 내용이 서로 다르면 지금 명세와 언제나 다르게 보여서 "API 변경"으로 알리게 한다.
+    func joined(_ other:Spec) -> Spec {
+        let common = Set(shape.map(apiEndpoint)).intersection(other.shape.map(apiEndpoint))
+        func shared(_ spec:Spec) -> [String] { spec.shape.filter { common.contains(apiEndpoint($0)) } }
+        return Spec(text:text.merging(other.text) { $1 },shape:Set(shape + other.shape + (shared(self) == shared(other) ? [] : ["서로 다른 명세로 설계함"])).sorted())
+    }
+}
 
 /// 저장한 내용을 읽지 못했을 때 보여 줄 창. 하나라도 있으면 아무것도 저장하지 않는다.
 func unreadNotices(from defaults:UserDefaults = .standard) -> [String] {
@@ -398,6 +411,7 @@ extension Story {
         guard addable(folders,items:items).contains(folder), var item = task(folder,folderTitle(folder,in:folders),number:items.count+1) else { return nil }
         let note = note.trimmingCharacters(in:.whitespacesAndNewlines)
         if !note.isEmpty { item.amendments = [note] }   // 원문에 없는 내용이어도 요구사항의 근거로 인용할 수 있다.
+        item.part?.needs = needs.map { Need(workID:$0,api:Need.unknown) }
         items.append(item); history.append("태스크 추가 · ‘\(item.title)’ 태스크를 직접 추가했습니다."); return item.workID
     }
     /// 다시 나눈 결과에 없는 태스크인지. 요구사항을 승인했으면 계속 진행하기로 한 것이므로 알리지 않는다.
@@ -905,6 +919,8 @@ extension Array where Element: Hashable {
 }
 /// 설계할 때 받은 명세와 지금 명세의 endpoint 하나에서 달라진 내용
 struct APIChange: Equatable { let endpoint: String, removed, added: [String] }
+/// Spec.shape의 한 줄에서 "GET /books"처럼 메서드와 경로만 남긴 것
+private func apiEndpoint(_ line:String) -> String { line.split(separator:" ").prefix(2).joined(separator:" ") }
 /// 두 명세의 모양(Spec.shape)을 비교해서 빠진 줄과 추가된 줄을 endpoint별로 묶는다.
 func apiChanges(_ old:[String],_ new:[String]) -> [APIChange] {
     // 한 줄은 "GET /books", "GET /books 요청 id", "GET /books 200", "GET /books 200 name" 가운데 하나이다. endpoint는 acceptDesign에서 확인하므로 언제나 두 단어이다.
@@ -1053,8 +1069,33 @@ extension [Feature] {
     }
     /// 새 태스크에 API를 줄 수 있는 태스크. 같은 저장소의 태스크(분리된 태스크)는 뺀다.
     func suppliers(_ story:UUID,except folder:String?) -> [Feature] { cards(story).map { self[$0] }.filter { $0.sourceFolder != folder } }
+    /// f가 쓰는 other의 API와, 그 API만 남긴 other, 그 설계가 승인되었는지. 쓰지 않으면 nil이다. 기다리기, 명세 전달, 변경 확인이 모두 이 판정을 쓴다.
+    /// 기능별로 기다리는 것은 쓰는 기능과 만드는 기능을 모두 찾았을 때만이다. 하나라도 찾지 못하면 other의 모든 기능을 기다린다. WorkGroup의 uses가 nil이면 쓰는지 모르는 것이고, []이면 쓰지 않는 것이다.
+    private func supply(_ other:Feature,to f:Feature) -> (apis:[String],peer:Feature,ready:Bool)? {
+        let needs = f.part?.needs ?? []; var apis = needs.filter { $0.workID == other.workID }.map(\.api); guard !apis.isEmpty else { return nil }
+        let whole = (apis:apis,peer:other,ready:other.apiApproved), given = other.workID.flatMap { f.part?.apis?[$0] }
+        func key(_ text:String) -> [UInt32] { Folded(text).letters }
+        func keys(_ list:[String]?) -> Set<[UInt32]> { Set((list ?? []).map(key)) }
+        // 설계한 뒤에도 기다리는 API가 남았으면 uses에 빠진 것이 있다. awaitedAPIs는 다시 설계하는 동안 비어 있으므로 남아 있는 설계(edits)를 본다.
+        guard f.edits?.values.contains(where:{ $0.noAPI?.waiting != nil }) != true, !apis.contains(Need.unknown) else { return whole }
+        if let home = f.taskID, let task = first(where:{ $0.workID == home }), task.grouped {
+            guard let uses = task.groups?.first(where:{ $0.id == f.workID })?.uses.map(keys), uses.isSubset(of:keys(needs.map(\.api))),
+                  keys(apis).isSubset(of:keys(task.groups?.flatMap { $0.uses ?? [] })) else { return whole }
+            apis = apis.filter { uses.contains(key($0)) }
+            if apis.isEmpty { return given == nil ? nil : whole }
+        }
+        let wanted = keys(apis), makers = (other.groups ?? []).filter { !wanted.isDisjoint(with:keys($0.provides)) }
+        guard other.grouped, wanted.isSubset(of:keys(makers.flatMap { $0.provides ?? [] })) else { return whole }
+        var peer = other; peer.groups = makers
+        peer.spunOff = (other.spunOff ?? []).union((other.groups ?? []).flatMap(\.ids)).subtracting(makers.flatMap(\.ids))   // slice가 뺀 기능의 요구사항을 넣지 않게 한다.
+        // 다른 기능의 API도 받아서 설계했으면 그 기능까지 함께 본다.
+        if let given, !Set(given.shape.map(apiEndpoint)).isSubset(of:peer.apiSpec.shape.map(apiEndpoint)) { return whole }
+        return (apis,peer,makers.allSatisfy { $0.state != nil } && peer.apiApproved)
+    }
     /// API 설계를 기다려야 하는 태스크. 삭제된 태스크, 기다리지 않기로 한 태스크, API가 승인된 태스크는 빠진다.
     func awaited(by f:Feature) -> [Feature] {
+        guard let part = f.part, !f.apiApproved else { return [] }
+        return filter { other in part.loose?.contains { $0 == other.workID } != true && supply(other,to:f)?.ready == false }
     }
     /// 작업을 새로 시작하기 전에 API를 기다릴지 정한다. true이면 시작하지 않는다. 이어받은 작업에서는 부르지 않는다.
     /// 에이전트를 확인하기 전에 부른다. 나중에 부르면 held가 남아, 에이전트를 선택하지 않은 태스크를 2초마다 다시 시작하려고 한다.
@@ -1078,6 +1119,7 @@ extension [Feature] {
         guard f.step > 0 else { return nil }
         let changed = changedAPIs(for:f), given = f.part?.apis ?? [:]
         if !changed.isEmpty { return changed.names + "의 API가 바뀌어 자동 승인을 멈췄습니다. 위의 안내에서 설계를 유지하거나 다시 설계해 주세요." }
+        let reviewing = filter { other in given.keys.contains { $0 == other.workID } && !(supply(other,to:f)?.ready ?? other.apiApproved) }
         if !reviewing.isEmpty { return reviewing.names + "의 API를 다시 검토하고 있어 자동 승인을 멈췄습니다." }
         // 상대에 요구사항을 추가해서 분리된 태스크는 설계할 때 받은 명세(given)에 없다. 기다리지 않기로 한 상대는 awaited에서 빠진다.
         let designing = f.step == 1 && !f.awaitedAPIs.isEmpty ? awaited(by:f) : []
@@ -1089,6 +1131,8 @@ extension [Feature] {
     func missingAPIs(for f:Feature) -> (apis:[String],peers:[Feature])? {
         guard let part = f.part, f.step == 1, (f.designLevel ?? 0) >= 1, part.seen?.isEmpty != false else { return nil }
         let apis = f.awaitedAPIs.map(\.api).reduce(into:[String]()) { if !$0.contains($1) { $0.append($1) } }
+        let peers = compactMap { other in supply(other,to:f).map { (other,$0.ready) } }
+        return apis.isEmpty || !peers.allSatisfy(\.1) || !changedAPIs(for:f).isEmpty ? nil : (apis,peers.map(\.0))
     }
     /// missingAPIs의 안내 문구. 에이전트가 적은 API의 이름에 상대 태스크의 이름이 들어 있으므로 다음 할 일에는 이름을 다시 적지 않는다.
     func missingNotice(_ f:Feature) -> String? {
@@ -1102,10 +1146,17 @@ extension [Feature] {
         let (apis,peers) = missingAPIs(for:f) ?? ([],[]), own = apis.filter { api in !peers.contains { $0.workID != peer.workID && api.contains("‘\($0.title)’") } }
         return "‘\(f.title)’에서 사용할 API가 필요합니다: " + (own.isEmpty ? apis : own).joined(separator:", ")
     }
+    /// 이 태스크를 설계한 뒤에 API가 바뀐 상대 태스크. 상대가 다시 검토하는 동안에는 빠진다. 상대에는 이 태스크가 쓰는 기능만 남긴다.
     func changedAPIs(for f:Feature) -> [Feature] {
+        // 기능별로 진행하는 동안 받은 명세는 태스크가 아니라 기능에 있다.
+        if f.grouped { let ids = Set((f.groups ?? []).compactMap { f.slice($0.id) }.flatMap { changedAPIs(for:$0) }.map(\.workID)); return filter { ids.contains($0.workID) } }
+        guard let part = f.part, (f.designLevel ?? 0) >= 1 else { return [] }
+        return compactMap { supply($0,to:f) }.filter(\.ready).map(\.peer).filter { other in
+            guard let id = other.workID else { return false }
             // 설계를 유지한 뒤에 상대의 명세가 설계할 때 받은 명세로 돌아오면 설계와 맞으므로 안내하지 않는다.
             let shape = other.apiSpec.shape
             func same(_ given:[String]?) -> Bool {
+                let known = Set(given.map(apiEndpoint)); return shape.filter { known.contains(apiEndpoint($0)) } == given
             }
             return !(part.seen?[id] != nil && same(part.seen?[id])) && !same(part.apis?[id]?.shape)
         }
@@ -1167,6 +1218,7 @@ extension [Feature] {
         guard let part = f.part, (1...3).contains(job.stage) else { return "" }
         let design = job.stage == 1, needs = part.needs ?? []
         func peer(_ id:UUID) -> Feature? { first { $0.workID == id } }
+        let apis = design ? needs.reduce(into:[UUID:Spec]()) { if let other = peer($1.workID), let own = supply(other,to:f), own.ready { $0[$1.workID] = own.peer.apiSpec } } : part.apis ?? [:]
         if design { job.apis = apis }
         var lines = [String]()
         if design {
@@ -1181,11 +1233,15 @@ extension [Feature] {
         let made = lines.count
         for id in needs.map(\.workID).reduce(into:[UUID](),{ if !$0.contains($1) { $0.append($1) } }) {
             // 삭제된 태스크는 새로 설계할 때 넣지 않는다. 이미 그 API로 설계했으면 계속 전달한다.
+            let other = peer(id), own = other.flatMap { supply($0,to:f) }
+            guard let title = other?.title ?? (design || apis[id] == nil ? nil : "삭제된 태스크") else { continue }
+            if other != nil && own == nil && apis[id] == nil { continue }   // 이 기능은 쓰지 않는다.
             if let spec = apis[id] {
                 lines.append(spec.text.isEmpty ? "‘\(title)’의 설계가 승인되었고 새로 만들거나 바꾼 API가 없습니다. ‘\(title)’의 API를 지어내지 마세요."
                     : "아래는 ‘\(title)’에서 승인된 API입니다. 이 API를 호출하는 요구사항에는 endpoint와 필드를 그대로 쓰고, 이 폴더에서 새로 만들지 마세요. 부족한 API가 있으면 지어내지 \(design ? "말고 caution에 적으세요." : "마세요.")\n\(json(spec.text))")
             } else {
                 lines.append((design ? "‘\(title)’의 API 설계는 아직 승인되지 않았습니다." : "이 태스크를 설계할 때 ‘\(title)’의 API 설계가 승인되지 않아 명세를 받지 못했습니다.")
+                    + " 필요한 API: \(json(own?.apis ?? needs.filter { $0.workID == id }.map(\.api))). 이 API의 endpoint와 필드를 지어내지 마세요.")
             }
         }
         // 1단계의 형식은 요구사항마다 endpoint를 요구한다. 받지 못한 API의 endpoint를 지어내지 않게 noAPI로 적게 한다. 예시의 이름은 에이전트가 그대로 옮기지 않도록 고정한다.
@@ -1221,6 +1277,13 @@ extension [Feature] {
             : part.quotes.isEmpty ? "원문에서 이 폴더가 맡을 내용을 골라 분석하세요. 이 폴더에 필요한 동작만 requirements에 적고"
             : "맡은 구절을 이 폴더에서 구현하는 데 필요한 동작만 requirements에 적고"
         lines.append(own + ", 다른 태스크가 할 일은 적지 마세요. 두 태스크가 같은 구절을 맡았으면 이 폴더가 할 부분만 적으세요.")
+        // 상대가 요청한 문장도 넣어야 만드는 기능과 쓰는 기능의 문장이 같아진다. 요구사항을 추가할 때는 기능을 나누지 않는다.
+        let asked: [Need] = flatMap { $0.part?.needs ?? [] }.filter { $0.workID == f.workID }
+        let makes = ((part.provides ?? []) + asked.map(\.api)).unique.filter { $0 != Need.unknown }, uses = (part.needs ?? []).map(\.api).unique.filter { $0 != Need.unknown }
+        if !f.amends && !(makes.isEmpty && uses.isEmpty) {
+            lines += ["이 태스크가 만드는 API: " + json(makes),"이 태스크가 다른 태스크에서 받아 쓰는 API: " + json(uses),
+                      "groups를 적으면 기능마다 provides와 uses를 문자열 배열로 추가하세요. provides에는 만드는 API 가운데 그 기능이 만드는 것을, uses에는 받아 쓰는 API 가운데 그 기능이 쓰는 것을 위의 문장에서 글자 그대로 옮기세요. 여러 기능에 해당하면 모두 적고, 없으면 []를 넣으세요. 어느 기능의 것인지 확실하지 않은 API는 추측해서 적지 마세요. 위의 목록에 없지만 다른 태스크에서 받아야 하는 API가 있으면 그것도 uses에 적으세요."]
+        }
         return "\n\n" + lines.joined(separator:"\n")
     }
 }
@@ -1266,6 +1329,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         try checkSaving(); print("저장 순서와 중간에 종료된 저장 확인 완료")
         try checkRestart(); try await checkTurns(); print("동시 실행 제한과 앱 재실행 확인 완료")
         try checkWaiting(); print("API 대기와 명세 전달 확인 완료")
+        try checkSupply(); print("기능별 API 대기와 명세 전달 확인 완료")
         try checkNoAPI(); print("API가 없는 태스크 확인 완료")
         try checkChanges(); print("API 변경 안내와 분리된 태스크 확인 완료")
         try checkSpec(); try checkMissing(); print("되풀이되는 명세의 줄, 만드는 태스크가 없는 API의 안내 확인 완료")
@@ -2741,6 +2805,60 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
             try list[o].acceptDesign(design(second,["GET /me"]),job:deliver(list,o).job); precondition(list.missingAPIs(for:list[f]) == nil && list.missingAPIs(for:list[o]) == nil); list[o].advance()
             precondition(list[o].step == 2 && list.missingAPIs(for:list[f]) == nil && list.missingAPIs(for:list[o]) == nil && list.changedAPIs(for:list[f]).map(\.workID) == [o] && status(list) == "확인 필요 / API 변경")
         }
+    }
+
+    /// 기능마다 쓰는 API만 기다린다. 짝을 찾지 못하면 상대의 모든 기능을 기다린다.
+    @MainActor static func checkSupply() throws {
+        let id = UUID(), a = "도서 조회 API", b = "도서 신청 API"
+        func group(_ name:String,_ i:Int,provides:[String]? = nil,uses:[String]? = nil,started:Bool = true) -> WorkGroup { WorkGroup(name:name,ids:["FR-0\(i + 1)-01"],provides:provides,uses:uses,state:started ? GroupState(step:1,gates:[true,true,true],designLevel:0) : nil) }
+        var server = piece(id,"backend",3), ui = piece(id,"frontend",3); let s = server.workID!, u = ui.workID!
+        // 문장의 공백과 표시만 다른 것은 같은 API이다. 쓰는 태스크의 문장은 상대에게 필요한 API로 적힌 것이다.
+        server.groups = [group("조회",0,provides:["`도서 조회` API"]),group("접수",1,provides:[b]),group("집계",2)]
+        ui.part?.needs = [Need(workID:s,api:a),Need(workID:s,api:b)]; ui.groups = [group("목록",0,uses:[a]),group("신청 화면",1,uses:[b]),group("안내",2,uses:[])]
+        let g = server.groups!.map(\.id), h = ui.groups!.map(\.id); var items = [server,ui]
+        func approve(_ list:inout [Feature],_ id:UUID,_ endpoint:String,_ field:String = "id") throws { list[id].part?.held = nil; try list[id].acceptDesign(design(list[id],[endpoint],field:field),job:deliver(list,id).job); list[id].advance(); precondition(list[id].step == 2) }
+        func waits(_ list:[Feature]) -> [Bool] { h.map { !list.awaited(by:list[$0]).isEmpty } }
+        precondition(waits(items) == [true,true,false] && h.map { items.hold($0,stage:1) } == [true,true,false] && items.releasedGroups.isEmpty)
+        // 쓰지 않는 기능에는 상대의 이야기를 넣지 않는다.
+        precondition(!deliver(items,h[2]).prompt.contains("‘backend’의") && deliver(items,h[2]).job.apis == [:])
+        // 만드는 기능만 승인되면 그것을 쓰는 기능이 시작하고, 그 기능의 명세만 받는다.
+        try approve(&items,g[0],"GET /a"); precondition(!items[s].apiApproved && waits(items) == [false,true,false] && items.releasedGroups.map(\.id) == [h[0]] && !items.hold(h[0],stage:1))
+        let got = deliver(items,h[0]); precondition(got.job.apis?.keys.first == s && got.prompt.contains(#""GET /a":""#) && !got.prompt.contains("아직 승인되지 않았습니다"))
+        try items[h[0]].acceptDesign(design(items[h[0]],["GET /ui"]),job:got.job); precondition(items.autoApproves(items[h[0]]) && items.missingAPIs(for:items[h[0]]) == nil)
+        // 기다리지 않고 진행한 기능에는 자기가 쓰는 API만 필요하다고 적는다.
+        precondition(deliver(items,h[1]).prompt.contains("필요한 API: [\"\(b)\"]. "))
+        func quiet(_ list:[Feature]) -> Bool { list.changedAPIs(for:list[h[0]]).isEmpty && list.pauseNotice(list[h[0]]) == nil }
+        try approve(&items,g[1],"PUT /b"); precondition(quiet(items) && waits(items) == [false,false,false]); let both = items
+        items[g[1]].goBack(); precondition(quiet(items)); try approve(&items,g[1],"PUT /b","changed"); precondition(quiet(items))
+        items[h[2]].part?.held = nil; try approve(&items,h[2],"GET /none"); try approve(&items,h[1],"GET /ui2"); try approve(&items,g[2],"GET /c")
+        precondition(items.changedAPIs(for:items[u]).isEmpty && h.allSatisfy { items.pauseNotice(items[$0]) == nil })
+        let specs = [h[0],h[1]].map { items[$0].part!.apis![s]! }; precondition(specs[0].shape != specs[1].shape && specs[0].joined(specs[1]).shape == Set(specs.flatMap(\.shape)).sorted() && specs[0].joined(both[g[0]].apiSpec) == specs[0])
+        precondition(Spec(text:[:],shape:["GET /a","GET /a 200"]).joined(Spec(text:[:],shape:["GET /a"])).shape.count == 3)
+        // 만드는 기능이 1단계로 돌아가면 멈추고, 바뀌면 알린다. 받은 API가 없어졌으면 다른 기능으로 옮겨졌는지 알 수 없으므로 모두 승인될 때까지 멈췄다가 알린다.
+        var back = both; back[g[0]].goBack(); precondition(back.pauseNotice(back[h[0]]) == "‘backend’의 API를 다시 검토하고 있어 자동 승인을 멈췄습니다." && waits(back) == [true,false,false])
+        try approve(&back,g[0],"GET /a","changed"); precondition(back.changedAPIs(for:back[h[0]]).map(\.workID) == [s] && back.changedAPIs(for:back[u]).map(\.workID) == [s]); back.keepDesign(h[0]); precondition(quiet(back) && back.changedAPIs(for:back[u]).isEmpty)
+        var moved = both; moved[g[0]].goBack(); try approve(&moved,g[0],"GET /z"); precondition(moved.pauseNotice(moved[h[0]])?.contains("다시 검토하고 있어") == true); try approve(&moved,g[2],"GET /c"); precondition(moved.changedAPIs(for:moved[h[0]]).map(\.workID) == [s])
+        // 설계한 뒤에도 기다리는 API가 남으면 상대의 모든 기능을 기다렸다가 모두 받는다. 다시 설계한 뒤에도 받은 것이 그대로이면 알리지 않는다.
+        var more = both; var output = try JSONSerialization.jsonObject(with:Data(design(more[h[0]],["GET /ui"]).utf8)) as! [String:Any], rows = output["contracts"] as! [[String:Any]]
+        rows[0]["endpoint"] = nil; rows[0]["noAPI"] = ["waiting":"‘backend’의 신청 API","reason":"이유","targets":[["kind":"화면","name":"a.tsx","change":"표시"]]] as [String:Any]; output["contracts"] = rows
+        try more[h[0]].acceptDesign(String(decoding:JSONSerialization.data(withJSONObject:output),as:UTF8.self),job:got.job); precondition(more[h[0]].awaitedAPIs.count == 1 && waits(more)[0])
+        precondition(["GET /a","PUT /b","GET /c"].allSatisfy { all.prompt.contains("\"\($0)\":\"") }); try more[h[0]].acceptDesign(design(more[h[0]],["GET /ui"]),job:all.job); precondition(quiet(more))
+        // 하나라도 짝을 찾지 못하면 모든 기능을 기다린다. 만드는 기능이 아직 시작하지 않았으면 그 기능을 기다린다.
+        let alone:[(String,(inout [Feature]) -> Void)] = [
+            ("만드는 기능 없음",{ $0[0].groups![0].provides = nil }),("비슷하지만 다른 문장",{ $0[0].groups![0].provides = ["도서 조회 API v2"] }),
+            ("쓰는 기능 없음",{ $0[1].groups![1].uses = [] }),("쓰는지 모름",{ $0[1].groups![0].uses = nil }),("모르는 API",{ $0[1].groups![0].uses!.append("이력 API") }),
+            ("여러 기능이 만듦",{ $0[0].groups![2].provides = [a] }),("어떤 API인지 모름",{ $0[1].part!.needs![0].api = Need.unknown; $0[0].groups![0].provides = [Need.unknown]; $0[1].groups![0].uses = [Need.unknown] })]
+        var first = [server,ui]; try approve(&first,g[0],"GET /a"); precondition(!waits(first)[0])
+        for (name,edit) in alone { var list = first; edit(&list); precondition(waits(list)[0] && deliver(list,h[0]).job.apis == [:],name); try approve(&list,g[1],"PUT /b"); try approve(&list,g[2],"GET /c"); precondition(!waits(list)[0] && deliver(list,h[0]).job.apis?.count == 1,name) }
+        var asked = [server,ui]; asked[0].groups![0].state = nil; try approve(&asked,g[1],"PUT /b"); try approve(&asked,g[2],"GET /c"); precondition(asked[0].apiApproved && waits(asked) == [true,false,false])
+        // 나누지 않은 태스크도 쓰는 API가 모두 승인되면 시작한다. 상대를 나누지 않았으면 지금처럼 기다린다.
+        var plain = [server,piece(id,"mobile")]; let m = plain[1].workID!; plain[1].part?.needs = [Need(workID:s,api:a)]; precondition(!plain.awaited(by:plain[1]).isEmpty)
+        try approve(&plain,g[0],"GET /a"); precondition(plain.awaited(by:plain[1]).isEmpty && deliver(plain,m).job.apis?[s] == plain[g[0]].apiSpec)
+        var single = [piece(id,"batch"),ui]; for i in 0..<2 { single[1].part!.needs![i].workID = single[0].workID! }; precondition(waits(single) == [true,true,false]); try approve(&single,single[0].workID!,"GET /a"); precondition(waits(single) == [false,false,false])
+        // 요구사항을 분석할 때 양쪽에 같은 문장을 준다. 주고받는 API가 없거나 요구사항을 추가할 때는 넣지 않는다.
+        precondition(!items.scope(of:items[0]).contains("groups")); items = [server,ui]; for i in 0..<2 { items[i].groups = nil; items[i].step = 0 }; items[0].part?.provides = ["도서 조회",a]; let maker = items.scope(of:items[0]), user = items.scope(of:items[1])
+        precondition(maker.contains("이 태스크가 만드는 API: [\"도서 조회\",\"\(a)\",\"\(b)\"]\n") && maker.contains("받아 쓰는 API: []\n") && user.contains("이 태스크가 만드는 API: []\n") && user.contains("받아 쓰는 API: [\"\(a)\",\"\(b)\"]\ngroups를 적으면"))
+        var lone = piece(id,"alone"); lone.step = 0; precondition(!(items + [lone]).scope(of:lone).contains("groups"))
     }
 
     /// 기능별로 진행하는 태스크의 실행. 검사에는 에이전트가 없으므로 시작하면 "설정 필요"로 표시된다.
