@@ -368,6 +368,8 @@ struct Workspace: View {
     @State var mergeRun = MergeRun()
     @State var reviews = ReviewStore()
     @State var folders = savedFolders(UserDefaults.standard.object(forKey:foldersKey))
+    /// 화면에 보이는 태스크. 기능을 골랐으면 그 기능만 잘라 낸 것이다. 요구사항과 결정할 사항은 기능으로 나누지 않으므로 요구사항 단계와 변경 검토에서는 언제나 태스크 전체이다.
+    var f: Feature { items.indices.contains(index) ? (selected == 0 || modal == "요구사항 변경 검토" ? nil : group.flatMap { items[index].slice($0) }) ?? items[index] : Feature(project:projects.first ?? "",title:"",spec:"",endpoint:"",expected:"") }
     var openedStory: Story? { openStory.flatMap { stories[$0] } }
     /// 태스크나 기존 스토리의 화면을 보고 있는지
     var showsWork: Bool { !showAgents && openedStory == nil }
@@ -671,6 +673,7 @@ struct Workspace: View {
                 Spacer()
                 Button("수정 요청") { show("수정 요청") }
                 if f.hasNextResult { Button("\(stages[f.step+1]) 다시 실행") { advance(index,rerun:true) }.disabled(blocker != nil) }
+                Button("승인하고 계속 →") { advance(index) }.buttonStyle(OrchButton(.primary)).disabled(blocker != nil || amending).help(amending ? "요구사항 추가를 분석하고 있습니다. 끝나면 승인할 수 있습니다." : "")
             } else if f.running, let notice = items.pauseNotice(f) {
                 Text(notice).lineSpacing(3).fixedSize(horizontal:false,vertical:true); Spacer()
                 if items.missingAPIs(for:f) != nil { Button("수정 요청") { show("수정 요청") }.fixedSize() }

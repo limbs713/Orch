@@ -479,6 +479,7 @@ extension Feature {
         return item
     }
     /// A new feature with its own workID, so it runs in its own work space and branch. Requirements were approved here, so it starts at design unless a question is open.
+    func branch(_ rows:[Requirement], decisions:[AnalysisDecision], answers picked:[String:String], number:Int, history note:String) -> Feature {
         // Its own scope only; every reference is kept verbatim so excerpts and reanalysis still validate.
         let lines: [String] = rows.flatMap { [$0.name,$0.detail] + $0.references }
         let quality: [String] = (nonfunctional ?? []).flatMap { [$0.name,$0.detail] + $0.references }

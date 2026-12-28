@@ -21,6 +21,7 @@ struct GroupState: Codable {
     var stageNotes: [Int:StageNote]?, testError: String?, repairCount: Int?, repairReason: String?, designFolders: [String]?
     var apiCommon: APICommon?, apiObjects: [APIObject]?
     var implementationNote: String?, completedTasks: Set<Int>?, unitEvidence: String?, qualityConfirmed: Bool?
+    var held: Bool?, apis: [UUID:Spec]?, seen: [UUID:[String]]?, loose: [UUID]?   // StoryPart의 값
 }
 /// Feature의 값 하나와 GroupState의 값 하나를 잇는다. 읽을 때와 쓸 때 같은 목록을 써서 한쪽만 빠지지 않게 한다.
 struct GroupLink {
@@ -46,8 +47,10 @@ extension Feature {
         GroupLink("stageNotes",\.stageNotes,\.stageNotes), GroupLink("testError",\.testError,\.testError), GroupLink("repairCount",\.repairCount,\.repairCount), GroupLink("repairReason",\.repairReason,\.repairReason), GroupLink("designFolders",\.designFolders,\.designFolders),
         GroupLink("apiCommon",\.apiCommon,\.apiCommon), GroupLink("apiObjects",\.apiObjects,\.apiObjects),
         GroupLink("implementationNote",\.implementationNote,\.implementationNote), GroupLink("completedTasks",\.completedTasks,\.completedTasks), GroupLink("unitEvidence",\.unitEvidence,\.unitEvidence), GroupLink("qualityConfirmed",\.qualityConfirmed,\.qualityConfirmed),
+        GroupLink("part.held",\.partHeld,\.held), GroupLink("part.apis",\.partAPIs,\.apis), GroupLink("part.seen",\.partSeen,\.seen), GroupLink("part.loose",\.partLoose,\.loose)]
     private var partHeld: Bool? { get { part?.held } set { part?.held = newValue } }
     private var partAPIs: [UUID:Spec]? { get { part?.apis } set { part?.apis = newValue } }
+    private var partLoose: [UUID]? { get { part?.loose } set { part?.loose = newValue } }
     private var partSeen: [UUID:[String]]? { get { part?.seen } set { part?.seen = newValue } }
 
     /// 기능마다 따로 진행하는 중인지. 예전 태스크와 이미 합친 태스크는 아니다.
@@ -61,6 +64,7 @@ extension Feature {
     func slice(_ id:UUID) -> Feature? {
         guard grouped, let group = groups?.first(where:{ $0.id == id }), let state = group.state else { return nil }
         let own = Set(group.ids)
+        var f = self; f.groups = nil; f.taskID = workID; f.workID = id; f.title = "\(title) · \(group.name)"
         for link in Self.groupLinks { link.load(state,&f) }
         f.spunOff = (spunOff ?? []).union((groups ?? []).flatMap(\.ids)).subtracting(own)
         // 답이 없는 질문은 남긴다. 빼면 restoreProgress가 다른 기능의 질문을 이 기능의 미답으로 센다.
@@ -74,6 +78,7 @@ extension Feature {
         guard grouped, let i = groups?.firstIndex(where:{ $0.id == id }), let group = groups?[i] else { return }
         let own = Set(group.ids), base = self
         var state = GroupState(); for link in Self.groupLinks { link.save(slice,&state) }
+        var f = slice; f.workID = workID; f.taskID = nil; f.title = title
         f.groups = groups; f.groups?[i].state = state
         for link in Self.groupLinks { link.restore(base,&f) }
         f.spunOff = spunOff; f.deferred = deferred
@@ -104,7 +109,20 @@ extension Feature {
     /// 기능의 요구사항을 승인해서 설계를 시작할 수 있게 한다.
     mutating func approveGroup(_ id:UUID) {
         guard grouped, let i = groups?.firstIndex(where:{ $0.id == id }), groups?[i].state == nil else { return }   // 분리한 요구사항은 기능에서 뺀 뒤에 부른다.
+        groups?[i].state = GroupState(step:1,gates:gates,designLevel:0,loose:part?.loose)
         history.append("‘\(groups![i].name)’ · \(roles[0]) · \(stages[0]) 직접 승인"); settleGroups()
+    }
+    /// 결정을 기다리는 기능을 별도 태스크로 떼어 낸다. 요구사항을 승인한 기능은 설계가 섞여 있으므로 떼어 내지 않는다.
+    mutating func detachGroup(_ id:UUID,number:Int) -> Feature? {
+        let picked = rows.indices.filter { own.ids.contains(requirementID(at:$0)) }; guard !picked.isEmpty else { return nil }
+        let linked = (decisions ?? []).compactMap { d -> AnalysisDecision? in
+            let links = picked.enumerated().filter { relatedIDs(for:d.question).contains(requirementID(at:$0.element)) }.map { requirementID(at:$0.offset) }
+            return links.isEmpty ? nil : AnalysisDecision(question:d.question,choices:d.choices,requirementIDs:links)
+        }
+        spunOff = (spunOff ?? []).union(own.ids); groups?.removeAll { $0.id == id }
+        groups = groups?.map { g in var g = g; g.needs?.removeAll { $0 == id }; return g }
+        history.append("‘\(own.name)’ 기능을 별도 \(unit)로 떼어 냈습니다."); settleGroups()
+        return item
     }
     /// 요구사항이 바뀐 기능만 API 설계부터 다시 하게 한다. rows는 바뀐 요구사항의 위치이다.
     mutating func reopenGroups(_ rows:[Int]) {
@@ -285,6 +303,8 @@ enum GroupCheck {
         // 기능이 참조한 문서는 그 기능에 남고, 내보내는 문서에서는 기능의 이름이 앞에 있어도 문서의 경로를 가린다.
         var list = [edit]; list.refer(g[1],VaultReferences(documents:[VaultDocument(path:"docs/비공개.md",name:"비공개.md")]),stage:2)
         precondition(list[0].slice(g[1])!.vaultReferences?[2]?.documents.count == 1 && list[0].vaultReferences == nil && list[0].history.last!.contains("비공개") && !list[0].sharedHistory.last!.contains("비공개") && list[0].sharedHistory.last!.hasPrefix("‘등록’ · 상세 설계 · 관련 문서"),list[0].sharedHistory.last!)
+        // 결정을 기다리는 기능만 떼어 낼 수 있고, 남은 기능이 모두 끝났으면 합친다. 질문은 답하지 않은 채로 따라간다.
+        apart = single; for id in g.prefix(2) { var s = apart.slice(id)!; s.step = 3; s.designLevel = 2; apart.absorb(s,id) }; precondition(apart.merged == true && apart.requirements.count == 3)
         // 자동 승인 설정을 바꾸면 진행 중인 기능에도 적용한다.
         let auto = applying([true,true,false],from:[true,true,true],to:[edit])[0]; precondition(auto.slice(g[0])!.gates[2] == false && auto.slice(g[1])!.gates[2] == false && auto.groups?[2].state == nil)
         precondition(f.requirements.count == 4 && f.plans.map(\.endpoint) == ids.map { "GET /\($0)" } && f.blocker == "구현한 항목을 모두 체크해 주세요.","\(f.requirements.count) \(f.blocker ?? "")")

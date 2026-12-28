@@ -67,6 +67,7 @@ extension Workspace {
     func startGroups(_ i:Int) {
         guard !locked, items[i].grouped, items[i].proposal == nil else { return }
         let ids = items[i].approveGroups(); guard !ids.isEmpty else { return }
+        if index == i { group = group ?? ids.first }
         if index == i && showsWork && selected == 0 { focus(i) }
         save(); syncDocuments(i)
         for id in ids { startAnalysis(i,group:id) }
@@ -223,6 +224,7 @@ extension Workspace {
                 var notes = items[id].jobInstructions ?? [:]; notes[stage] = (notes[stage] ?? "") + "\n" + restart
                 items[id].jobInstructions = notes; items[id].history.append("\(stages[stage]) · 추가 지시: \(restart)"); startAnalysis(i,group:group,stage:stage)
             } else if amending && items[id].proposal != nil {
+                if items.indices.contains(index) && items[index].workID == id && showsWork && modal.isEmpty { show("요구사항 변경 검토") }
             } else if next { advance(i,group:group) }
             else if retry && (items[id].repairCount ?? 0) < 3 {
                 items[id].repairCount = (items[id].repairCount ?? 0)+1; startAnalysis(i,group:group)

@@ -8,6 +8,7 @@ extension Workspace {
             let spun = all.indices.filter { f.spunOff?.contains(f.requirementID(at:$0)) == true }
             let heldCases = all.reduce(0) { $0 + $1.cases.count } - active.reduce(0) { $0 + $1.cases.count } - spun.reduce(0) { $0 + all[$1].cases.count }
             if all.count - active.count > spun.count {
+                Label("보류된 요구사항 \(all.count-active.count-spun.count)개와 사용자 시나리오 \(heldCases)개는 설계·구현·테스트에서 제외됩니다." + (f.step > 0 ? " 결정할 사항에서 답을 정하면 " + (f.grouped ? "이 \(f.unit)에서 설계를 시작합니다." : "해당 요구사항을 별도 \(f.unit)로 분리하여 설계부터 진행합니다.") : ""),systemImage:"pause.circle")
                     .foregroundStyle(amber)
             }
             if !spun.isEmpty { Label("요구사항 \(spun.count)개는 별도 \(f.unit)로 분리하여 진행 중입니다. 사이드바에서 확인할 수 있습니다.",systemImage:"arrow.triangle.branch").foregroundStyle(green) }

@@ -5,6 +5,12 @@ extension Workspace {
     var activeGroup: UUID? { f.taskID == nil ? nil : f.workID }
     /// 화면에 보이는 태스크나 기능의 값을 고친다.
     func change(_ edit:(inout Feature) -> Void) { if let id = activeGroup { edit(&items[id]) } else { edit(&items[index]) } }
+    /// 요구사항 추가를 분석하는 동안에는 기능을 승인할 수 없다.
+    var amending: Bool { f.taskID != nil && tasks[f.taskID] != nil }
+    func detachGroup(_ id:UUID) {
+        guard !locked, let i = items.place(id), tasks[items[i].workID] == nil, let item = items[i].detachGroup(id,number:items.count+1) else { return }
+        items.adopt(item); save(); syncDocuments(i); if index == i { focus(i) }
+    }
     /// 기능의 상태. 요구사항을 승인하지 않은 기능은 결정을 기다린다.
     func groupRow(_ i:Int,_ group:WorkGroup) -> (state:StoryState,text:String) {
         guard let f = items[i].slice(group.id) else {
@@ -19,7 +25,9 @@ extension Workspace {
             }.map(\.element)
             VStack(alignment:.leading,spacing:0) {
                 ForEach(rows,id:\.0.id) { group,row in
+                    let chosen = activeGroup == group.id, fresh = items[index].slice(group.id) == nil && items[index].step > 0, open = items[index].slice(group.id) == nil && !items[index].openQuestions(group).isEmpty
                     Divider()
+                    HStack(spacing:0) {
                     Button { if open { showDecisions(index) } else { focus(index,group:group.id) } } label: {
                         HStack(spacing:12) {
                             StoryDot(state:row.state)
@@ -27,6 +35,7 @@ extension Workspace {
                             Image(systemName:"chevron.right").font(.system(size:10,weight:.semibold)).foregroundStyle(.tertiary)
                         }.padding(.horizontal,14).padding(.vertical,10).background(chosen ? purple.opacity(0.08) : .clear).contentShape(Rectangle())
                     }.buttonStyle(.plain).accessibilityLabel("\(group.name), \(row.text)").accessibilityAddTraits(chosen ? .isSelected : [])
+                    }
                 }
                 Divider()
             }.clipShape(RoundedRectangle(cornerRadius:12)).panel()

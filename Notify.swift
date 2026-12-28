@@ -85,6 +85,7 @@ struct NoticeStory: Equatable {
             let holds = proposal.resolved?.count ?? 0
             add(.approval,0,"추가한 요구사항의 변경 내용을 검토해 주세요","\(stages[0]) · 추가 \(proposal.added.count)건, 수정 \(proposal.modified.count)건" + (holds > 0 ? ", 보류 결정 \(holds)건" : ""),request:"amendment")
         }
+        if !working && f.completedAt == nil && !(f.grouped && f.step > 0) {   // 요구사항을 승인한 뒤에는 기능마다 알린다.
             if !changed.isEmpty { add(.problem,1,"사용하는 API가 바뀌었습니다",changed.names + "의 API가 바뀌었습니다. 설계를 유지할지 다시 설계할지 정해 주세요.",request:"api") }
             // 직접 승인하는 설정이면 승인을 요청하는 알림이 나가므로 자동 승인을 멈춘 태스크만 알린다.
             else if !missing.isEmpty && state == .waiting && f.running { add(.problem,1,"기다리는 API를 만드는 태스크가 없습니다","기다리는 API · " + brief(missing.joined(separator:", ")),request:"api.missing") }
@@ -282,6 +283,15 @@ struct NoticeWatch: ViewModifier {
 }
 extension Workspace {
     /// 디자인 근거를 찾는 작업은 단계를 바꾸지 않으므로 실행 중으로 보지 않는다. 그러지 않으면 끝날 때 이미 알린 할 일을 다시 알린다.
+    /// 기능별로 진행하는 태스크이면 기능마다 하나씩 더한다.
+    var noticeStories: [NoticeStory] {
+        var works = [Feature]()
+        for item in items { works.append(item); if item.grouped { works += (item.groups ?? []).compactMap { item.slice($0.id) } } }
+        return works.compactMap(notice) + stories.map { NoticeStory($0,busy:tasks[$0.id] != nil) }
+    }
+    private func notice(_ item:Feature) -> NoticeStory? {
+        let job = jobs[item.workID], commands = commandRequests(item.workID).map { ($0.id,job?.stage ?? item.step,$0.record.command) }
+    }
     /// 사용자가 지금 보고 있는 스토리
         guard NSApplication.shared.isActive, NSApplication.shared.keyWindow != nil, !["설정","프로젝트 설정","새 스토리"].contains(modal) else { return nil }
         guard showAgents else { return openedStory?.id ?? f.workID }
@@ -304,6 +314,7 @@ extension Workspace {
         let notifier = Notifier.shared
         // 첫 확인 전에는 onAppear가 화면을 다시 정하므로 기다린다.
         guard let target = notifier.opened, notifier.stories != nil else { return }
+        let i = items.place(target.story)
         guard i != nil || stories[target.story] != nil else { notifier.opened = nil; return }
         // 알림이 가리키는 검토 창이 이미 열려 있다. 남겨 두면 검토를 마친 뒤에 화면이 다시 바뀐다.
         if modal == "요구사항 변경 검토" && i == index && target.stage == 0 { notifier.opened = nil; return }

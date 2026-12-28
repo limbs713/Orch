@@ -342,6 +342,7 @@ extension Workspace {
     var versionView: some View {
         DesignComparison(feature:f, busy:tasks[f.workID] != nil) { target in
             guard tasks[f.workID] == nil else { return }
+            guard !f.grouped, f.taskID == nil || target > 0 else { return }   // 기능을 고르지 않았으면 모든 기능의 설계가 지워진다.
             change { $0.snapshot("\(stages[target]) 재검토 전"); $0.invalidate(after:target); $0.reopen(target,reason:"설계 변경 및 재승인"); $0.analysisError = nil }
             save(); focus(index); modal = ""
         }
@@ -390,6 +391,7 @@ private struct DesignComparison: View {
                     }.frame(maxWidth:.infinity,alignment:.leading).textSelection(.enabled)
                 }
             }
+            if !feature.grouped && feature.step > (feature.taskID == nil ? 0 : 1) {
                 Divider()
                 HStack {
                     OrchSelect("다시 검토할 단계",selection:$target,options:((feature.taskID == nil ? 0 : 1)..<min(feature.step,3)).map { ($0,stages[$0]) }).frame(width:280)

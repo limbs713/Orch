@@ -203,6 +203,7 @@ extension Workspace {
 }
 
 /// 확인 창에서 묻는 것. 기존 스토리와 태스크는 위치이고 나눈 스토리는 id이다.
+enum Asking: Equatable { case detach(UUID), remove(Int), removeStory(UUID), resplit(UUID), complete(Int) }
 extension Workspace {
     /// 열려 있는 창이 없어서 화면의 내용이 저절로 바뀌어도 되는지. 자동 승인은 이때만 한다.
     var undisturbed: Bool { modal.isEmpty && asking == nil && leftovers.isEmpty }
@@ -219,6 +220,7 @@ extension Workspace {
     }
     func confirmed() {
         switch asking {
+        case .detach(let id)?: detachGroup(id)
         case .remove(let i)?: if items.indices.contains(i) { remove([i]) }
         case .removeStory(let id)?: remove(story:id)
         case .resplit(let id)?: resplit(id,confirmed:true)
@@ -708,6 +710,10 @@ extension Workspace {
     }
     /// 기다리던 API 설계를 기다리지 않고 시작한다. 검토할 요구사항 변경이 있으면 검토를 마친 뒤에 2초 반복이 시작한다.
     func proceed(_ i:Int) {
+        let own = i == index ? activeGroup : nil, waits = items.awaited(by:work(i,own)).compactMap(\.workID)
+        if let own { items[own].part?.loose = (items[own].part?.loose ?? []) + waits } else { items[i].part?.loose = (items[i].part?.loose ?? []) + waits }
+        save()
+        if items[i].proposal == nil { startAnalysis(i,group:own) }
     }
 }
 

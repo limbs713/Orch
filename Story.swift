@@ -2749,6 +2749,12 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         shown.items[g[1]].analysisError = nil; try shown.items[g[1]].acceptDesign(design(shown.f,["GET /s"]),stage:1); shown.goBack(); precondition(shown.f.step == 1); shown.advance(0); precondition(shown.items[0].groups?.map(\.step) == [1,2,1] && shown.f.step == 2 && shown.selected == 2)
         shown.goBack(); precondition(shown.f.step == 1 && shown.items[0].groups?.map(\.step) == [1,1,1]); shown.show("수정 요청"); shown.note = "고쳐 주세요."; shown.apply(); precondition(shown.items[0].slice(g[1])!.revisions[1] == "고쳐 주세요." && shown.items[0].slice(g[0])!.revisions.isEmpty)
         shown.unread = ["저장 복원 실패"]; shown.focus(1); precondition(shown.activeGroup == nil && shown.f.title == "frontend"); shown.focus(0); precondition(shown.activeGroup == g[0])
+        // 요구사항 단계에서는 태스크 전체를 보여 주고, 다른 단계로 가면 고른 기능으로 돌아간다. 분석 중에는 요구사항을 더 추가할 수 없다.
+        let whole = live(w.items,[s],tasks:[w.items[0].workID!]); whole.focus(0,group:g[1]); precondition(whole.amending && whole.f.requirements.count == 1); whole.selected = 0; precondition(whole.f.grouped && whole.f.allRequirements.count == 3 && whole.amendBlock(whole.f) != nil && whole.activeGroup == nil); whole.selected = 1; precondition(whole.activeGroup == g[1])
+        // 알림과 Agent 목록은 기능마다 하나이다. 승인을 기다리는 기능과 실패한 기능을 따로 알리고, 태스크의 승인은 알리지 않는다.
+        var told = w.items; told[0].groups![2].state?.analysisError = nil; try told[g[2]].acceptDesign(design(told[g[2]],["GET /n"]),stage:1); told[g[2]].gates = [true,true,true]
+        let notices = live(told,[s]).noticeStories.flatMap(\.todo); precondition(notices.contains { $0.story == g[2] && $0.kind == .approval } && notices.contains { $0.story == g[0] && $0.kind == .problem } && !notices.contains { $0.story == told[0].workID },"\(notices.map(\.id))")
+        precondition(agentGroups(told,[s],busy:[g[0],g[1]],waiting:[g[1]],viewing:0)[0].cards == [g[0]] && live(told,[s]).cardName(g[0],1) == "backend · 조회" && told[0].title == "backend")
         // 두 기능이 번갈아 끝나도 서로의 결과를 지우지 않는다. 상대 태스크는 세 API가 모두 승인되어야 설계를 시작한다.
         for i in 0..<3 { w.items[g[i]].analysisError = nil; w.items[g[i]].analysisState = nil }
         let tasks = [1,0].map { i in Task { @MainActor in for _ in 0..<3 { w.items[g[i]].history.append("기록 \(i)"); await Task.yield() }; try! w.items[g[i]].acceptDesign(design(w.items[g[i]],[path(i)]),stage:1) } }; for t in tasks { await t.value }

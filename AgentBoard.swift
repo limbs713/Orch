@@ -7,6 +7,7 @@ func agentGroups(_ items:[Feature],_ stories:[Story],busy:Set<UUID>,waiting:[UUI
     let lines = storyLines(items,stories)
     func first(_ line:StoryLine) -> Bool { story.map { line.split && line.id == $0 } ?? line.items.contains(viewing) }
     return (lines.filter(first) + lines.filter { !first($0) }).compactMap { line in
+        let all = ((line.split ? [line.id] : []) + line.items.flatMap { items[$0].workIDs }).compactMap { $0 }.filter(busy.contains)
         guard let id = line.id, !all.isEmpty else { return nil }
         let f = line.items.first.map { items[$0] }, own = line.split ? stories[id]?.title : f?.part?.storyTitle
         return AgentGroup(id:id,title:own ?? f?.title ?? "",project:line.project,cards:all.filter { !waiting.contains($0) },waits:all.filter(waiting.contains))
@@ -127,6 +128,7 @@ extension Workspace {
         return (done ? nil : current) ?? lines.last { !$0.isEmpty } ?? current ?? "응답을 기다리고 있습니다."
     }
     /// 태스크의 이름은 뒤에 있는 저장소의 이름이 잘리지 않도록 가운데를 줄인다.
+    private func cut(_ id:UUID?) -> Text.TruncationMode { items.place(id).map { items[$0].part != nil } == true ? .middle : .tail }
     func elapsedTime(_ job:AnalysisJob,prefix:String = "") -> some View {
         TimelineView(.periodic(from:.now,by:1)) { context in Text(prefix + AnalysisJob.elapsed(Int(context.date.timeIntervalSince(job.started))) + " 경과").monospacedDigit().lineLimit(1) }
     }
@@ -178,9 +180,11 @@ extension Workspace {
         return VStack(spacing:0) {
             sessionHeader(name,help:name,cut:cut(id),title:title,job:job,queued:queued(id),stop:{ tasks[id]?.cancel() }) {
                 if split { Button("스토리 보기") { focus(index,story:id) } }
+                else { Button("단계 보기") { if let i = items.place(id) { focus(i,group:id); selected = job.designs == true ? 0 : items[id].lastStage ?? items[id].step } } }
             }
             Divider()
             sessionFeed(id,job,work:work)
+            if let item = items.place(id).map({ items[$0] }), !commandRequests(id).isEmpty {
                 Divider()
                 ApprovalCard(requests:commandRequests(id),unit:item.unit,root:item.workPath,repository:folderTitle(item.config.path,in:ProjectConfig.load(item.project).folders.map(\.path)),queue:Command.queue(queuedBuilds,asking:jobs.values.count { requests[$0.id]?.isEmpty == false })) { answer($0,to:$1) }.id(job.id).padding(16).layoutPriority(1)
             }
@@ -343,6 +347,7 @@ extension Workspace {
         if stories[id] == nil {
             let item = items[id]
             var name = item.title
+            if item.part == nil { let saved = ProjectConfig.load(item.project); name = folderTitle(saved.folder(item.sourceFolder).path,in:saved.folders.map(\.path)) + (item.taskID == nil ? "" : item.title.components(separatedBy:" · ").last.map { " · " + $0 } ?? "") }
             if !name.isEmpty { return name }
         }
         return agentInfo(id,stage).title.components(separatedBy:" · ")[0]
