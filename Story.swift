@@ -2828,6 +2828,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         // 기다리지 않고 진행한 기능에는 자기가 쓰는 API만 필요하다고 적는다.
         precondition(deliver(items,h[1]).prompt.contains("필요한 API: [\"\(b)\"]. "))
         func quiet(_ list:[Feature]) -> Bool { list.changedAPIs(for:list[h[0]]).isEmpty && list.pauseNotice(list[h[0]]) == nil }
+        // 쓰지 않는 기능이 승인되거나 바뀌거나 다시 검토해도 알리지 않는다. 태스크 전체도, 모두 합친 뒤에도 바뀐 것으로 보지 않는다.
         try approve(&items,g[1],"PUT /b"); precondition(quiet(items) && waits(items) == [false,false,false]); let both = items
         items[g[1]].goBack(); precondition(quiet(items)); try approve(&items,g[1],"PUT /b","changed"); precondition(quiet(items))
         items[h[2]].part?.held = nil; try approve(&items,h[2],"GET /none"); try approve(&items,h[1],"GET /ui2"); try approve(&items,g[2],"GET /c")

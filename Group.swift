@@ -279,6 +279,7 @@ extension Feature {
                 plans[key] = plan
             }
             // 같은 상대의 다른 명세로 설계했으면 지금 명세와 언제나 다르게 보여서 "API 변경"으로 알리게 한다.
+            for (peer,spec) in f.part?.apis ?? [:] { specs[peer] = specs[peer]?.joined(spec) ?? spec }
         }
         let all = slices.map(\.1)
         edits = plans.isEmpty ? nil : plans; apiObjects = objects.isEmpty ? nil : objects; designFolders = same ? folders.first ?? nil : nil
@@ -345,6 +346,7 @@ extension WorkGroup {
         let names = rows.map { $0.name.trimmingCharacters(in:.whitespacesAndNewlines) }, all = rows.flatMap(\.ids)
         guard names.allSatisfy({ !$0.isEmpty }), Set(names).count == names.count, rows.allSatisfy({ !$0.ids.isEmpty }), all.count == requirements.count, Set(all) == Set(requirements) else { return nil }
         func texts(_ value:Lossy<[String]>?) -> [String]? { let list = (value?.value ?? []).compactMap { $0.trimmingCharacters(in:.whitespacesAndNewlines).nonEmpty }.unique; return list.isEmpty ? nil : list }
+        var made = rows.indices.map { WorkGroup(name:names[$0],ids:rows[$0].ids,reason:rows[$0].reason?.value?.trimmingCharacters(in:.whitespacesAndNewlines).nonEmpty,provides:texts(rows[$0].provides),uses:rows[$0].uses?.value == nil ? nil : texts(rows[$0].uses) ?? []) }
         for i in rows.indices { let needs = (texts(rows[i].needs) ?? []).compactMap { need in names.firstIndex(of:need).flatMap { $0 == i ? nil : made[$0].id } }; made[i].needs = needs.isEmpty ? nil : needs }
         made = untangled(made)
         return made.count > 1 ? made : nil
@@ -361,6 +363,7 @@ extension WorkGroup {
             let id = list[i].id, ring = list.filter { $0.id == id || reach(id).contains($0.id) && reach($0.id).contains(id) }, gone = Set(ring.map(\.id))
             func texts(_ key:KeyPath<WorkGroup,[String]?>) -> [String]? { let all = ring.flatMap { $0[keyPath:key] ?? [] }.unique; return all.isEmpty ? nil : all }
             let needs = ring.flatMap { $0.needs ?? [] }.unique.filter { !gone.contains($0) }
+            list[i] = WorkGroup(id:id,name:ring[0].name,ids:ring.flatMap(\.ids).sorted(),reason:ring.compactMap(\.reason).joined(separator:" ").nonEmpty,needs:needs.isEmpty ? nil : needs,provides:texts(\.provides),uses:ring.contains { $0.uses == nil } ? nil : texts(\.uses) ?? [])
             list.removeAll { $0.id != id && gone.contains($0.id) }
             for j in list.indices where list[j].id != id { if let old = list[j].needs { list[j].needs = old.map { gone.contains($0) ? id : $0 }.unique } }
         }
@@ -389,6 +392,7 @@ enum GroupCheck {
         let ids = (1...4).map { String(format:"FR-%02d-01",$0) }
         func read(_ rows:String) -> [WorkGroup]? { WorkGroup.read("{\"groups\":[\(rows)]}",requirements:ids) }
         let made = read(#"{"name":"조회","ids":["FR-01-01","FR-03-01"],"provides":["목록 API"," "],"reason":3},{"name":"등록","ids":["FR-02-01"],"needs":["조회","없음"]},{"name":"집계","ids":["FR-04-01"]}"#)!
+        let known = read(#"{"name":"가","ids":["FR-01-01","FR-03-01"],"uses":[]},{"name":"나","ids":["FR-02-01"],"uses":["x"]},{"name":"다","ids":["FR-04-01"]}"#)!; precondition(known.map(\.uses) == [[],["x"],nil])
         precondition(made.map(\.ids) == [[ids[0],ids[2]],[ids[1]],[ids[3]]] && made[1].needs == [made[0].id] && made[0].provides == ["목록 API"] && made[0].reason == nil)
         for bad in [#"{"name":"가","ids":["FR-01-01"]},{"name":"나","ids":["FR-02-01","FR-03-01"]}"#,#"{"name":"가","ids":["FR-01-01","FR-02-01"]},{"name":"나","ids":["FR-02-01","FR-03-01"]}"#,#"{"name":"가","ids":["FR-01-01","FR-02-01","FR-03-01","FR-04-01"]}"#,#"{"name":"가","ids":["FR-01-01","FR-02-01","FR-03-01"]},{"name":"가","ids":["FR-04-01"]}"#,#"{"name":"가","ids":"x"}"#] { precondition(read(bad) == nil,bad) }
         precondition(WorkGroup.read("{}",requirements:ids) == nil && WorkGroup.read(#"{"groups":[{"name":"가","ids":["FR-01-01"]},{"name":"나","ids":["FR-02-01"]}]}"#,requirements:Array(ids.prefix(2))) == nil)
@@ -415,10 +419,12 @@ enum GroupCheck {
         var a = f.slice(g[0])!, b = f.slice(g[1])!
         precondition(a.requirements.map(\.name) == ["요구 1","요구 3"] && a.agentWork(1).ids == [ids[0],ids[2]] && b.requirements.map(\.name) == ["요구 2"] && a.checks(6).map(\.id) == ["FR.01.STC.001","FR.03.STC.001"] && a.workID == g[0] && a.home == f.workID && a.designPrompt(1).contains("작성하세요: FR-01-01, FR-03-01.") && !a.designPrompt(1).contains("요구 2"))
         // 한 기능의 설계는 다른 기능의 값을 바꾸지 않는다. 다른 기능에 답하지 않은 질문이 있어도 승인할 수 있다.
+        a.part?.held = nil; try a.acceptDesign(design([ids[0],ids[2]],"id"),stage:1); a.keepNote(design([],"id"),stage:1); a.part?.apis = [g[2]:Spec(text:[:],shape:["GET /x a"])]; a.workPath = "/w"; f.absorb(a,g[0])
         b = f.slice(g[1])!; b.part?.held = true; f.absorb(b,g[1])
         precondition(f.step == 1 && f.plans.isEmpty && f.workPath == "/w" && f.part?.held == nil && f.part?.apis == nil && f.edits?.keys.sorted() == [0,2] && f.slice(g[1])!.held && !f.slice(g[0])!.held && f.slice(g[0])!.plans.count == 2 && f.spunOff == nil && f.deferred == ["기준은?"])
         a = f.slice(g[0])!; a.advance(); precondition(a.step == 2,"\(a.history.suffix(2))"); try a.acceptDesign(detail([ids[0],ids[2]]),stage:2); f.absorb(a,g[0])
         precondition(f.step == 1 && f.slice(g[1])!.held && f.slice(g[1])!.edits == nil && f.history.contains("‘조회’ · Architect · API·아키텍처 직접 승인"))
+        b = f.slice(g[1])!; b.part?.held = nil; try b.acceptDesign(design([ids[1]],"name"),stage:1); b.keepNote(design([],"name"),stage:1); b.part?.apis = [g[2]:Spec(text:[:],shape:["GET /x b"])]; b.advance(); try b.acceptDesign(detail([ids[1]]),stage:2); b.advance(); f.absorb(b,g[1])
         precondition(f.step == 2 && f.groups?.map(\.step) == [2,3,nil] && f.merged == nil)
         // 저장했다가 읽어도 같고, 앱을 다시 실행할 때의 확인이 단계를 되돌리지 않는다.
         let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
