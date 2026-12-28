@@ -176,6 +176,7 @@ extension Workspace {
                 HStack { Spacer()
                     Button("취소") { cancelAmendment() }.keyboardShortcut(.cancelAction)
                     Button("적용") {
+                        applyAmendment()
                     }.buttonStyle(OrchButton(.primary)).disabled(busy)
                 }
             } else {

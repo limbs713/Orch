@@ -7,9 +7,19 @@ extension Workspace {
     func change(_ edit:(inout Feature) -> Void) { if let id = activeGroup { edit(&items[id]) } else { edit(&items[index]) } }
     /// 요구사항 추가를 분석하는 동안에는 기능을 승인할 수 없다.
     var amending: Bool { f.taskID != nil && tasks[f.taskID] != nil }
+    /// 검토한 요구사항 변경을 적용하고, 다시 설계해야 하는 것만 시작한다. 창을 닫으면 f가 고른 기능으로 바뀌므로 태스크(items[index])로 판단한다.
+    func applyAmendment() {
+        let result = items[index].applyAmendment(number:items.count+1)
+        if let item = result.added { items.adopt(item) }
+        save(); syncDocuments(index); modal = ""
+        if result.reopened && items[index].managed { if items[index].grouped { for id in items[index].undesigned { startAnalysis(index,group:id) } } else { startAnalysis(index) } }
+        if result.added?.step == 1 { startAnalysis(items.count-1) }
+        splitHeld(index)
+    }
     func detachGroup(_ id:UUID) {
         guard !locked, let i = items.place(id), tasks[items[i].workID] == nil, let item = items[i].detachGroup(id,number:items.count+1) else { return }
         items.adopt(item); save(); syncDocuments(i); if index == i { focus(i) }
+        if item.step == 1 { startAnalysis(items.count-1) }
     }
     /// 기능의 상태. 요구사항을 승인하지 않은 기능은 결정을 기다린다.
     func groupRow(_ i:Int,_ group:WorkGroup) -> (state:StoryState,text:String) {

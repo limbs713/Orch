@@ -114,11 +114,16 @@ extension Feature {
     }
     /// 결정을 기다리는 기능을 별도 태스크로 떼어 낸다. 요구사항을 승인한 기능은 설계가 섞여 있으므로 떼어 내지 않는다.
     mutating func detachGroup(_ id:UUID,number:Int) -> Feature? {
+        guard grouped, step > 0, proposal == nil, let rows = drafted, (groups?.count ?? 0) > 1, let own = groups?.first(where:{ $0.id == id }), own.state == nil else { return nil }
         let picked = rows.indices.filter { own.ids.contains(requirementID(at:$0)) }; guard !picked.isEmpty else { return nil }
         let linked = (decisions ?? []).compactMap { d -> AnalysisDecision? in
             let links = picked.enumerated().filter { relatedIDs(for:d.question).contains(requirementID(at:$0.element)) }.map { requirementID(at:$0.offset) }
             return links.isEmpty ? nil : AnalysisDecision(question:d.question,choices:d.choices,requirementIDs:links)
         }
+        // 떼어 낸 요구사항에만 연결된 질문은 새 태스크에서 답한다. 여기에 남기면 답해도 새 태스크에 전달되지 않는다.
+        let every = rows.indices.map { requirementID(at:$0) }
+        decisions = decisions?.compactMap { d in let left = (d.requirementIDs ?? every).filter { !own.ids.contains($0) }; return left.isEmpty ? nil : AnalysisDecision(question:d.question,choices:d.choices,requirementIDs:left) }
+        let kept = Set((decisions ?? []).map(\.question)); deferred = deferred?.intersection(kept); answers = answers?.filter { kept.contains($0.key) }; questionHelp = questionHelp?.filter { kept.contains($0.key) }
         spunOff = (spunOff ?? []).union(own.ids); groups?.removeAll { $0.id == id }
         groups = groups?.map { g in var g = g; g.needs?.removeAll { $0 == id }; return g }
         history.append("‘\(own.name)’ 기능을 별도 \(unit)로 떼어 냈습니다."); settleGroups()
@@ -206,10 +211,20 @@ extension Feature {
     }
 }
 extension WorkGroup {
+    /// 이보다 적은 요구사항은 나누지 않는다.
+    static let minimum = 4
+    /// 요구사항 분석의 지시문에 붙이는, 기능으로 나누는 기준. 에이전트는 걸리는 시간을 정확히 예측할 수 없으므로 크기로 적는다.
+    static let rule = """
+        \n요구사항이 \(minimum)개 이상이면 최상위에 groups를 추가해, 함께 설계하고 구현할 요구사항끼리 묶으세요. 묶음 하나를 "기능"이라고 부릅니다. 요구사항이 \(minimum - 1)개 이하이거나 모두 함께 고쳐야 하면 groups를 생략하세요.
+        "groups":[{"name":"대여 연장","ids":["FR-01-01","FR-02-01"],"reason":"같은 대여 API와 테이블을 고칩니다.","needs":["먼저 구현해야 하는 다른 기능의 name"]}]
+        기능 하나는 요구사항 1~3개를 기준으로 작게 나누고, 서로 다른 화면이나 API를 한 기능에 모으지 마세요. 같은 API, 테이블, 화면, 함수를 고쳐서 코드가 겹치는 요구사항은 3개를 넘더라도 나누지 마세요. 따로 실행해서 확인할 수 있는 동작이 없는 기능은 만들지 말고, 그 결과를 쓰는 기능에 넣으세요. 겹치는지 확실하지 않으면 함께 묶으세요.
+        먼저 쓸 수 있는 핵심 동작이 앞에 오도록 기능을 배열하세요. 다른 기능이 만드는 API나 함수를 써야 하면 needs에 그 기능의 name을 적으세요. 모든 요구사항 ID를 정확히 한 기능에만 넣고, 별도 태스크로 분리한 항목은 빼세요. reason은 "~합니다"로 끝나는 한 문장으로 적으세요.
+        """
     /// 요구사항 분석의 답에서 기능을 읽는다. 모든 요구사항이 한 기능에만 있어야 하고, 형식이 틀리거나 하나로 묶었으면 nil이다. 분석 결과는 버리지 않고 지금처럼 함께 진행한다.
     static func read(_ answer:String,requirements:[String]) -> [WorkGroup]? {
         struct Row: Decodable { let name:String, ids:[String]; let reason:Lossy<String>?, needs, provides, uses:Lossy<[String]>? }
         struct Output: Decodable { let groups:[Row] }
+        guard let rows = (try? JSONDecoder().decode(Output.self,from:Data(answer.utf8)))?.groups, rows.count > 1, requirements.count >= minimum else { return nil }
         let names = rows.map { $0.name.trimmingCharacters(in:.whitespacesAndNewlines) }, all = rows.flatMap(\.ids)
         guard names.allSatisfy({ !$0.isEmpty }), Set(names).count == names.count, rows.allSatisfy({ !$0.ids.isEmpty }), all.count == requirements.count, Set(all) == Set(requirements) else { return nil }
         func texts(_ value:Lossy<[String]>?) -> [String]? { let list = (value?.value ?? []).compactMap { $0.trimmingCharacters(in:.whitespacesAndNewlines).nonEmpty }.unique; return list.isEmpty ? nil : list }
@@ -258,6 +273,15 @@ enum GroupCheck {
         let made = read(#"{"name":"조회","ids":["FR-01-01","FR-03-01"],"provides":["목록 API"," "],"reason":3},{"name":"등록","ids":["FR-02-01"],"needs":["조회","없음"]},{"name":"집계","ids":["FR-04-01"]}"#)!
         precondition(made.map(\.ids) == [[ids[0],ids[2]],[ids[1]],[ids[3]]] && made[1].needs == [made[0].id] && made[0].provides == ["목록 API"] && made[0].reason == nil)
         for bad in [#"{"name":"가","ids":["FR-01-01"]},{"name":"나","ids":["FR-02-01","FR-03-01"]}"#,#"{"name":"가","ids":["FR-01-01","FR-02-01"]},{"name":"나","ids":["FR-02-01","FR-03-01"]}"#,#"{"name":"가","ids":["FR-01-01","FR-02-01","FR-03-01","FR-04-01"]}"#,#"{"name":"가","ids":["FR-01-01","FR-02-01","FR-03-01"]},{"name":"가","ids":["FR-04-01"]}"#,#"{"name":"가","ids":"x"}"#] { precondition(read(bad) == nil,bad) }
+        precondition(WorkGroup.read("{}",requirements:ids) == nil && WorkGroup.read(#"{"groups":[{"name":"가","ids":["FR-01-01"]},{"name":"나","ids":["FR-02-01"]}]}"#,requirements:Array(ids.prefix(2))) == nil)
+        // 분석을 받아들이면 기능으로 나누고, 나누지 않거나 형식이 틀린 답이면 지금처럼 함께 진행한다. 분리한 요구사항은 기능에 넣지 않는다.
+        func analysis(_ groups:String) -> String { #"{"summary":"요약","requirements":["# + (1...4).map { #"{"name":"요구 \#($0)","detail":"내용","references":["원문"],"cases":[{"setup":"a","action":"b","check":"c"}]}"# }.joined(separator:",") + #"],"nonfunctional":[],"decisions":[]"# + groups + "}" }
+        let split = #","groups":[{"name":"조회","ids":["FR-01-01","FR-03-01"]},{"name":"등록","ids":["FR-02-01","FR-04-01"]}]"#
+        var asked = f; asked.workID = UUID(); precondition(asked.analysisPrompt.contains("요구사항 1~3개를 기준으로") && !asked.amendmentPrompt.contains("groups"))
+        try asked.acceptAnalysis(analysis(split)); precondition(asked.grouped && asked.groups?.map(\.name) == ["조회","등록"] && asked.openGroups.count == 2 && asked.step == 0)
+        try asked.acceptAnalysis(analysis("")); precondition(asked.groups == nil && asked.requirements.count == 4)
+        try asked.acceptAnalysis(analysis(#","groups":"틀린 값""#)); precondition(asked.groups == nil && asked.requirements.count == 4)
+        asked.spunOff = ["FR-04-01"]; try asked.acceptAnalysis(analysis(split)); precondition(asked.groups == nil)
         let ring = read(#"{"name":"가","ids":["FR-01-01"],"needs":["나"]},{"name":"나","ids":["FR-02-01"],"needs":["가"]},{"name":"다","ids":["FR-03-01","FR-04-01"],"needs":["나"]}"#)!
         precondition(ring.map(\.ids) == [["FR-01-01","FR-02-01"],["FR-03-01","FR-04-01"]] && ring[1].needs == [ring[0].id] && ring[0].needs == nil)
 
@@ -305,6 +329,7 @@ enum GroupCheck {
         var list = [edit]; list.refer(g[1],VaultReferences(documents:[VaultDocument(path:"docs/비공개.md",name:"비공개.md")]),stage:2)
         precondition(list[0].slice(g[1])!.vaultReferences?[2]?.documents.count == 1 && list[0].vaultReferences == nil && list[0].history.last!.contains("비공개") && !list[0].sharedHistory.last!.contains("비공개") && list[0].sharedHistory.last!.hasPrefix("‘등록’ · 상세 설계 · 관련 문서"),list[0].sharedHistory.last!)
         // 결정을 기다리는 기능만 떼어 낼 수 있고, 남은 기능이 모두 끝났으면 합친다. 질문은 답하지 않은 채로 따라간다.
+        var waits = edit; waits.proposal = Amendment(added:[],decisions:[],modified:[:]); precondition(waits.detachGroup(g[2],number:9) == nil)
         apart = single; for id in g.prefix(2) { var s = apart.slice(id)!; s.step = 3; s.designLevel = 2; apart.absorb(s,id) }; precondition(apart.merged == true && apart.requirements.count == 3)
         // 자동 승인 설정을 바꾸면 진행 중인 기능에도 적용한다.
         let auto = applying([true,true,false],from:[true,true,true],to:[edit])[0]; precondition(auto.slice(g[0])!.gates[2] == false && auto.slice(g[1])!.gates[2] == false && auto.groups?[2].state == nil)

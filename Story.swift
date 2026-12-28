@@ -1156,6 +1156,7 @@ extension [Feature] {
                 let needs = (self[i].part?.needs ?? []).filter { $0.workID == origin }; guard !needs.isEmpty else { continue }
                 self[i].part?.needs? += needs.map { Need(workID:id,api:$0.api) }
                 if self[i].part?.loose?.contains(origin) == true { self[i].part?.loose?.append(id) }
+                self[i].groups = self[i].groups?.map { g in var g = g; if g.state?.loose?.contains(origin) == true { g.state?.loose?.append(id) }; return g }
             }
         }
         append(item)
@@ -2758,6 +2759,13 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         shown.items[g[1]].analysisError = nil; try shown.items[g[1]].acceptDesign(design(shown.f,["GET /s"]),stage:1); shown.goBack(); precondition(shown.f.step == 1); shown.advance(0); precondition(shown.items[0].groups?.map(\.step) == [1,2,1] && shown.f.step == 2 && shown.selected == 2)
         shown.goBack(); precondition(shown.f.step == 1 && shown.items[0].groups?.map(\.step) == [1,1,1]); shown.show("수정 요청"); shown.note = "고쳐 주세요."; shown.apply(); precondition(shown.items[0].slice(g[1])!.revisions[1] == "고쳐 주세요." && shown.items[0].slice(g[0])!.revisions.isEmpty)
         shown.unread = ["저장 복원 실패"]; shown.focus(1); precondition(shown.activeGroup == nil && shown.f.title == "frontend"); shown.focus(0); precondition(shown.activeGroup == g[0])
+        // 다른 단계를 보면서 요구사항 변경을 적용해도, 보고 있던 기능이 아니라 바뀐 기능만 다시 설계한다.
+        var revised = w.items; for i in 0..<2 { revised[g[i]].analysisError = nil; revised[g[i]].analysisState = nil; try revised[g[i]].acceptDesign(design(revised[g[i]],["GET /r\(i)"]),stage:1) }
+        revised[0].amendments = ["추가"]; revised[0].proposal = Amendment(added:[],decisions:[],modified:[ids[0]:Requirement("요구 0","바뀐 내용",references:[api],Scenario("a","b","c"))])
+        let applied = live(revised,[s],locked:false); applied.focus(0,group:g[1]); applied.modal = "요구사항 변경 검토"; precondition(applied.f.grouped && applied.selected == 1); applied.applyAmendment(); applied.unread = ["저장 복원 실패"]
+        precondition(started(applied,0) && !started(applied,1) && applied.items[0].slice(g[1])!.ready && !applied.items[0].slice(g[0])!.ready && applied.modal.isEmpty)
+        // 상대 태스크에서 요구사항이 분리되면, 기다리지 않기로 한 기능은 분리된 태스크도 기다리지 않는다.
+        var freed = w.items; let origin = freed[1].workID!; freed[0].part?.needs = [Need(workID:origin,api:"a")]; freed[g[0]].part?.loose = [origin]; var piece = freed[1]; piece.workID = UUID(); piece.part?.origin = origin; freed.adopt(piece); precondition(freed[0].slice(g[0])!.part?.loose == [origin,piece.workID!] && freed[0].slice(g[1])!.part?.loose == nil)
         // 요구사항 단계에서는 태스크 전체를 보여 주고, 다른 단계로 가면 고른 기능으로 돌아간다. 분석 중에는 요구사항을 더 추가할 수 없다.
         let whole = live(w.items,[s],tasks:[w.items[0].workID!]); whole.focus(0,group:g[1]); precondition(whole.amending && whole.f.requirements.count == 1); whole.selected = 0; precondition(whole.f.grouped && whole.f.allRequirements.count == 3 && whole.amendBlock(whole.f) != nil && whole.activeGroup == nil); whole.selected = 1; precondition(whole.activeGroup == g[1])
         // 알림과 Agent 목록은 기능마다 하나이다. 승인을 기다리는 기능과 실패한 기능을 따로 알리고, 태스크의 승인은 알리지 않는다.

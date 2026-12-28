@@ -270,6 +270,7 @@ extension Workspace {
     /// "요구사항 변경 검토"를 취소한다. 빠져 있던 원문을 더하던 중이었으면 그 태스크에 더하지 않기로 한 것이므로 다시 더하지 않게 한다.
     func cancelAmendment() {
         let adding = f.adding; items[index].proposal = nil; items[index].dropRequest()
+        if let adding, let id = f.home, let story = f.part?.story { stories[story]?.decline(adding,by:id,in:items) }
     }
     /// 빠져 있던 원문을 더하려면 기존 요구사항을 바꿔야 하는 태스크의 검토 창을 연다.
     func reviewAddition(_ i:Int) { focus(i); selected = 0; show("요구사항 변경 검토") }

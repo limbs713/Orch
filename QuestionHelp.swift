@@ -201,6 +201,8 @@ extension Workspace {
     var watching: Bool { !tasks.isEmpty || !helps.isEmpty }
     /// 태스크 화면과 스토리 화면이 함께 쓰는 설명
     func helpView(_ f:Feature,_ question:String) -> some View {
+        let run = helpRun(f.home,question)
+        return QuestionHelpView(help:f.help(for:question),running:run != nil,asking:run == nil ? nil : f.questionHelp?[question]?.asking,block:helpBlock(f),start:{ ask in if let work = f.home { startHelp(work,question,ask:ask) } },stop:{ run?.task?.cancel() }) {
             if let job = run?.job {
                 FeedLoader(job:job,wait:Text("진행 상황을 불러오고 있습니다.")) {
                     TimelineView(.periodic(from:.now,by:1)) { _ in Text(codeText(agentStatus(job.id,job,AnalysisJob.now(job.events(),work:[])))).lineLimit(2) }
