@@ -122,6 +122,10 @@ extension Feature {
             let links = picked.enumerated().filter { relatedIDs(for:d.question).contains(requirementID(at:$0.element)) }.map { requirementID(at:$0.offset) }
             return links.isEmpty ? nil : AnalysisDecision(question:d.question,choices:d.choices,requirementIDs:links)
         }
+        var item = branch(picked.map { rows[$0] },decisions:linked,answers:answers?.filter { a in linked.contains { $0.question == a.key } } ?? [:],number:number,history:"‘\(own.name)’ 기능을 떼어 냄")
+        // 만들어 둔 설명과 문답도 옮긴다. 만드는 중인 설명은 원래 태스크에 저장되므로 진행 상태는 비운다.
+        let helps = (questionHelp ?? [:]).filter { help in linked.contains { $0.question == help.key } }.mapValues { var h = $0; h.pending = nil; h.asking = nil; return h }
+        item.questionHelp = helps.isEmpty ? nil : helps
         // 떼어 낸 요구사항에만 연결된 질문은 새 태스크에서 답한다. 여기에 남기면 답해도 새 태스크에 전달되지 않는다.
         let every = rows.indices.map { requirementID(at:$0) }
         decisions = decisions?.compactMap { d in let left = (d.requirementIDs ?? every).filter { !own.ids.contains($0) }; return left.isEmpty ? nil : AnalysisDecision(question:d.question,choices:d.choices,requirementIDs:left) }
@@ -200,9 +204,13 @@ extension Feature {
             if let i = list.firstIndex(where:{ $0.from == link.from && $0.to == link.to && $0.action == link.action }) { let ends = ((list[i].endpoints ?? []) + (link.endpoints ?? [])).unique; list[i].endpoints = ends.isEmpty ? nil : ends } else { list.append(link) }
         }
         architectureData = parts.isEmpty ? nil : ArchitectureData(components:parts,links:links)
+        // 요구사항 단계의 버전과 참조 문서는 태스크에 있으므로 함께 남긴다.
+        versions = ((versions ?? []) + slices.flatMap { name,f in (f.versions ?? []).map { DesignVersion(label:"\(name) · \($0.label)",date:$0.date,fields:$0.fields) } }).sorted { $0.date < $1.date }; if versions?.isEmpty == true { versions = nil }
+        stageNotes = gather([stageNotes] + slices.map { name,f in f.stageNotes?.mapValues { note in StageNote(unverified:note.unverified?.map { "\(name): \($0)" },suggestions:note.suggestions?.map { "\(name): \($0)" }) } }) { a,b in
             func add(_ x:[String]?,_ y:[String]?) -> [String]? { let all = (x ?? []) + (y ?? []); return all.isEmpty ? nil : all }
             return StageNote(unverified:add(a.unverified,b.unverified),suggestions:add(a.suggestions,b.suggestions))
         }
+        vaultReferences = gather([vaultReferences] + all.map(\.vaultReferences)) { a,b in VaultReferences(documents:a.documents + b.documents.filter { !a.documents.contains($0) },error:text([a.error,b.error]),partial:text([a.partial,b.partial])) }
         part?.apis = specs.isEmpty ? nil : specs
         let seen = all.reduce(into:[UUID:[String]]()) { $0.merge($1.part?.seen ?? [:]) { $1 } }; part?.seen = seen.isEmpty ? nil : seen
         deferred = deferred?.filter { answers?[$0] == nil }   // 답을 정해서 같은 태스크에서 진행한 요구사항이 빠지지 않게 한다.
@@ -313,6 +321,7 @@ enum GroupCheck {
         var back = again.slice(g[1])!; back.reopenDesign("재검토",note:"고쳐 주세요."); again.absorb(back,g[1]); precondition(again.groups?.map(\.step) == [2,1,nil] && again.slice(g[0])!.ready && !again.slice(g[1])!.ready)
         // 승인하지 않은 기능이 남으면 합치지 않고, 마지막 기능까지 끝나면 합쳐서 구현으로 간다.
         a = f.slice(g[0])!; a.advance(); f.absorb(a,g[0]); precondition(f.step == 2 && f.merged == nil)
+        f.versions = [DesignVersion(label:"요구사항 승인",date:.distantPast,fields:["a":"b"])]; f.vaultReferences = [0:VaultReferences(documents:[VaultDocument(path:"docs/a.md",name:"a")])]
         f.answers = ["기준은?":"a"]; f.approveGroup(g[2]); var c = f.slice(g[2])!; precondition(c.requirements.map(\.name) == ["요구 4"] && c.designFields["결정 · 기준은?"] == "a")
         precondition(f.merged == true && !f.grouped && f.step == 3 && f.ready && f.deferred == [])
         // 보류했다가 답한 질문을 남겨 두면 그 요구사항이 빠지므로, 합친 태스크에서도 그 요구사항이 빠지지 않아야 한다.
@@ -333,11 +342,14 @@ enum GroupCheck {
         precondition(list[0].slice(g[1])!.vaultReferences?[2]?.documents.count == 1 && list[0].vaultReferences == nil && list[0].history.last!.contains("비공개") && !list[0].sharedHistory.last!.contains("비공개") && list[0].sharedHistory.last!.hasPrefix("‘등록’ · 상세 설계 · 관련 문서"),list[0].sharedHistory.last!)
         // 결정을 기다리는 기능만 떼어 낼 수 있고, 남은 기능이 모두 끝났으면 합친다. 질문은 답하지 않은 채로 따라간다.
         var waits = edit; waits.proposal = Amendment(added:[],decisions:[],modified:[:]); precondition(waits.detachGroup(g[2],number:9) == nil)
+        var apart = f; precondition(apart.detachGroup(g[0],number:9) == nil); let rest = edit.groups!.count; var single = edit; single.questionHelp = ["기준은?":QuestionHelp(choices:["a","b"],pending:UUID())]; let gone = single.detachGroup(g[2],number:9)!
+        precondition(single.groups?.count == rest - 1 && single.spunOff == [ids[3]] && gone.requirements.map(\.name) == ["요구 4"] && gone.step == 0 && gone.unansweredCount == 1 && gone.groups == nil && gone.questionHelp?["기준은?"]?.choices == ["a","b"] && gone.questionHelp?["기준은?"]?.pending == nil && single.questionHelp?.isEmpty != false && single.questions.isEmpty && single.deferred?.isEmpty != false && single.slice(g[0])!.requirements.count == 2 && single.merged == nil)
         apart = single; for id in g.prefix(2) { var s = apart.slice(id)!; s.step = 3; s.designLevel = 2; apart.absorb(s,id) }; precondition(apart.merged == true && apart.requirements.count == 3)
         // 자동 승인 설정을 바꾸면 진행 중인 기능에도 적용한다.
         let auto = applying([true,true,false],from:[true,true,true],to:[edit])[0]; precondition(auto.slice(g[0])!.gates[2] == false && auto.slice(g[1])!.gates[2] == false && auto.groups?[2].state == nil)
         precondition(f.requirements.count == 4 && f.plans.map(\.endpoint) == ids.map { "GET /\($0)" } && f.blocker == "구현한 항목을 모두 체크해 주세요.","\(f.requirements.count) \(f.blocker ?? "")")
         precondition(f.apiObjects?.map(\.name) == ["Item","Item(등록)"] && f.plans[1].responses[0].object == "Item(등록)" && f.plans[0].responses[0].object == "Item" && f.architectureData?.links.count == 1)
+        precondition(f.stageNotes?[1]?.unverified == ["조회: 확인 id","등록: 확인 name"] && f.part?.apis?[g[2]]?.shape.count == 3 && f.versions?.first?.label == "요구사항 승인" && f.versions?[1].label.hasPrefix("조회 · ") == true && f.vaultReferences?[0]?.documents.count == 1)
         f.restoreProgress(); precondition(f.step == 3)
     }
 }
