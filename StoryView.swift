@@ -468,6 +468,7 @@ extension Workspace {
                     }
                 }
             }
+            approvalNotice(items.approvals(cards,running:runningIDs))
             if !cards.isEmpty {
                 VStack(alignment:.leading,spacing:12) {
                     Text("태스크 \(cards.count)개 · " + cards.map(workState).counts).font(.headline)
@@ -548,6 +549,33 @@ extension Workspace {
             AddTask(folders:story.addable(storyFolders,items:items),all:storyFolders,locked:locked,peers:{ items.suppliers(story.id,except:$0) },close:{ modal = "" }) { folder,note,needs in
                 let done = addTask(folder,to:story.id,note:note,needs:needs); if done { modal = "" }; return done
             }
+        }
+    }
+    /// 승인할 것과 결정할 것의 수, 한꺼번에 처리하는 버튼. 할 일이 없으면 보여 주지 않는다.
+    @ViewBuilder private func approvalNotice(_ found:(ready:[Approval],blocked:[(task:Int,reason:String)])) -> some View {
+        let asking = found.blocked.filter { items[$0.task].unansweredCount > 0 && !items[$0.task].unreviewed }, open = asking.reduce(0) { $0 + items[$1.task].unansweredCount }
+        let text = [found.ready.isEmpty ? nil : "승인할 것 \(found.ready.count)개",open == 0 ? nil : "결정할 사항 \(open)개"].compactMap { $0 }
+        if !text.isEmpty {
+            HStack(spacing:12) {
+                Label(text.joined(separator:" · "),systemImage:"exclamationmark.circle").bold().foregroundStyle(amber); Spacer(minLength:0)
+                if let first = asking.first { Button("결정하기") { showDecisions(first.task) }.fixedSize() }
+                if !found.ready.isEmpty { Button("준비된 것 승인") { show("준비된 것 승인") }.buttonStyle(OrchButton(.primary)).disabled(locked).fixedSize() }
+            }.padding(14).background(amber.opacity(0.07),in:RoundedRectangle(cornerRadius:12))
+        }
+    }
+    @ViewBuilder var approvalView: some View {
+        if let story = openedStory {
+            let found = items.approvals(items.cards(story.id),running:runningIDs)
+            ApprovalList(ready:found.ready,blocked:found.blocked.map { ($0.task,items[$0.task].title,$0.reason,items[$0.task].unansweredCount > 0 && !items[$0.task].unreviewed) },locked:locked,close:{ modal = "" },
+                         open:{ id in if let i = items.firstIndex(where:{ $0.workID == id }) { modal = ""; focus(i) } },decide:{ i,asks in modal = ""; if asks { showDecisions(i) } else if items[i].unreviewed { reviewAddition(i) } else { focus(i) } }) { if approve($0,of:story.id) == $0.count { modal = "" } }   // 빠진 태스크가 있으면 창에 남아 바뀐 내용을 다시 확인하게 한다.
+        }
+    }
+    /// 승인 창에서 켜 둔 태스크를 승인하고 승인한 수를 돌려준다. 앞의 승인이 다른 태스크의 내용을 바꿀 수 있으므로, 하나씩 승인하기 직전에 사용자가 본 내용과 같은지 다시 확인한다.
+    @discardableResult func approve(_ chosen:[Approval],of story:UUID) -> Int {
+        guard !locked else { return 0 }
+        return chosen.count { seen in
+            guard items.approvals(items.cards(story),running:runningIDs).ready.contains(seen), let i = items.firstIndex(where:{ $0.workID == seen.id }) else { return false }
+            advance(i,manual:true); return items.first { $0.workID == seen.id }?.step != seen.step
         }
     }
     /// 태스크를 나누는 상태. 다 나눴으면 아무것도 보여 주지 않는다.
@@ -709,6 +737,53 @@ extension Workspace {
             }.multilineTextAlignment(.leading).fixedSize(horizontal:false,vertical:true).padding(12).contentShape(Rectangle())
         }.buttonStyle(.plain).help("‘\(items[task].title)’의 결정할 사항 보기")
             .accessibilityLabel("\(items[task].title), \(item.question)").accessibilityValue(([state,item.answer].compactMap { $0 } + item.others).joined(separator:", "))
+    }
+}
+
+/// 승인할 수 있는 태스크를 한꺼번에 승인하는 창. 열려 있는 동안 설계가 바뀌거나 작업이 시작될 수 있으므로 목록은 그릴 때마다 다시 받고, 켤 때 본 내용과 달라진 태스크는 꺼진다.
+struct ApprovalList: View {
+    let ready:[Approval], blocked:[(task:Int,title:String,reason:String,asks:Bool)], locked:Bool
+    let close:() -> Void, open:(UUID) -> Void, decide:(Int,Bool) -> Void, approve:([Approval]) -> Void
+    @State private var seen:[UUID:Approval]   // 켜 둔 태스크와, 켤 때 본 내용
+    init(ready:[Approval],blocked:[(task:Int,title:String,reason:String,asks:Bool)],locked:Bool,close:@escaping () -> Void,open:@escaping (UUID) -> Void,decide:@escaping (Int,Bool) -> Void,approve:@escaping ([Approval]) -> Void) {
+        self.ready = ready; self.blocked = blocked; self.locked = locked; self.close = close; self.open = open; self.decide = decide; self.approve = approve
+        _seen = State(initialValue:Dictionary(uniqueKeysWithValues:ready.filter { $0.warning == nil }.map { ($0.id,$0) }))   // 확인할 것이 있는 태스크는 꺼 둔다.
+    }
+    var body: some View {
+        let chosen = ready.filter { seen[$0.id] == $0 }
+        VStack(alignment:.leading,spacing:14) {
+            Text("준비된 것 승인").font(.title2.bold())
+            Text("켜 둔 태스크만 승인합니다. 승인하면 다음 단계를 시작합니다.").foregroundStyle(.secondary)
+            ScrollView { rows }.frame(height:460)
+            HStack { Spacer(); Button("닫기",action:close).keyboardShortcut(.cancelAction); Button("\(chosen.count)개 승인") { approve(chosen) }.buttonStyle(OrchButton(.primary)).disabled(locked || chosen.isEmpty) }
+        }.padding(24).frame(width:680)
+    }
+    var rows: some View {
+        VStack(alignment:.leading,spacing:12) {
+            if ready.isEmpty { Text("지금은 승인할 태스크가 없습니다.") }
+            ForEach(ready) { item in
+                let changed = seen[item.id].map { $0 != item } ?? false
+                VStack(alignment:.leading,spacing:9) {
+                    Toggle(isOn:Binding(get:{ seen[item.id] == item },set:{ seen[item.id] = $0 ? item : nil })) {
+                        HStack(spacing:8) { Text(item.title).font(.headline).lineLimit(1).truncationMode(.middle); pill(stages[item.step],purple).fixedSize(); Text("다음 단계: \(stages[item.step+1])").font(.callout).foregroundStyle(.secondary).fixedSize() }
+                    }.toggleStyle(OrchToggle())
+                    ForEach(item.lines.indices,id:\.self) { Text(codeText(item.lines[$0])).font(.callout).lineSpacing(3).fixedSize(horizontal:false,vertical:true) }
+                    if let notice = changed ? "창을 연 뒤에 내용이 바뀌어 껐습니다. 확인한 뒤 다시 켜 주세요." : item.warning { Label(notice,systemImage:"exclamationmark.circle").font(.callout).foregroundStyle(amber).fixedSize(horizontal:false,vertical:true) }
+                    Button("자세히 보기  ›") { open(item.id) }.buttonStyle(.plain).font(.callout.bold()).foregroundStyle(purple).accessibilityLabel("\(item.title) 자세히 보기")
+                }.padding(14).frame(maxWidth:.infinity,alignment:.leading).panel()
+            }
+            if !blocked.isEmpty {
+                VStack(alignment:.leading,spacing:10) {
+                    Text("아직 승인할 수 없는 태스크 \(blocked.count)개").bold()
+                    ForEach(blocked,id:\.task) { item in
+                        HStack(spacing:10) {
+                            Text(item.title).lineLimit(1).truncationMode(.middle); Text(item.reason).foregroundStyle(amber).lineLimit(2); Spacer(minLength:0)
+                            Button(item.asks ? "결정하기" : "확인하기") { decide(item.task,item.asks) }.buttonStyle(OrchButton(small:true)).fixedSize()
+                        }.font(.callout)
+                    }
+                }.padding(14).frame(maxWidth:.infinity,alignment:.leading).background(mist,in:RoundedRectangle(cornerRadius:12))
+            }
+        }
     }
 }
 

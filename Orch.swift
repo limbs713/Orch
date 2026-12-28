@@ -426,6 +426,7 @@ struct Workspace: View {
             } else if modal == "실행 기록" { activityView
             } else if modal == "달라진 API" { apiChangesView
             } else if modal == "태스크 추가" { addTaskView
+            } else if modal == "준비된 것 승인" { approvalView
             } else if modal == "새 스토리" {
                 NewFeature(project:settingsProject.isEmpty ? f.project : settingsProject, number:items.count+1, refreshFolders:{ await refreshFolders($0); AnalysisQueue.shared.add(AnalysisQueue.shared.pending(ProjectConfig.load($0))) }, openSettings:{ settingsProject = $0; show("프로젝트 설정") }) { feature in
                     if ProjectConfig.load(feature.project).splitNotice == nil { items.append(feature); focus(items.count-1); save(); modal = ""; startAnalysis(index); return }

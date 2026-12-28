@@ -952,6 +952,24 @@ extension Feature {
     /// 맡은 구절과 분석의 모든 근거
     var cited: [String] { (part?.quotes ?? []) + (drafted ?? []).flatMap(\.references) + [nonfunctional,technical,outOfScope].flatMap { $0 ?? [] }.flatMap(\.references) }
 }
+/// 승인 창에 보여 주는 태스크 하나. 사용자가 본 내용과 지금 내용이 같은지 비교하려고 설계 전체(fields)와 에이전트가 남긴 것(note)도 함께 둔다.
+struct Approval: Equatable, Identifiable { let id:UUID, title:String, step:Int, lines:[String], warning:String?, fields:[String:String], note:StageNote? }
+extension Feature {
+    /// 승인 창에 적는 요약. 길어지지 않게 다섯 줄까지만 적는다.
+    var approvalLines: [String] {
+        let all:[String]
+        switch step {
+        case 0: all = activeRequirements.map(\.name)
+        case 1: all = plans.map { p in p.noAPI.map { "\($0.label) · \(p.name)" } ?? [p.endpoint,p.summary ?? p.name].joined(separator:" · ") }
+        default:
+            // calls의 줄은 "파일 경로:함수명 · 설명"이다. 형식이 다른 줄은 세지 않는다.
+            let files = Set(plans.flatMap { $0.tidy.detail.steps }.compactMap { line -> String? in let head = line.components(separatedBy:" · ")[0].split(separator:":"); return head.count > 1 && head[0].contains(".") ? String(head[0]) : nil })
+            all = (files.isEmpty ? [] : ["호출하거나 고치는 파일 \(files.count)개"]) + plans.map { "\($0.name) · \($0.tidy.function)" }
+        }
+        let left = step == 0 ? allRequirements.count - activeRequirements.count : 0
+        return all.prefix(5) + (all.count > 5 ? ["그 밖에 \(all.count - 5)개"] : []) + (left > 0 ? ["보류했거나 분리한 요구사항 \(left)개는 빠집니다."] : [])
+    }
+}
 /// 스토리 화면에 모아서 보여 주는 질문. 답이 없고 보류하지도 않았으면 아직 답하지 않은 것이다.
 struct StoryDecision: Equatable { let question: String, answer: String?, held: Bool, others: [String] }
 /// 에이전트가 태스크마다 따로 질문을 만들어서 같은 내용이어도 문장이 다르다. 첫 문장에서 이어진 두 글자(letterPairs)가 절반 넘게 겹치면 비슷한 질문으로 본다.
@@ -1089,6 +1107,23 @@ extension [Feature] {
         return true
     }
     var names: String { map { "‘\($0.title)’" }.joined(separator:", ") }
+    /// 스토리의 태스크 가운데 승인할 수 있는 것과, 먼저 할 일이 있어 승인할 수 없는 것. rows는 태스크의 위치이고 running은 실행 중이거나 순서를 기다리는 작업이다.
+    func approvals(_ rows:[Int],running:Set<UUID>) -> (ready:[Approval],blocked:[(task:Int,reason:String)]) {
+        var ready = [Approval](), blocked = [(task:Int,reason:String)]()
+        for i in rows {
+            let f = self[i]
+            let pause = pauseNotice(f)
+            guard f.waiting || pause != nil else { continue }   // 저절로 승인하는 태스크이다.
+            if f.unansweredCount > 0 && !f.unreviewed { blocked.append((i,"결정할 사항 \(f.unansweredCount)개")); continue }
+            if let reason = f.blocker { blocked.append((i,reason)); continue }
+            let unverified = f.stageNotes?[f.step]?.unverified?.count ?? 0, waits = f.step == 1 ? filter { awaited(by:$0).contains { $0.workID == id } } : []
+            // 자동 승인을 멈춘 이유는 태스크 화면의 안내를 가리키므로 첫 문장만 쓴다.
+            let warnings = [pause.map { $0.components(separatedBy:". ")[0].trimmingCharacters(in:CharacterSet(charactersIn:".")) + "." },unverified > 0 ? "에이전트가 확인하지 못한 것이 \(unverified)개 있습니다." : nil,
+                            f.hasNextResult ? "이전 단계로 돌아온 태스크입니다. 승인하면 전에 만든 \(stages[f.step+1]) 결과를 그대로 사용합니다. 새로 만들려면 태스크 화면에서 다시 실행해 주세요." : nil].compactMap { $0 }
+            ready.append(Approval(id:id,title:f.title,step:f.step,lines:f.approvalLines + (waits.isEmpty ? [] : [waits.names + " 태스크가 이 API를 기다립니다."]),warning:warnings.isEmpty ? nil : warnings.joined(separator:"\n"),fields:f.designFields,note:f.stageNotes?[f.step]))
+        }
+        return (ready,blocked)
+    }
     /// 분리된 항목을 추가한다. 원래 태스크의 API를 사용하던 태스크는 분리된 태스크의 API도 사용한다.
     mutating func adopt(_ item:Feature) {
         if let id = item.workID, let origin = item.part?.origin {
@@ -1194,6 +1229,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         checkLines(); checkCards(); print("사이드바의 순서와 상태, 카드의 순서, 저장소 안내, 실행 중 목록의 묶음 확인 완료")
         try checkScreens(); print("달라진 API의 비교, 자동 승인을 멈춘 이유, 태스크의 상태와 순서 대기, Agent 화면의 이름, 실행 중 카드의 이름, 태스크 화면의 안내 간격 확인 완료")
         try await checkAsking(); print("명령 승인 요청의 상태와 답, 항상 허용의 저장과 삭제, 알림을 눌렀을 때의 화면 확인 완료")
+        try checkApprovals(); print("한꺼번에 승인할 태스크와 승인하기 직전의 확인 완료")
         try checkEditing(); print("확인 창과 자동 승인, 다시 나누기와 태스크 추가의 조건, 질문 목록, 상대 태스크에 요청하는 API 확인 완료")
         checkRemoval(); print("삭제할 수 있는 조건과 삭제한 뒤의 화면, 확인 문구 확인 완료")
         try checkAdded(); try checkResplit(); print("태스크 추가와 다시 나누기 확인 완료")
@@ -2560,6 +2596,43 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         }
     }
 
+    /// 승인 창을 연 뒤에 바뀐 태스크는 승인하지 않고, 켜 둔 태스크만 승인한다.
+    @MainActor static func checkApprovals() throws {
+        let s = story(), other = story()
+        func made(_ title:String,_ path:String,story id:UUID? = nil) throws -> Feature { var f = piece(id ?? s.id,title); try f.acceptDesign(design(f,[path]),stage:1); f.gates = [true,true,true]; return f }
+        var asked = piece(s.id,"asked"); asked.step = 0; asked.gates[0] = true; asked.decisions = [AnalysisDecision(question:"기준은?",choices:["a","b"],requirementIDs:["FR-01-01"])]
+        var noted = try made("noted","GET /noted"); noted.stageNotes = [1:StageNote(unverified:["운영 설정"],suggestions:nil)]
+        var auto = try made("auto","GET /auto"); auto.gates = [false,false,false]
+        var failed = try made("failed","GET /failed"); failed.analysisError = "오류"
+        let a = try made("backend","GET /a"), b = try made("frontend","GET /b"), far = try made("far","GET /far",story:other.id)
+        let items = [a,b,noted,asked,auto,failed,far], rows = items.cards(s.id), ids = [a,b,noted].map { $0.workID! }
+        let found = items.approvals(rows,running:[])
+        precondition(Set(found.ready.map(\.id)) == Set(ids) && found.blocked.map(\.reason) == ["결정할 사항 1개"] && items[found.blocked[0].task].title == "asked","\(found)")
+        precondition(found.ready.first { $0.id == ids[0] }!.lines == ["GET /a · 도서를 신청합니다."] && found.ready.filter { $0.warning != nil }.map(\.title) == ["noted"])
+        precondition(!items.approvals(rows,running:[ids[0]]).ready.contains { $0.id == ids[0] })
+        // API가 바뀌어 자동 승인을 멈춘 태스크는 이유와 함께 넣고, 기다리는 태스크는 상대의 승인에 적는다.
+        let user = piece(s.id,"user",uses:[a]), waits = [a,user].approvals([0,1],running:[]).ready; precondition(waits.map(\.id) == [ids[0]] && waits[0].lines.last == "‘user’ 태스크가 이 API를 기다립니다.")
+        let seen = Dictionary(uniqueKeysWithValues:found.ready.map { ($0.id,$0) })
+        func screen(_ items:[Feature],tasks:[UUID] = [],locked:Bool = false) -> Workspace { live(items,[s,other],open:s.id,tasks:tasks,locked:locked) }
+        // 켜 둔 두 개만 승인하고 다음 단계로 옮긴다. 다른 태스크는 그대로이다.
+        var w = screen(items); precondition(w.approve([seen[ids[0]]!,seen[ids[1]]!],of:s.id) == 2); w.unread = ["저장 복원 실패"]
+        precondition(w.items.map(\.step) == [2,2,1,0,1,1,1] && w.openStory == s.id && w.items[0].history.contains("Architect · API·아키텍처 직접 승인"))
+        // 창을 연 뒤에 설계가 바뀌었거나 작업이 시작되었으면 그 태스크만 빼고, 저장되지 않는 상태이면 아무것도 승인하지 않는다.
+        var changed = items; changed[0].edits?[0]?.auth = "관리자"
+        w = screen(changed,tasks:[ids[1]]); precondition(w.approve(Array(seen.values),of:s.id) == 1); w.unread = ["저장 복원 실패"]; precondition(w.items.map(\.step) == [1,1,2,0,1,1,1])
+        // 이전 단계로 돌아온 태스크는 남은 결과를 그대로 쓴다고 알리고 꺼 둔다. 확인할 것이 여러 개이면 모두 적는다.
+        var back = a; back.advance(); try back.acceptDesign(details,stage:2); back.goBack(); back.stageNotes = [1:StageNote(unverified:["운영 설정"],suggestions:nil)]
+        let returned = [back].approvals([0],running:[]).ready; precondition(returned.count == 1 && returned[0].warning?.contains("확인하지 못한 것이 1개") == true && returned[0].warning?.contains("상세 설계 결과를 그대로 사용") == true,"\(returned)")
+        // 앞의 승인이 뒤 태스크의 내용을 바꾸면 뒤 태스크는 승인하지 않는다. 상대를 승인하기 전에 설계한 태스크는 상대가 승인되면 API가 바뀐 것이 된다.
+        var early = piece(s.id,"early",uses:[a]); early.part?.loose = [ids[0]]; try early.acceptDesign(design(early,["GET /early"]),stage:1); early.gates = [true,true,true]
+        let pair = [a,early].approvals([0,1],running:[]).ready; precondition(pair.count == 2)
+        w = screen([a,early]); precondition(w.approve(pair,of:s.id) == 1 && w.items.map(\.step) == [2,1]); w.unread = ["저장 복원 실패"]
+        let left = w.items.approvals([1],running:[]).ready; precondition(left.count == 1 && left[0] != pair[1] && left[0].warning?.contains("API가 바뀌어") == true)
+        // API를 기다리는 태스크는 나오지 않고, 요구사항 변경을 먼저 검토해야 하는 태스크는 승인할 수 없는 것에 나온다.
+        var held = a; held.part?.held = true; var review = asked; review.adding = ["줄"]; review.proposal = Amendment(added:[],decisions:[],modified:[:])
+        let rest = [held,review].approvals([0,1],running:[]); precondition(rest.ready.isEmpty && rest.blocked.map(\.reason) == ["검토할 요구사항 변경이 있습니다."])
+        w = screen(items,locked:true); precondition(w.approve(Array(seen.values),of:s.id) == 0 && w.items.map(\.step) == items.map(\.step))
+    }
     @MainActor static func checkScreens() throws {
         // 달라진 줄만 endpoint별로 묶는다. API 전체, 요청, 응답의 순서로 놓고, 순서만 다르면 달라진 것이 아니다.
         let old = ["GET /a","GET /a 200","GET /a 200 id","GET /a 404","GET /a 요청 path id","GET /b","GET /b 200"]
