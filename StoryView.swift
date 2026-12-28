@@ -95,6 +95,7 @@ extension Workspace {
         for i in stories.indices where stories[i].unsplit(in:items) && !unsplit.contains(stories[i].id) { stories[i].split = StorySplit(summary:"",skipped:[],excluded:[]) }
         hovered = nil; renaming = nil
         if gone { focus(next,story:parent.flatMap { stories[$0]?.id }); showAgents = board } else { index = next }
+        dropHelps(); let saved = !locked && store(items,stories) && ProjectConfig.defaults.synchronize()
         discard(removed,saved:saved); return true
     }
     /// 지운 항목의 Git 작업 폴더와 브랜치를 메인 스레드 밖에서 하나씩 지운다. 지운 결과를 저장하지 못했으면 다시 실행했을 때 항목이 돌아오므로 남긴다. 남긴 것이 있으면 이유와 위치를 알린다.
@@ -483,6 +484,7 @@ extension Workspace {
             }
             VStack(alignment:.leading,spacing:14) {
                 let decisions = items.decisions(cards), unchanged = story.unchanged(in:items)
+                if !decisions.isEmpty { StoryDecisions(items:items,groups:decisions,open:showDecisions) { helpView(items[$0],$1) } }
                 if let split = story.split, !split.excluded.isEmpty {
                     DisclosureGroup("구현하지 않는 원문 \(split.excluded.count)개") {
                         VStack(alignment:.leading,spacing:10) {
@@ -708,7 +710,11 @@ extension Workspace {
 }
 
 /// 모든 태스크의 "결정할 사항"과 고른 답. 답이 서로 맞는지 비교할 수 있게 답을 한 열에 놓고, 다른 태스크의 비슷한 질문에 다른 답을 골랐으면 그 답도 보여 준다. 답은 태스크 화면에서 고친다.
+struct StoryDecisions<Help:View>: View {
+    let items:[Feature], groups:[(task:Int,rows:[StoryDecision])], open:(Int) -> Void, help:(Int,String) -> Help
     @State private var expanded:Bool
+    init(items:[Feature],groups:[(task:Int,rows:[StoryDecision])],open:@escaping (Int) -> Void,@ViewBuilder help:@escaping (Int,String) -> Help) {
+        self.items = items; self.groups = groups; self.open = open; self.help = help
         _expanded = State(initialValue:groups.contains { items[$0.task].unansweredCount > 0 })   // 답할 것이 있으면 다른 태스크의 답을 보면서 정할 수 있게 펼친다.
     }
     var body: some View {
@@ -722,6 +728,8 @@ extension Workspace {
                             ForEach(group.rows.indices,id:\.self) { i in
                                 if i > 0 { Divider() }
                                 row(group.rows[i],group.task)
+                                // 위의 줄은 전체가 버튼이므로 설명은 그 아래에 따로 놓는다.
+                                help(group.task,group.rows[i].question).padding(.horizontal,12).padding(.bottom,12).id(group.rows[i].question)
                             }
                         }.panel()
                     }

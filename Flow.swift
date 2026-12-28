@@ -10,6 +10,7 @@ struct AgentUsage: Codable, Identifiable {
     var output: Int
     var cost: Double?
     var date = Date()
+    var kind: String?   // 단계의 작업이 아니면 그 이름
 }
 func restore<T:Decodable>(_ type:T.Type,from defaults:UserDefaults = .standard,key:String) -> (value:T?,failed:Bool) {
     guard let data = defaults.data(forKey:key) else { return (nil,false) }
@@ -37,6 +38,7 @@ struct Feature: Codable {
     var deferred: Set<String>? = nil
     var answers: [String:String]? = nil
     var spunOff: Set<String>?
+    var questionHelp: [String:QuestionHelp]?   // 결정할 사항의 문장별로 저장한 쉬운 설명
     var amendments: [String]?
     var proposal: Amendment?
     var amendmentError: String?
@@ -393,6 +395,7 @@ extension Feature {
         technical = cited(result.technicalConstraints); outOfScope = cited(result.outOfScope)
         let prompts = Set(result.decisions.map(\.question))
         answers = answers?.filter { prompts.contains($0.key) }
+        deferred = deferred?.intersection(prompts); questionHelp = questionHelp?.filter { prompts.contains($0.key) }
         edits = nil; proposal = nil; addedIDs = nil; unusedLines = nil; amendmentError = nil   // 전체를 다시 분석했으면 앞의 요청을 더하지 못했다는 안내는 필요 없다.
         history.append("Analyst · 기능 요구사항 \(result.requirements.count)건과 사용자 시나리오 \(scenarioCount)건 분석 완료")
         if let text = linkAnalyzed(text,screens) { history.append(text) }

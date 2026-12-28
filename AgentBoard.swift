@@ -51,6 +51,7 @@ extension Workspace {
                 }
                 Divider()
                 ForEach(usage.reversed()) { entry in
+                    HStack { Text(entry.kind ?? work ?? stages[entry.stage]); Text(entry.agent); Spacer(); Text("입력 \(entry.input) · 출력 \(entry.output)"); Text(entry.cost.map { String(format:"$%.4f",$0) } ?? "비용 미제공") }.font(.callout)
                 }
             }.disclosureGroupStyle(OrchDisclosure())
         }
@@ -89,6 +90,7 @@ extension Workspace {
         }
     }
     @ViewBuilder var agentBoard: some View {
+        if let s = session, let job = jobs[s] { sessionView(s,job) } else if let s = session, let run = helps[s] { helpSession(run) } else { QueueWatch { board(.shared) } }
     }
     /// 저장소 분석이 바뀌면 다시 그리는 화면. 보고 있던 분석이 끝나거나 중단되면 목록으로 돌아간다.
     @ViewBuilder func board(_ queue:AnalysisQueue) -> some View {
@@ -156,6 +158,16 @@ extension Workspace {
             }
             Divider()
             sessionFeed(job.id,job)
+        }.background(Color.white)
+    }
+    /// 질문 설명의 진행 과정. 파일을 고치지 않고 명령도 실행하지 않는다.
+    private func helpSession(_ run:HelpRun) -> some View {
+        VStack(spacing:0) {
+            sessionHeader(items.first { $0.workID == run.work }?.agentName ?? "삭제된 태스크",help:run.question,title:"질문 설명 · " + run.question,job:run.job,queued:queued(run.job.id),stop:{ run.task?.cancel() }) {
+                Button("질문 보기") { if let i = items.firstIndex(where:{ $0.workID == run.work }) { showDecisions(i) } }
+            }
+            Divider()
+            sessionFeed(run.job.id,run.job)
         }.background(Color.white)
     }
     func sessionView(_ id:UUID,_ job:AnalysisJob) -> some View {
@@ -289,6 +301,10 @@ extension Workspace {
         ForEach(analysisGroups(queue.running,waiting:queue.waiting,in:saved),id:\.projects) { group in
             agentGroup(group.projects,group.projects.isEmpty ? "저장소 분석" : group.projects.joined(separator:", "),cards:group.paths,waits:group.waits) { analysisRow(queue,$0,saved) }
         }
+        if !helps.isEmpty {
+                }
+            }
+        }
     }
             Text("확인이 필요한 것").font(.callout.bold()).foregroundStyle(amber)
             }
@@ -355,6 +371,7 @@ extension Workspace {
         }.id(job.id)
     }
     func recentCard(_ i:Int) -> some View {
+        let item = items[i], last = item.stageUsage
         let tokens = item.runTokens ?? last.map { $0.input + $0.output }
         let began = item.runStarted
         return VStack(alignment:.leading,spacing:14) {

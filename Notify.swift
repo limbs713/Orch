@@ -297,6 +297,7 @@ extension Workspace {
         notifier.apply((notifier.missed.due(open,sending:change.post,active:NSApplication.shared.isActive,now:.now),[]))
         if notifier.stories == nil { notifier.prune(keeping:Set(open.map(\.id))) }
         notifier.stories = stories
+        notifier.badge(open.count); notifier.keepAwake(watching || AnalysisQueue.shared.busy)   // 태스크를 나누는 작업, 질문 설명, 저장소 분석도 포함한다.
         openNotice()
     }
     func openNotice() {

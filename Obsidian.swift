@@ -628,17 +628,27 @@ extension Workspace {
     // 관련 문서를 찾아 기록하고 프롬프트에 덧붙일 내용을 돌려줍니다. 연결하지 않았거나 폴더를 지정하지 않은 프로젝트에서는 요청하지 않습니다.
     // split은 태스크를 나누는 스토리이다. 이때는 작업 번호가 없으므로 스토리의 이력에 남긴다.
     func consult(_ story:Feature,stage:Int,split:UUID? = nil,report:@Sendable (String) async -> Void) async throws -> String {
+        let found = try await related(story,stage:stage,split:split != nil,report:report)
+        if let split { if let found { stories[split]?.history.append("태스크 나누기 · " + found.references.record) } }
+        else { items.refer(story.workID,found?.references,stage:stage) }
+        save()
+        return found?.text ?? ""
+    }
+    // 관련 문서를 찾기만 하고 기록하지 않습니다. 연결하지 않았거나 폴더를 지정하지 않았으면 nil입니다.
+    func related(_ story:Feature,stage:Int,split:Bool,report:@Sendable (String) async -> Void) async throws -> (references:VaultReferences,text:String)? {
         var found:(references:VaultReferences,text:String)?
         let config = ProjectConfig.load(story.project), link = VaultLink.saved
         if link != nil, let folder = config.vaultFolder {
             if let notice = config.vaultNotice { found = (VaultReferences(error:notice),"") }
             else {
                 await report("Obsidian에서 관련 문서를 찾고 있습니다.")
+                found = try await VaultClient.consult(story,stage:stage,split:split,in:folder) {   // 폴더를 확인한 vault와 다른 vault에는 요청하지 않는다.
                     guard VaultLink.saved == link else { throw VaultError.moved }
                     return try await VaultClient.saved(quiet:true,timeout:VaultClient.patience)
                 }
             }
         }
+        return found
     }
 }
 struct ReferencedDocuments: View {

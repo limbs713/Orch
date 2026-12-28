@@ -331,7 +331,9 @@ struct Workspace: View {
     @State var jobs: [UUID:AnalysisJob] = [:]
     @State var tasks: [UUID:Task<Void,Never>] = [:]
     @State var outputs: [UUID:String] = [:]
+    @State var helps: [UUID:HelpRun] = [:]   // 실행 중이거나 순서를 기다리는 질문 설명. 키는 작업 번호이고, 진행 상황은 outputs에 같은 키로 넣는다.
     @State var requests: [UUID:[Command.Record]] = [:]   // 실행 중인 작업의 번호별로 답을 기다리는 명령. checkNotices()가 1초마다 확인한다.
+    @State var waiting: [UUID] = []   // 동시에 실행하는 수를 넘어 순서를 기다리는 작업. jobs나 helps에도 들어 있다.
     @State var openWaits = Set<AnyHashable>()   // Agent 화면에서 대기 중인 작업을 펼친 묶음. 진행 과정을 보고 돌아와도 그대로이다.
     @State var testing: [UUID:Bool] = [:]   // 실행하는 테스트 명령. 값은 시작했는지이고, 자동으로 실행하는 테스트는 자리가 날 때까지 false이다.
     @State var preparing = Set<UUID>()   // 작업 폴더를 준비하는 태스크
@@ -380,6 +382,7 @@ struct Workspace: View {
                 items[i].analysisState = "중단됨"; items[i].analysisError = "이전 분석이 중단됐습니다. 다시 시작해 주세요."
             }
         }
+        resumeSplits(); resumeHelps()
     }
     /// 태스크나 기존 스토리를 연다. story를 넘기면 그 스토리의 화면을 연다. 첫 스토리를 나누는 중이라 태스크가 하나도 없으면 스토리 화면을 연다.
     var body: some View {

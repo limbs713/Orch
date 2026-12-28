@@ -125,6 +125,7 @@ extension Workspace {
             let held = f.deferred?.contains(question) == true, answer = f.answers?[question]
             let ids = Set(f.relatedIDs(for:question)), related = f.allRequirements.enumerated().map { (id:f.requirementID(at:$0.offset),name:$0.element.name) }.filter { ids.contains($0.id) }
             // A held question takes one answer (after review it splits the feature); other questions are fixed after review.
+            DecisionCard(question:question, related:related, unmapped:unmapped, choices:choices, answer:answer, held:held, locked:(held ? answer != nil : f.step != 0) || jobs[f.workID] != nil || tasks[f.workID] != nil, holdable:f.step == 0, help:AnyView(helpView(f,question))) { value,hold in
                 items[index].decide(question,answer:value,hold:hold)
                 save(); splitHeld(index)
             }.id(question)
@@ -278,6 +279,7 @@ struct DecisionCard: View {
     let choices: [String]
     let answer: String?
     let held, locked, holdable: Bool
+    var help = AnyView(EmptyView())   // 쉬운 설명
     let commit: (String?,Bool) -> Void
     @State var editing = false
     @State private var draft = ""
@@ -318,6 +320,7 @@ struct DecisionCard: View {
                             .disabled(draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
                     }
                 }
+                help
             }.frame(maxWidth:.infinity,alignment:.leading)
         }.padding(13).frame(maxWidth:.infinity,alignment:.leading).background(mist,in:RoundedRectangle(cornerRadius:9))
     }

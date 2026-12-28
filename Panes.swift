@@ -30,6 +30,8 @@ struct AnalysisJob: Codable, Identifiable {
     var supplement:Supplement?
     /// 요구사항은 그대로 두고 디자인 근거만 찾는 작업인지. 앱을 다시 실행해도 이어받지 않는다.
     var designs:Bool?
+    /// 질문을 설명하는 작업에 준 파일과 문서의 이름. 에이전트가 적은 근거가 실제로 있는지 확인한다. 이어받아도 확인할 수 있게 작업과 함께 저장한다.
+    var known:[String]?
     /// "중단" 버튼의 도움말. 작업을 모두 버리지 않을 때만 있다.
     var stopHelp:String { supplement == nil ? "" : "나눈 결과는 그대로 두고 빠진 내용의 배정만 멈춥니다." }
     /// 작업을 시작할 때의 시간 제한(분). 실행하는 동안 설정을 바꿔도 이 값을 쓴다.

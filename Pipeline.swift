@@ -351,6 +351,8 @@ extension Workspace {
             else { try updated.acceptDesign(answer,job:current); updated.keepNote(answer,stage:stage) }
             // 결과를 받아들인 뒤에 기록해야 다시 설계하다가 실패해도 남아 있는 설계와 값이 맞는다. 앱을 다시 실행해서 이어받은 작업에는 사본을 만들 때의 이름이 저장되어 있다.
             if stage == 2 { updated.designFolders = current.folders }
+            items[id] = updated; if stage == 0 { dropHelps() }   // 없어진 질문을 설명하던 작업을 멈춘다.
+            return
         }
         guard let root else { throw PaneError(broken ?? "작업 폴더를 확인해 주세요.") }
         let files:[String:String], edited:[String]   // edited는 이번 작업에서 실제로 바뀐 파일이다.

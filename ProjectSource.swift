@@ -377,6 +377,7 @@ extension Workspace {
                 guard tasks.isEmpty, !locked else { return }
                 let remaining = items.filter { $0.project != old }
                 let next = f.project == old ? 0 : items[..<index].filter { $0.project != old }.count
+                index = 0; items = remaining; dropHelps(); stories = stories.moving(old,to:nil); focus(next,story:openedStory?.id)
                 ProjectConfig.remove(old); DesignStore.shared.remove(old); folders = moving(folders,old,to:nil); save(); settingsProject = ""; modal = ""; AnalysisQueue.shared.prune()
             }, commit:{ if busy(old) { saveCommands(old,$1,opened:$2) } else { saveProject(old,as:$0,$1,from:$2) } },appSettings:{ appSettings("Obsidian",close:$0) }).id(old)
     }
