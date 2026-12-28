@@ -69,6 +69,7 @@ struct Diagram: View {
     private var summary: String { once(\.summary) {
         if let agentStage { return "\(stages[agentStage]) 단계" + (queued ? "를 시작할 순서를 기다리고 있습니다." : "에서 에이전트가 작업 중입니다.") + " 파란 테두리를 누르면 진행 상황을 볼 수 있습니다." }
         if f.failed { return "\(stages[current]) · \(f.progress(current)). 실패 원인을 확인해 주세요." }
+        if f.passedUnit { return "단위 테스트를 통과했습니다. 다른 기능이 모두 통과하면 통합 테스트를 함께 진행합니다." }
         if let issue = f.blocker { return issue }
         return ["\(requirements) · \(scenarios)  |  분석 결과를 검토해 주세요.",f.apiSummary,"함수별 처리 순서와 충돌 시 대응 방법을 확인해 주세요.","구현 내역을 검토하고 단위 테스트로 이동하세요.","단위 테스트 결과를 확인해 주세요.","통합 테스트 결과를 확인해 주세요.","사용자 시나리오 결과를 확인해 주세요.",reviewSummary][current]
     } }

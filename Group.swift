@@ -13,6 +13,7 @@ struct WorkGroup: Codable, Identifiable {
     var work: GroupWork?
     var touched: [String]?        // 잠금을 푼 뒤에도 남기는, 이 기능이 고친 파일
     var designed: Date?           // 상세 설계를 승인한 시각
+    var starts: Bool?             // 구현을 저절로 시작해도 되는지. 상세 설계를 승인하거나 구현을 직접 시작하면 true이다. 기능마다 구현하기 전에 승인한 기능에는 없다.
     var shelf: String?            // 보관한 커밋. 아직 쓰지 않는다.
     var step: Int? { state?.step }
 }
@@ -60,8 +61,11 @@ extension Feature {
     private var partLoose: [UUID]? { get { part?.loose } set { part?.loose = newValue } }
     private var partSeen: [UUID:[String]]? { get { part?.seen } set { part?.seen = newValue } }
 
+    /// 모든 기능이 이 단계에 이르면 태스크로 합친다. 단위 테스트까지 기능마다 하고 통합 테스트부터 함께 한다. 예전에는 3이어서 구현부터 함께 했고, 그때 합친 태스크는 그대로 진행한다.
     #if CHECK
+    static var mergeStep = 5   // 검사에서만 바꿀 수 있다.
     #else
+    static let mergeStep = 5
     #endif
     /// 합친 태스크를 다시 기능으로 나눌 수 있는지. 구현 전에 합친 태스크도 5단계부터는 나눌 수 있다. 구현부터 함께 하는 동안(mergeStep 3)에는 나눠도 바로 다시 합쳐지므로 나누지 않는다.
     var splittable: Bool { Self.mergeStep >= 5 && merged == true && groups?.isEmpty == false && (5...6).contains(step) }
@@ -116,6 +120,7 @@ extension Feature {
             guard let f = next.slice(g.id) else { return false }
             next.groups?[i].state?.completedTasks = Set(f.requirementIndices.enumerated().filter { done.contains($0.element) }.map(\.offset))
             // 구현 전에 합친 태스크에는 아래의 값이 없다. 구현 순서를 정하고, 다시 구현할 때 예전에 고친 파일도 확인하는 데 쓴다.
+            if g.designed == nil { next.groups?[i].designed = date }; next.groups?[i].starts = true   // 이미 구현했으므로 돌려보내면 이어서 시작한다.
             if g.touched == nil, let root = workPath.map({ URL(fileURLWithPath:$0) }) { let paths = (implementationNote ?? "").components(separatedBy:"\n").filter { Worktree.present([$0],root:root) }; next.groups?[i].touched = paths.isEmpty ? nil : paths }
             // 앱을 다시 실행할 때의 확인에서 앞 단계로 돌아갈 기능이 있으면 나누지 않는다.
             guard var check = next.slice(g.id) else { return false }; let step = check.step; check.restoreProgress(); guard check.step == step else { return false }
@@ -386,11 +391,13 @@ enum GroupCheck {
     }
     static func detail(_ ids:[String]) -> String { #"{"details":["# + ids.map { #"{"fr":"\#($0)","function":"run()","calls":["a.ts:run · 처리"],"storage":"없음","result":"결과","risk":"예외","mitigation":"대응"}"# }.joined(separator:",") + "]}" }
     static func run() throws {
+        let step = Feature.mergeStep; precondition(step == 5); Feature.mergeStep = 3; defer { Feature.mergeStep = step }   // 앞부분은 설계만 기능마다 하던 때의 동작이다.
         var f = Feature(project:"P",title:"backend",spec:"원문",endpoint:"",expected:"",gates:[true,true,true]); f.workID = UUID(); f.analysisSummary = "요약"
         let labels = Set(Mirror(reflecting:f).children.compactMap(\.label)), linked = Set(Feature.groupLinks.map(\.name).filter { !$0.contains(".") })
         precondition(labels == shared.union(linked) && shared.isDisjoint(with:linked),"묶는 방법을 정하지 않은 값: \(labels.symmetricDifference(shared.union(linked)))")
         precondition(Set(Mirror(reflecting:GroupState()).children.compactMap(\.label)) == Set(Feature.groupLinks.map { $0.name.replacingOccurrences(of:"part.",with:"") }) && Feature.groupLinks[0].name == "step")
         // 나중에 추가한 값이 있는 데이터와 없는 예전 데이터를 모두 읽는다.
+        for json in [#"{"id":"\#(UUID())","name":"조회","ids":["FR-01-01"],"work":{"since":1,"start":"a","changes":[{"n":1,"id":"c","before":"b"}],"touched":["a.ts"],"unrecorded":true},"touched":["a.ts"],"designed":1,"starts":true,"shelf":"s"}"#,#"{"id":"\#(UUID())","name":"조회","ids":["FR-01-01"]}"#] { let g = try JSONDecoder().decode(WorkGroup.self,from:JSONEncoder().encode(JSONDecoder().decode(WorkGroup.self,from:Data(json.utf8)))), new = json.contains("shelf"); precondition(g.name == "조회" && (g.work?.start == "a") == new && (g.work?.changes?.first?.before == "b") == new && (g.work?.unrecorded == true) == new && (g.work?.touched == ["a.ts"]) == new && (g.touched == ["a.ts"]) == new && (g.work?.since != nil) == new && (g.designed != nil) == new && (g.starts == true) == new && (g.shelf == "s") == new,json) }
         // 분석의 답: 모든 요구사항이 한 번씩 있어야 하고, 서로 기다리면 합친다.
         let ids = (1...4).map { String(format:"FR-%02d-01",$0) }
         func read(_ rows:String) -> [WorkGroup]? { WorkGroup.read("{\"groups\":[\(rows)]}",requirements:ids) }
@@ -469,6 +476,7 @@ enum GroupCheck {
         precondition(f.stageNotes?[1]?.unverified == ["조회: 확인 id","등록: 확인 name"] && f.part?.apis?[g[2]]?.shape.count == 3 && f.versions?.first?.label == "요구사항 승인" && f.versions?[1].label.hasPrefix("조회 · ") == true && f.vaultReferences?[0]?.documents.count == 1)
         f.restoreProgress(); precondition(f.step == 3)
         // 여기부터는 구현과 단위 테스트까지 기능별로 한다. 예전처럼 구현부터 함께 한 태스크도 나눌 수 있다.
+        Feature.mergeStep = 5; f.restoreProgress(); precondition(f.merged == true && !f.grouped && f.step == 3 && !f.splittable && f.nextBuild == nil); try rejoin(f,g,together:true)
         parted.absorb(c,g[2]); precondition(parted.merged == nil && parted.step == 3 && parted.groups?.map(\.step) == [3,3,3])
         parted.link(0,[screen]); parted.questionHelp = ["기준은?":QuestionHelp(choices:["a","b"])]; parted.waits = ["x":start]; parted.addTime(0,work:5,wait:0)
         for (id,name) in [(g[0],"조회"),(g[2],"집계"),(g[1],"등록")] {

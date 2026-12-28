@@ -67,6 +67,7 @@ extension Workspace {
         f.advance(manual:manual)
         if old == 3 && f.step == 4 { f.recoverTestFiles(); f.restoreProgress() }
         let moved = f.step > old, again = rerun || f.blocker != nil
+        if moved && old == 2, let n = items[i].groups?.firstIndex(where:{ $0.id == id }) { items[i].groups?[n].designed = Date(); if Feature.mergeStep > 3 { items[i].groups?[n].starts = true } }
         if moved && f.step >= Feature.mergeStep { items[i].release(id) }   // 합치면 기능의 잠금을 찾지 못하므로 먼저 푼다.
         items[i].absorb(f,id); save()
         guard moved else { return }
@@ -195,6 +196,8 @@ extension Workspace {
         // 순서를 기다리는 수(turn)에 들어가면 다른 태스크가 막히므로 먼저 확인한다. 기다리는 기능은 startBuild가 시작한다.
         if let group, stage >= 3, resume == nil {
             guard stage < Feature.mergeStep else { return }
+            // 사용자가 직접 시작한 것이다. 다른 기능이 구현 중이면 차례가 되었을 때 startBuild가 시작한다.
+            if let n = items[i].groups?.firstIndex(where:{ $0.id == group }), items[i].groups?[n].starts != true { items[i].groups?[n].starts = true; save() }
             guard items[i].canBuild(group) else {
                 if items[group].analysisError != nil || stage == 3 && items[group].failed {
                     items[group].analysisError = nil; if stage == 3 { items[group].failed = false }

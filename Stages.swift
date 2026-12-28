@@ -223,6 +223,7 @@ extension Workspace {
                     vaultStatus
                 }
             } else {
+                if !(f.taskID != nil && f.step >= Feature.mergeStep) { Button("다시 실행") { startAnalysis(index) }.buttonStyle(OrchButton()) }
                 if let blocker = f.blocker { Text(blocker).lineLimit(2).help(blocker) }
                 Spacer()
                 Button("\(stages[f.nextStep])로 이동 →") { advance(index) }.buttonStyle(OrchButton(.primary)).disabled(f.blocker != nil)

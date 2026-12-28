@@ -38,6 +38,8 @@ extension Workspace {
     }
     /// 요구사항을 승인한 기능의 상태와 문구. 구현할 순서를 기다리는 기능과 단위 테스트를 통과한 기능은 사용자가 할 일이 없다.
     func groupStatus(_ i:Int,_ f:Feature) -> (state:StoryState,text:String) {
+        if let id = f.workID, tasks[id] == nil, items[i].needsStart(id) { return (.waiting,"구현 시작 대기") }
+        return Self.groupStatus(f,f.state(busy:tasks[f.workID] != nil,asking:!commandRequests(f.workID).isEmpty),queued:queued(f.workID),wait:f.workID.flatMap { buildWait(i,$0) })
     }
     static func groupStatus(_ f:Feature,_ state:StoryState,queued:Bool,wait:String?) -> (state:StoryState,text:String) {
         if f.passedUnit { return (.done,"단위 테스트 통과") }
@@ -52,7 +54,9 @@ extension Workspace {
         let ahead = groups.first { $0.id == items[i].builder } ?? groups.first { own.needs?.contains($0.id) == true && ($0.step ?? 0) < Feature.mergeStep }
         return ahead.map { "‘\($0.name)’ 기능이 단위 테스트를 통과하면 실행할 수 있습니다." }
     }
+    /// 저절로 시작하지 않는 기능의 구현이나, 단위 테스트로 돌아온 기능에서 누를 버튼의 이름. 지금 시작할 수 없거나 설정할 것이 있으면 nil이다.
     func unitAction(_ i:Int,_ id:UUID) -> String? {
+        if tasks[id] == nil, items[i].needsStart(id) { return "구현 시작" }
         guard Feature.mergeStep > 3, let f = items[i].slice(id), f.step == 4, tasks[id] == nil, buildBlock(i,id) == nil else { return nil }
         switch f.unitWork(agent:Analyst.current(4) != nil) { case .generate?: return f.reviewNote(4) != nil ? "테스트 수정" : "테스트 생성"; case .run?: return "테스트 실행"; case nil: return nil }
     }
@@ -89,6 +93,7 @@ extension Workspace {
                         }.padding(.horizontal,14).padding(.vertical,10).background(chosen ? purple.opacity(0.08) : .clear).contentShape(Rectangle())
                     }.buttonStyle(.plain).accessibilityLabel("\(group.name), \(row.text)").accessibilityAddTraits(chosen ? .isSelected : [])
                     if let action = unitAction(index,group.id) { Button(action) { focus(index,group:group.id); retryBuild(index,group.id) }.buttonStyle(OrchButton(.primary,small:true)).disabled(locked).fixedSize().padding(.trailing,14) }
+                    if fresh && groups.count > 1 { Button("떼어 내기") { asking = .detach(group.id) }.buttonStyle(OrchButton(small:true)).disabled(locked || tasks[items[index].workID] != nil || items[index].proposal != nil).fixedSize().padding(.trailing,14).help(builds ? "결정이 늦어지면 별도 태스크로 떼어 내서, 나머지 기능이 기다리지 않고 통합 테스트로 넘어가게 합니다." : "결정이 늦어지면 별도 태스크로 떼어 내고 나머지를 먼저 구현합니다.") }
                     }
                 }
                 Divider()
@@ -126,11 +131,21 @@ enum GroupViewCheck {
         return f
     }
     @MainActor static func run() throws {
+        let merge = Feature.mergeStep; Feature.mergeStep = 3; defer { Feature.mergeStep = merge; renderers = [] }
         func todo(_ w:Workspace,_ id:UUID) -> [String] { w.noticeStories.first { $0.id == id }!.todo.map(\.title) }
         // 설계만 따로 하면 지금과 같다.
         let old = task([3,2]), before = live([old]); precondition(before.groupRow(0,old.groups![0]) == (.done,"설계 완료") && before.groupState(0) == .waiting && before.returnable.isEmpty && before.stuckBuild(0) == nil)
         Feature.mergeStep = 5
+        // 기능마다 구현하기 전에 승인한 기능은 저절로 시작하지 않고 [구현 시작]을 눌러 달라고 알린다. 누르면 이어서 시작한다.
+        var earlyDesign = task([3,2,2]); let first = earlyDesign.groups![0].id; earlyDesign.edits = [0:Feature.samples[1].plans[0]]
+        let still = live([earlyDesign]); still.startBuild(0); let row0 = still.groupRow(0,still.items[0].groups![0])
+        precondition(row0 == (.waiting,"구현 시작 대기") && still.unitAction(0,first) == "구현 시작" && todo(still,first) == ["구현을 시작해 주세요"] && still.items[0].slice(first)!.analysisState == nil && still.items[0].history == earlyDesign.history,"\(row0) \(todo(still,first))")
+        still.retryBuild(0,first); precondition(still.items[0].groups![0].starts == true && still.items[0].slice(first)!.analysisState == "설정 필요" && !still.items[0].needsStart(first) && todo(still,first) != ["구현을 시작해 주세요"])
+        // 다른 기능이 구현 중일 때 누르면 순서를 기다린다.
+        var busy = task([3,3,2]); busy.edits = [0:Feature.samples[1].plans[0],1:Feature.samples[1].plans[0]]; busy.groups![1].work = GroupWork(); let queue = live([busy]); queue.retryBuild(0,busy.groups![0].id)
+        precondition(queue.items[0].groups![0].starts == true && queue.items[0].slice(busy.groups![0].id)!.analysisState == nil && queue.groupRow(0,queue.items[0].groups![0]) == (.held,"구현 순서 대기 · ‘등록’ 다음"))
         // 통과한 기능은 완료로 보고 알리지 않는다. API가 없어 6단계로 간 기능도 같다. 나누지 않은 태스크는 지금처럼 알린다.
+        var f = task([5,4,3]); let g = f.groups!.map(\.id); f.groups![1].work = GroupWork(); f.groups![2].starts = true; f.groups![1].state!.testError = "테스트가 실패했습니다."
         let w = live([f,task([])]), row = w.groupRow(0,f.groups![0]); precondition(row == (.done,"단위 테스트 통과") && todo(w,g[0]).isEmpty && todo(w,w.items[1].workID!) == ["통합 테스트를 생성해 주세요"],"\(row) \(todo(w,g[0]))")
         let skipped = task([6,4]); precondition(todo(live([skipped]),skipped.groups![0].id).isEmpty)
         // 통과한 순간에는 기능의 소식으로만 알리고 통합 테스트로 넘어가라고 하지 않는다. 확인이 필요한 단위 테스트는 버튼의 이름이 다르다.

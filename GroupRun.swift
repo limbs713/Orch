@@ -4,11 +4,16 @@ import Foundation
 extension Feature {
     /// 수정 잠금을 가진 기능
     var builder: UUID? { grouped ? groups?.first { $0.work != nil }?.id : nil }
+    /// 지금 구현을 시작할 기능. 먼저 구현해야 하는 기능을 모두 마친 것 가운데 상세 설계를 가장 먼저 승인한 것이다. 저절로 시작해도 되는 기능만 고른다.
     var nextBuild: UUID? {
         guard grouped, Self.mergeStep > 3, builder == nil else { return nil }
+        return (groups ?? []).filter { $0.starts == true && unbuilt($0).isEmpty && awaitsBuild($0.id) }.min { ($0.designed ?? .distantPast) < ($1.designed ?? .distantPast) }?.id
     }
+    /// 기능마다 구현하기 전에 설계를 승인해서, 사용자가 [구현 시작]을 눌러야 시작하는 기능인지
+    func needsStart(_ id:UUID) -> Bool { grouped && Self.mergeStep > 3 && builder != id && groups?.first { $0.id == id }?.starts != true && awaitsBuild(id) }
     /// 구현을 기다리는 이유. 예: "구현 순서 대기 · ‘조회’ 다음"
     func buildWait(_ id:UUID) -> String? {
+        guard grouped, let group = groups?.first(where:{ $0.id == id }), let f = slice(id), f.step >= 3, f.step < Self.mergeStep, !f.failed, f.analysisError == nil, builder != id, !needsStart(id) else { return nil }
         let ahead = groups?.first { $0.id == builder } ?? unbuilt(group).first ?? groups?.first { $0.id == nextBuild }
         return ahead.flatMap { $0.id == id ? nil : "구현 순서 대기 · ‘\($0.name)’ 다음" }
     }
@@ -74,6 +79,7 @@ enum GroupRunCheck {
         // 등록은 조회 다음에 구현한다. 삭제는 가장 늦게 승인했다.
         f.groups = zip(["조회","등록","삭제"],g).enumerated().map { n,row in WorkGroup(id:row.1,name:row.0,ids:[ids[n]],needs:n == 1 ? [g[0]] : nil,state:GroupState(step:1,gates:[true,true,true],designLevel:0)) }
         func design(_ n:Int,at date:Double) {
+            var s = f.slice(g[n])!; s.edits = [n:Feature.samples[1].plans[0]]; s.step = 3; s.designLevel = 2; f.groups?[n].designed = Date(timeIntervalSince1970:date); f.groups?[n].starts = true; f.absorb(s,g[n])
         }
         func edit(_ n:Int,_ change:(inout Feature) -> Void) { var s = f.slice(g[n])!; change(&s); f.absorb(s,g[n]) }
         func saved() throws { f = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(f)); f.restoreProgress() }
@@ -86,6 +92,10 @@ enum GroupRunCheck {
         design(0,at:2); precondition(f.nextBuild == g[0] && f.buildWait(g[2]) == "구현 순서 대기 · ‘조회’ 다음")
         precondition(f.claim(g[0]) && f.claim(g[0]) && !f.claim(g[2]) && f.builder == g[0] && f.nextBuild == nil && f.awaitsBuild(g[0]) && !f.canBuild(g[2]))
 
+        // 기능마다 구현하기 전에 승인한 기능은 저절로 시작하지 않고, 다른 기능을 막지 않는다. 앱을 다시 실행해도 같다.
+        var prior = f; prior.release(g[0]); prior.groups?[0].starts = nil; prior = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(prior)); prior.restoreProgress()
+        precondition(prior.needsStart(g[0]) && prior.awaitsBuild(g[0]) && prior.nextBuild == g[2] && prior.buildWait(g[0]) == nil && !prior.needsStart(g[2])); prior.groups?[2].starts = nil; precondition(prior.nextBuild == nil)
+        prior.groups?[0].starts = true; precondition(!prior.needsStart(g[0]) && prior.nextBuild == g[0]); Feature.mergeStep = 3; precondition(!prior.needsStart(g[2])); Feature.mergeStep = 5
         // 아무것도 고치지 않고 끝났으면 잠금을 풀 수 있고, 실패한 기능은 저절로 다시 시작하지 않는다.
         var list = [f]; precondition(list[work:g[0]]?.clean == true && list[work:g[1]] == nil); list[work:g[1]]?.unrecorded = true; precondition(list[work:g[1]] == nil)
         list[work:g[0]]?.start = "abc"; precondition(list[work:g[0]]?.clean == true); var stopped = list[0]; stopped.release(g[0]); precondition(stopped.builder == nil && stopped.nextBuild == g[0])

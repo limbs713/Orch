@@ -657,6 +657,9 @@ struct Workspace: View {
                 Button("현재 단계로 돌아가기") { focus(index) }
             } else if f.grouped && f.step > 0 {
                 Text("결정할 사항에 답하면 설계를 시작합니다.").foregroundStyle(amber); Spacer(); Button("결정하기") { showDecisions(index) }
+            } else if let id = activeGroup, tasks[id] == nil, items[index].needsStart(id) {
+                backButton.fixedSize(); Text("상세 설계가 끝났습니다. 구현을 시작하면 에이전트가 코드를 작성합니다.").lineLimit(2); Spacer()
+                Button("구현 시작") { startAnalysis(index,group:id) }.buttonStyle(OrchButton(.primary)).disabled(locked).fixedSize()
             } else if jobs[f.workID] == nil && f.analysisError == nil && !f.failed, let wait = activeGroup.flatMap({ buildWait(index,$0) }) {
                 backButton.fixedSize(); Text(wait).lineLimit(2).help(wait); Spacer()
             } else if f.managed && (4...6).contains(f.step) && jobs[f.workID] == nil {

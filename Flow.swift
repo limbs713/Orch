@@ -1107,6 +1107,7 @@ class MemoryDefaults: UserDefaults {
     }
     /// 기능별로 진행하는 태스크에 추가한 요구사항은 새 기능이 되고, 기존 번호와 답, 다른 기능의 단계와 설계는 그대로이다.
     static func groupAmendCheck() throws {
+        let saved = Feature.mergeStep; Feature.mergeStep = 3; defer { Feature.mergeStep = saved }   // 앞부분은 설계만 기능마다 하던 때의 동작이다.
         let ids = (1...6).map { String(format:"FR-%02d-01",$0) }
         func row(_ name:String,_ detail:String = "내용") -> Requirement { Requirement(name,detail,references:["원문"],Scenario("a","b","c")) }
         func advance(_ f:inout Feature,_ g:UUID,_ own:[String],to step:Int) throws {
@@ -1150,8 +1151,10 @@ class MemoryDefaults: UserDefaults {
         // 테스트 중인 태스크는 다시 나눌 수 있을 때만 새 기능이 된다. 안내는 실제 결과와 같다.
         joined.completedTasks = Set(0..<4); joined.implementationNote = "a.ts"; joined.step = 4; joined.results = Dictionary(uniqueKeysWithValues:joined.checks(4).map { ($0.id,"통과") }); joined.unitEvidence = "근거"; joined.qualityConfirmed = true
         for (merge,step) in [(3,5),(5,4),(5,5),(5,6)] {
+            Feature.mergeStep = merge; defer { Feature.mergeStep = 3 }   // 다음 차례도 3에서 시작한다.
             var item = joined; item.step = step; var probe = item; let splits = probe.resplit(); precondition(!splits || merge == 5 && step >= 5)
             item.proposal = request; let notice = item.additionNotice!, added = item.applyAmendment(number:9).added
+            precondition(splits == (added == nil) && splits == notice.contains("새 기능으로") && splits == notice.contains("통합 테스트는 모든 기능의 단위 테스트를 통과해야") && item.grouped == splits && item.groups?.count == (splits ? 4 : 3) && item.groups!.prefix(3).map(\.step) == (splits ? probe : joined).groups!.map(\.step) && item.drafted?.count == (splits ? 6 : 4) && (!splits || item.groups?.last?.state == nil && item.deferred?.contains("기준은?") == true),"\(merge) \(step) \(notice)")
             var changed = joined; changed.step = step; changed.proposal = Amendment(added:[],decisions:[],modified:[ids[1]:row("요구 2","바뀐 내용")])
             precondition(changed.applyAmendment(number:9).reopened && changed.step == 1 && changed.grouped == splits && (!splits || changed.undesigned == [g[1]]),"\(merge) \(step)")
         }

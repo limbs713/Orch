@@ -70,8 +70,10 @@ struct NoticeStory: Equatable {
         let error = busy || story.splitError == "나누기를 중단했습니다." ? nil : story.splitError
         todo = error.map { [Notice(kind:.problem,story:story.id,stage:0,title:story.assigning == true ? "빠진 내용을 배정하지 못했습니다" : "태스크를 나누지 못했습니다",place:"\(story.project) · \(story.title)",body:brief($0))] } ?? []
     }
+    /// starting은 사용자가 [구현 시작]을 눌러야 하는 기능인지이다.
     /// waiting은 다른 기능의 구현이 끝나기를 기다려서 지금은 버튼을 누를 수 없는지이다.
     /// changed는 이 태스크를 설계한 뒤에 API가 바뀐 상대 태스크이고, missing은 이 태스크가 기다리지만 만드는 태스크가 없는 API이다.
+    init?(_ f:Feature,busy:Bool,commands:[(request:String,stage:Int,command:String)] = [],changed:[Feature] = [],missing:[String] = [],waiting:Bool = false,starting:Bool = false) {
         guard let id = f.workID else { return nil }
         // 요구사항 추가 분석은 현재 단계를 바꾸지 않으므로 실행 중으로 보지 않는다. 기준은 resumeAgent와 같다.
         let working = busy && !(f.pendingJob != nil && f.lastStage == 0 && f.step > 0)
@@ -93,6 +95,7 @@ struct NoticeStory: Equatable {
             let holds = proposal.resolved?.count ?? 0
             add(.approval,0,"추가한 요구사항의 변경 내용을 검토해 주세요","\(stages[0]) · 추가 \(proposal.added.count)건, 수정 \(proposal.modified.count)건" + (holds > 0 ? ", 보류 결정 \(holds)건" : ""),request:"amendment")
         }
+        // 승인하지 않은 기능의 질문에 답할 때까지 다른 기능이 모두 통과해도 통합 테스트를 시작하지 못한다.
         if !working && f.grouped && f.step > 0 {
             let open = (f.groups ?? []).filter { $0.state == nil }.flatMap(f.openQuestions).unique
             if !open.isEmpty { add(.decision,0,"결정할 사항 \(open.count)건에 답해 주세요","답할 때까지 \(Feature.mergeStep > 3 ? "통합 테스트를" : "구현을") 시작하지 않습니다. " + brief(open[0]) + (open.count > 1 ? " 외 \(open.count-1)건" : "")) }
@@ -114,6 +117,8 @@ struct NoticeStory: Equatable {
                 // 알림은 잠금 화면에도 보일 수 있으므로 파일의 이름은 넣지 않는다.
                 let count = f.commandChanges?[3]?.count ?? 0
                 add(.next,3,"구현 결과를 확인해 주세요",(count > 0 ? "명령이 기존 테스트 \(count)개를 바꿨습니다. " : "") + (f.unreflected ? "고칠 내용을 전달했지만 에이전트가 고친 파일이 없습니다. " : "") + "변경 파일을 확인한 뒤 ‘\(stages[f.nextStep])로 이동’을 누르면 이어집니다.",request:"3.confirm")
+            } else if starting {
+                add(.next,3,"구현을 시작해 주세요","상세 설계가 끝났습니다. ‘구현 시작’을 누르면 담당 에이전트가 코드를 작성합니다.",request:"3.start")
             } else if let next {
                 // 단계 안에서 상태가 바뀌면 예전 알림을 지우고 새로 알리도록 식별자에 버튼을 넣는다.
                 let name = stages[f.step], (title,body) = switch next {
@@ -330,6 +335,7 @@ extension Workspace {
     }
     private func notice(_ item:Feature) -> NoticeStory? {
         let job = jobs[item.workID], commands = commandRequests(item.workID).map { ($0.id,job?.stage ?? item.step,$0.record.command) }
+        return NoticeStory(item,busy:tasks[item.workID] != nil && job?.designs != true,commands:commands,changed:items.changedAPIs(for:item),missing:items.missingAPIs(for:item)?.apis ?? [],waiting:item.taskID != nil && item.workID.flatMap { id in items.place(id).flatMap { buildWait($0,id) } } != nil,starting:item.taskID != nil && item.workID.flatMap { id in items.place(id).map { items[$0].needsStart(id) } } == true)
     }
     /// 사용자가 지금 보고 있는 스토리
     var viewing: UUID? {

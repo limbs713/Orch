@@ -1338,6 +1338,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         checkLines(); checkCards(); print("사이드바의 순서와 상태, 카드의 순서, 저장소 안내, 실행 중 목록의 묶음 확인 완료")
         try checkScreens(); print("달라진 API의 비교, 자동 승인을 멈춘 이유, 태스크의 상태와 순서 대기, Agent 화면의 이름, 실행 중 카드의 이름, 태스크 화면의 안내 간격 확인 완료")
         try await checkAsking(); print("명령 승인 요청의 상태와 답, 항상 허용의 저장과 삭제, 알림을 눌렀을 때의 화면 확인 완료")
+        for step in [3,5] { try await checkGrouped(step) }; try GroupViewCheck.run(); print("기능별 설계의 시작, 결정 대기, 동시 완료, 이어받기와 합치기 확인 완료")
         try await checkUnitFlow(); checkTesting(); print("구현 뒤의 단위 테스트 자동 실행, 멈추는 조건과 동시 실행 수, Agent 화면의 테스트 확인 완료")
         try checkApprovals(); print("한꺼번에 승인할 태스크와 승인하기 직전의 확인 완료")
         try checkEditing(); print("확인 창과 자동 승인, 다시 나누기와 태스크 추가의 조건, 질문 목록, 상대 태스크에 요청하는 API 확인 완료")
@@ -2837,6 +2838,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         precondition(items.changedAPIs(for:items[u]).isEmpty && h.allSatisfy { items.pauseNotice(items[$0]) == nil })
         let specs = [h[0],h[1]].map { items[$0].part!.apis![s]! }; precondition(specs[0].shape != specs[1].shape && specs[0].joined(specs[1]).shape == Set(specs.flatMap(\.shape)).sorted() && specs[0].joined(both[g[0]].apiSpec) == specs[0])
         precondition(Spec(text:[:],shape:["GET /a","GET /a 200"]).joined(Spec(text:[:],shape:["GET /a"])).shape.count == 3)
+        var whole = items; let saved = Feature.mergeStep; Feature.mergeStep = 3; for i in g + h { whole[i].step = 3 }; Feature.mergeStep = saved; precondition(whole.allSatisfy { $0.merged == true } && whole.changedAPIs(for:whole[u]).isEmpty && whole.pauseNotice(whole[u]) == nil)
         // 만드는 기능이 1단계로 돌아가면 멈추고, 바뀌면 알린다. 받은 API가 없어졌으면 다른 기능으로 옮겨졌는지 알 수 없으므로 모두 승인될 때까지 멈췄다가 알린다.
         var back = both; back[g[0]].goBack(); precondition(back.pauseNotice(back[h[0]]) == "‘backend’의 API를 다시 검토하고 있어 자동 승인을 멈췄습니다." && waits(back) == [true,false,false])
         try approve(&back,g[0],"GET /a","changed"); precondition(back.changedAPIs(for:back[h[0]]).map(\.workID) == [s] && back.changedAPIs(for:back[u]).map(\.workID) == [s]); back.keepDesign(h[0]); precondition(quiet(back) && back.changedAPIs(for:back[u]).isEmpty)
@@ -2868,6 +2870,9 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
     }
 
     /// 기능별로 진행하는 태스크의 실행. 검사에는 에이전트가 없으므로 시작하면 "설정 필요"로 표시된다.
+    /// merge는 기능을 합치는 단계이다. 3은 설계만 기능마다 하던 때의 동작이다.
+    @MainActor static func checkGrouped(_ merge:Int) async throws {
+        let saved = Feature.mergeStep; Feature.mergeStep = merge; defer { Feature.mergeStep = saved }
         let s = story(), ids = ["FR-01-01","FR-02-01","FR-03-01"], question = "기준은?"
         var f = piece(s.id,"backend",3); f.step = 0; f.gates = [true,true,true]; f.decisions = [AnalysisDecision(question:question,choices:["a","b"],requirementIDs:[ids[2]])]
         f.groups = zip(["조회","등록","집계"],ids).map { WorkGroup(name:$0,ids:[$1]) }; let g = f.groups!.map(\.id), user = piece(s.id,"frontend",uses:[f])
@@ -2946,8 +2951,12 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         // 요구사항 추가를 분석하는 동안에는 기능을 승인하지 않는다. 합친 뒤의 구현이 시작하지 못하기 때문이다.
         let adding = live(w.items,[s],tasks:[w.items[0].workID!],locked:false); adding.items[g[2]].analysisError = nil; let steps = adding.items[0].groups?.map(\.step); adding.advance(0,group:g[2],manual:true); adding.unread = ["저장 복원 실패"]; precondition(adding.items[0].groups?.map(\.step) == steps && !adding.canAdvance(0,group:g[2]))
         precondition(live(w.items,[s],tasks:[g[0]]).usedFolders("P") == [w.items[0].sourceFolder!])
+        // 마지막 기능까지 승인하면 합쳐서 태스크의 구현을 시작한다. 기능마다 구현하면 합치지 않고, 승인한 기능부터 구현을 시작한다.
         for i in 0..<3 {
+            w.items[g[i]].analysisError = nil; w.items[g[i]].analysisState = nil; w.items[g[i]].pendingJob = nil; try w.items[g[i]].acceptDesign(details.replacingOccurrences(of:"FR-01-01",with:ids[i]),stage:2); precondition(w.items[0].merged == nil); w.advance(0,group:g[i],manual:true)
         }
+        w.unread = ["저장 복원 실패"]; if merge > 3 { precondition(w.items[0].merged == nil && w.items[0].groups!.allSatisfy { $0.step == 3 && $0.starts == true && $0.state?.lastStage == 3 && $0.state?.analysisState == "설정 필요" },"\(w.items[0].history.suffix(3))"); return }
+        precondition(w.items[0].merged == true && w.items[0].step == 3 && w.items[0].plans.count == 3 && w.items[0].analysisState == "설정 필요" && w.items[0].lastStage == 3,"\(w.items[0].step) \(w.items[0].history.suffix(3))")
     }
     /// 구현을 마치면 단위 테스트를 실행하고 통과하면 넘어간다. 실패하면 한 번만 실행하고 멈춘다.
     @MainActor static func checkUnitFlow() async throws {

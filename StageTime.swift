@@ -94,6 +94,7 @@ func stageTimeCheck() throws {
     precondition(old.stageTimes == nil && old.title == f.title && empty == StageTime())
     // 기능별로 진행하는 동안에는 태스크와 기능의 시간을 더해서 보여 주고, 합쳐도 그대로이다.
     var g = Feature(project:"P",title:"t",spec:"s",endpoint:"",expected:""); g.workID = UUID(); g.addTime(0,work:60,wait:0)
+    g.groups = [10,20].map { var w = WorkGroup(name:"기능 \($0)",ids:[]); w.state = GroupState(step:5,stageTimes:[1:StageTime(work:$0,wait:1)]); return w }
     let sum = [0:StageTime(work:60,wait:0),1:StageTime(work:30,wait:2)]; precondition(g.totalTimes == sum)
     g.settleGroups(); precondition(g.merged == true && g.stageTimes == sum && g.totalTimes == sum)
     // 목표: 저장한 값이 없으면 1시간이다. 승인을 기다린 시간은 넣지 않고, 작업마다 한 번만 알린다.
