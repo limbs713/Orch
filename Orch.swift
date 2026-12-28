@@ -630,6 +630,7 @@ struct Workspace: View {
                     }.buttonStyle(.plain).foregroundStyle(amber)
                 } else if f.step == 0 && f.activeRequirements.count < f.allRequirements.count {
                     Button { tab = 1 } label: {
+                        Label("\(f.spunOff?.isEmpty == false ? "별도로 진행하거나 보류된" : "보류된") 요구사항을 제외하고 \(f.activeRequirements.count)개만 설계합니다.  ›",systemImage:"pause.circle")
                     }.buttonStyle(.plain).foregroundStyle(amber)
                 Spacer()
                 Button("수정 요청") { show("수정 요청") }
