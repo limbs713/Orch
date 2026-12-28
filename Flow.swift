@@ -568,6 +568,8 @@ extension Feature {
         drafted = rows
         let ids = changed.map { requirementID(at:$0) }.joined(separator:", ")
         let reopened = step >= 1 && changed.contains(where:active.contains)
+        if reopened && grouped { reopenGroups(changed) }   // 바뀐 요구사항이 있는 기능만 다시 설계한다.
+        else if reopened {
             reopenDesign("요구사항 변경 · \(ids)",note:"\(ids)의 요구사항이 변경되었습니다. 해당 항목만 다시 설계하고 나머지 항목의 API는 그대로 유지하세요.")
             for i in changed { edits?[i] = nil }
         }

@@ -33,6 +33,7 @@ extension Workspace {
     /// 태스크이면 그대로, group을 넘기면 잘라 낸 기능
     func work(_ i:Int,_ group:UUID?) -> Feature { group.flatMap { items[i].slice($0) } ?? items[i] }
     func canAdvance(_ i:Int,group:UUID? = nil) -> Bool {
+        let f = work(i,group); guard group != nil ? f.taskID != nil && tasks[items[i].workID] == nil : !f.grouped || f.step == 0 else { return false }
         return jobs[f.workID] == nil && f.analysisError == nil && f.running && f.ready && items.autoApproves(f)
     }
 
@@ -54,6 +55,7 @@ extension Workspace {
         if old == 3 { continueUnit(i) }
     }
     private func advanceGroup(_ i:Int,_ id:UUID,rerun:Bool,manual:Bool) {
+        // 요구사항 추가를 분석하는 동안 마지막 기능을 승인하면 합친 뒤의 구현을 시작하지 못한다.
         let old = f.step
         items[i].absorb(f,id); save()
         guard moved else { return }

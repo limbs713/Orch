@@ -875,6 +875,7 @@ extension Feature {
         }
         for i in changed { let designs = rows[i].designs; rows[i] = cited(proposal.modified[requirementID(at:i)]!); rows[i].designs = designs }   // 제안을 받은 뒤에 연결하거나 뺀 화면을 유지한다.
         rows += proposal.added.map(cited)
+        drafted = rows; groupAdded(from:first)
         // 사용자가 지운 요구사항의 번호가 질문에 남아 있으면 같은 번호를 받는 새 항목이 관계없는 질문의 보류를 따르게 되므로 먼저 지운다.
         let known = Set((0..<first).map { requirementID(at:$0) })
         var all = proposal.added.isEmpty ? decisions ?? [] : (decisions ?? []).map { d in AnalysisDecision(question:d.question,choices:d.choices,requirementIDs:d.requirementIDs?.filter(known.contains)) }
@@ -2669,6 +2670,9 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         let pending = UUID(); w.items[g[1]].pendingJob = pending; w.items[g[1]].analysisState = "순서 대기"; w.items[g[1]].analysisError = nil; precondition(w.items[0].pendingJobs == [pending])
         let again = live(try JSONDecoder().decode([Feature].self,from:JSONEncoder().encode(w.items)),[s],locked:false); again.resumeAgent(0); again.unread = ["저장 복원 실패"]
         precondition(again.items[0].pendingJobs.isEmpty && again.items[0].slice(g[1])!.analysisState == "설정 필요" && again.items[0].slice(g[0])!.step == 2)
+        // 요구사항 추가를 분석하는 동안에는 기능을 승인하지 않는다. 합친 뒤의 구현이 시작하지 못하기 때문이다.
+        let adding = live(w.items,[s],tasks:[w.items[0].workID!],locked:false); adding.items[g[2]].analysisError = nil; let steps = adding.items[0].groups?.map(\.step); adding.advance(0,group:g[2],manual:true); adding.unread = ["저장 복원 실패"]; precondition(adding.items[0].groups?.map(\.step) == steps && !adding.canAdvance(0,group:g[2]))
+        precondition(live(w.items,[s],tasks:[g[0]]).usedFolders("P") == [w.items[0].sourceFolder!])
         for i in 0..<3 {
         }
     }

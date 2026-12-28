@@ -221,8 +221,10 @@ extension Feature {
     /// opened는 창을 열 때의 drafted이다. 그 뒤에 연결하거나 뺀 화면을 유지한다.
     mutating func saveDraft(_ rows:[Requirement],opened:[Requirement]? = nil) {
         let now = drafted ?? [], rows = rows.map { r in var r = r; if let i = opened?.firstIndex(of:r), now.indices.contains(i) { r.designs = now[i].designs }; return r }
+        let old = allRequirements
         snapshot("요구사항 직접 수정 전"); invalidate(after:0); designLevel = 0
         // A pending proposal addresses requirements by number, which this edit can shift.
+        analysisError = nil; drafted = rows; edits = nil; proposal = nil; addedIDs = nil; regroup(from:old)
         if adding != nil { dropRequest() }
         history.append("요구사항과 사용자 시나리오 \(rows.count)건 작성")
     }

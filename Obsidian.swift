@@ -541,6 +541,7 @@ extension VaultClient {
         // 저장소 분석 문서와 이 스토리의 설계 폴더는 세지 않는다. 남는 문서가 모두 참조할 수 있는 개수이면 검색하지 않고 읽는다.
         // 세지 않는 문서도 읽어서 첫 줄의 표식으로 거르므로, 사용자가 그 폴더에 직접 넣은 문서는 빠지지 않는다.
         let most = 5, story = VaultPath.name(f.vaultName)
+        let apart = (["저장소 분석"] + (f.home.map { ["Orch/" + story,"Orch/\(story) (\($0.uuidString.prefix(8).lowercased()))"] } ?? [])).map { VaultPath.key($0 + "/") }
         let aside = named.filter { row in apart.contains { VaultPath.key(row.name).hasPrefix($0) } }, skipped = Set(aside), others = named.filter { !skipped.contains($0) }
         var exact = [String](), similar = [String]()
         let few = listed?.truncated == false && others.count <= most
@@ -579,6 +580,7 @@ extension VaultClient {
             // 저장소 분석 문서는 저장소를 직접 읽는 단계에 필요하지 않습니다. 저장소마다 있으므로 사용자의 문서를 밀어내지 않도록 읽은 횟수에도 넣지 않습니다.
             if raw.hasPrefix(repositoryMarker) { continue }
             if let owner = docOwner(raw) {
+                if owner == f.home { continue }   // 이 스토리의 이전 설계입니다. 문서가 많을 수 있어 읽은 횟수에 넣지 않습니다.
                 // 다른 스토리의 설계는 앞쪽의 변경 이력을 빼야 설계 내용이 잘리지 않습니다.
                 if let start = raw.range(of:"\n## 변경 이력\n") { raw.removeSubrange(start.lowerBound..<(raw.range(of:"\n## ",range:start.upperBound..<raw.endIndex)?.lowerBound ?? raw.endIndex)) }
             }
@@ -608,13 +610,18 @@ extension Feature {
     // 내보내거나 Obsidian에 저장하는 문서의 이력. 개인 노트의 이름이 저장소에 남지 않도록 참조한 문서는 개수만 남깁니다. 실패한 이유에도 경로가 있을 수 있어 뺍니다. 에이전트의 설명에도 개인 노트의 이름이 있을 수 있어 설명을 남겼다는 사실만 남깁니다.
     var sharedHistory:[String] {
         // refer가 남긴 줄과 에이전트의 설명을 남긴 줄만 바꿉니다. "관련 문서를 찾지 못했습니다." 뒤의 의미 검색 안내에도 경로가 있을 수 있습니다.
+        let pattern = "(?s)^((?:‘[^\n]*?’ · )?(?:\(stages.joined(separator:"|"))) · (?:관련 문서(?: [0-9]+개 참조(?=: )|를 (?:참조하지|찾지) 못했습니다[.](?= ))|에이전트가 결과와 함께 설명을 남겼습니다(?=: ))).*"
         return history.map { $0.replacingOccurrences(of:pattern,with:"$1",options:.regularExpression) }
     }
 }
 extension [Feature] {
     // 참조한 문서를 스토리의 단계와 이력에 남깁니다. 검색하는 동안 삭제되거나 순서가 바뀔 수 있으므로 작업 번호로 찾습니다.
     mutating func refer(_ id:UUID?,_ found:VaultReferences?,stage:Int) {
+        guard let id, place(id) != nil else { return }
+        var all = self[id].vaultReferences ?? [:]
+        all[stage] = found; self[id].vaultReferences = all.isEmpty ? nil : all
         guard let found else { return }
+        self[id].history.append("\(stages[stage]) · " + found.record)
     }
 }
 extension Workspace {

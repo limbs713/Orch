@@ -106,6 +106,34 @@ extension Feature {
         guard grouped, let i = groups?.firstIndex(where:{ $0.id == id }), groups?[i].state == nil else { return }   // 분리한 요구사항은 기능에서 뺀 뒤에 부른다.
         history.append("‘\(groups![i].name)’ · \(roles[0]) · \(stages[0]) 직접 승인"); settleGroups()
     }
+    /// 요구사항이 바뀐 기능만 API 설계부터 다시 하게 한다. rows는 바뀐 요구사항의 위치이다.
+    mutating func reopenGroups(_ rows:[Int]) {
+        for group in groups ?? [] where group.state != nil {
+            let own = rows.filter { group.ids.contains(requirementID(at:$0)) }; guard !own.isEmpty, var f = slice(group.id) else { continue }
+            let ids = own.map { requirementID(at:$0) }.joined(separator:", ")
+            f.reopenDesign("요구사항 변경 · \(ids)",note:"\(ids)의 요구사항이 변경되었습니다. 해당 항목만 다시 설계하고 나머지 항목의 API는 그대로 유지하세요.")
+        }
+    }
+    /// 다시 설계해야 하는 기능. 요구사항이 바뀌어 돌아온 기능의 설계를 시작할 때 쓴다.
+    var undesigned: [UUID] { grouped ? (groups ?? []).filter { g in slice(g.id).map { $0.step == 1 && !$0.ready && !$0.held && $0.analysisError == nil } == true }.map(\.id) : [] }
+    /// 요구사항을 승인하기 전에 더한 요구사항을 새 기능 하나에 넣는다. first는 더한 첫 요구사항의 위치이다.
+    mutating func groupAdded(from first:Int) {
+        guard grouped, let rows = drafted, rows.count > first else { return }
+        let names = Set((groups ?? []).map(\.name)); var name = rows[first].name, n = 2
+        while names.contains(name) { name = "\(rows[first].name) \(n)"; n += 1 }
+        let ids = (first..<rows.count).map { requirementID(at:$0) }
+        groups?.append(WorkGroup(name:name,ids:ids,reason:"빠져 있던 원문에서 더한 요구사항입니다."))
+    }
+    /// 요구사항을 직접 고쳐서 번호가 바뀌었으면 이름으로 찾아 맞춘다. 이름이 겹치거나 새 요구사항이 있어 정할 수 없으면 나누지 않고 함께 진행한다.
+    mutating func regroup(from old:[Requirement]) {
+        guard grouped, let rows = drafted else { return }
+        let names = rows.map(\.name), before = old.map(\.name)
+        guard Set(names).count == names.count, Set(before).count == before.count, Set(names).isSubset(of:before) else { groups = nil; return }
+        let moved = Dictionary(uniqueKeysWithValues:names.enumerated().map { (requirementID(at:before.firstIndex(of:$0.element)!),requirementID(at:$0.offset)) })
+        groups = groups?.compactMap { g in var g = g; g.ids = g.ids.compactMap { moved[$0] }; g.state = nil; return g.ids.isEmpty ? nil : g }
+        let kept = groups ?? [], left = Set(kept.map(\.id))
+        groups = kept.count < 2 ? nil : kept.map { g in var g = g; let needs = (g.needs ?? []).filter(left.contains); g.needs = needs.isEmpty ? nil : needs; return g }
+    }
     /// 기능들의 단계에서 태스크의 단계를 정하고, 모두 마쳤으면 합친다.
     mutating func settleGroups() {
         guard grouped, let groups else { return }
@@ -241,6 +269,20 @@ enum GroupCheck {
         f.answers = ["기준은?":"a"]; f.approveGroup(g[2]); var c = f.slice(g[2])!; precondition(c.requirements.map(\.name) == ["요구 4"] && c.designFields["결정 · 기준은?"] == "a")
         precondition(f.merged == true && !f.grouped && f.step == 3 && f.ready && f.deferred == [])
         // 보류했다가 답한 질문을 남겨 두면 그 요구사항이 빠지므로, 합친 태스크에서도 그 요구사항이 빠지지 않아야 한다.
+        // 승인 전에 요구사항을 더하거나 고쳐도 모든 요구사항이 기능 하나에 들어 있다.
+        var draft = Feature(project:"P",title:"backend",spec:"원문",endpoint:"",expected:""); draft.workID = UUID(); draft.drafted = (1...4).map { Requirement("요구 \($0)","내용",references:["원문"],Scenario("a","b","c")) }; draft.groups = made
+        let rows = draft.drafted!; draft.drafted!.append(Requirement("조회","내용",references:["원문"],Scenario("a","b","c"))); draft.groupAdded(from:4); precondition(draft.groups?.last?.name == "조회 2" && draft.groups?.last?.ids == ["FR-05-01"])
+        var cut = draft; cut.drafted = rows; cut.groups = made; cut.saveDraft([rows[2],rows[1]]); precondition(cut.groups?.map(\.ids) == [["FR-01-01"],["FR-02-01"]] && cut.groups?[1].needs == [g[0]])
+        cut.saveDraft([rows[2],Requirement("새 요구","내용",Scenario("a","b","c"))]); precondition(cut.groups == nil && !cut.grouped)
+        // 승인한 뒤에 한 요구사항이 바뀌면 그 기능만 다시 설계하고 다른 기능의 상세 설계는 그대로이다.
+        var edit = again; edit.restoreProgress(); var ready = edit.slice(g[1])!; try ready.acceptDesign(design([ids[1]],"name"),stage:1); ready.advance(); try ready.acceptDesign(detail([ids[1]]),stage:2); edit.absorb(ready,g[1])
+        edit.proposal = Amendment(added:[],decisions:[],modified:[ids[0]:Requirement("요구 1","바뀐 내용",references:["원문"],Scenario("a","b","c"))]); edit.amendments = ["추가"]
+        let applied = edit.applyAmendment(number:9); precondition(applied.reopened && edit.groups?.map(\.step) == [1,2,nil] && edit.undesigned == [g[0]] && edit.slice(g[1])!.plans[0].function == "run()" && edit.slice(g[1])!.ready && edit.edits?[0] == nil && edit.edits?[2] != nil)
+        // 기능이 참조한 문서는 그 기능에 남고, 내보내는 문서에서는 기능의 이름이 앞에 있어도 문서의 경로를 가린다.
+        var list = [edit]; list.refer(g[1],VaultReferences(documents:[VaultDocument(path:"docs/비공개.md",name:"비공개.md")]),stage:2)
+        precondition(list[0].slice(g[1])!.vaultReferences?[2]?.documents.count == 1 && list[0].vaultReferences == nil && list[0].history.last!.contains("비공개") && !list[0].sharedHistory.last!.contains("비공개") && list[0].sharedHistory.last!.hasPrefix("‘등록’ · 상세 설계 · 관련 문서"),list[0].sharedHistory.last!)
+        // 자동 승인 설정을 바꾸면 진행 중인 기능에도 적용한다.
+        let auto = applying([true,true,false],from:[true,true,true],to:[edit])[0]; precondition(auto.slice(g[0])!.gates[2] == false && auto.slice(g[1])!.gates[2] == false && auto.groups?[2].state == nil)
         precondition(f.requirements.count == 4 && f.plans.map(\.endpoint) == ids.map { "GET /\($0)" } && f.blocker == "구현한 항목을 모두 체크해 주세요.","\(f.requirements.count) \(f.blocker ?? "")")
         precondition(f.apiObjects?.map(\.name) == ["Item","Item(등록)"] && f.plans[1].responses[0].object == "Item(등록)" && f.plans[0].responses[0].object == "Item" && f.architectureData?.links.count == 1)
         f.restoreProgress(); precondition(f.step == 3)

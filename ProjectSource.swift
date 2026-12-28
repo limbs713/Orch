@@ -385,6 +385,7 @@ extension Workspace {
     /// 실행 중이거나 순서를 기다리는 작업이 쓰는 저장소의 경로
     func usedFolders(_ project:String) -> Set<String> {
         let first = ProjectConfig.load(project).path
+        return Set(items.filter { $0.project == project && $0.workIDs.contains { tasks[$0] != nil } }.map { $0.sourceFolder ?? first })
     }
     /// 작업이 실행되는 동안 작업이 없는 저장소의 명령과 테스트 서버 주소만 저장한다. 실행 중인 작업의 상태를 덮어쓰지 않도록 스토리는 바꾸지 않고, 다른 값도 고쳤으면 저장하지 않고 화면을 그대로 둔다.
     func saveCommands(_ project:String,_ config:ProjectConfig,opened:ProjectConfig) {

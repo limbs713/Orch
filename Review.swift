@@ -123,6 +123,7 @@ extension Workspace {
     }
     var amendmentReview: some View {
         let rows = f.allRequirements
+        let busy = busy(items.indices.contains(index) ? items[index] : f)
         func text(_ cases:[Scenario]) -> String { cases.map { "\($0.setup) → \($0.action) → \($0.check)" }.joined(separator:"\n") }
         let pending = Set(f.pendingHolds.map(\.question)), resolved = (f.proposal?.resolved ?? []).filter { pending.contains($0.question) }
         return VStack(alignment:.leading,spacing:16) {

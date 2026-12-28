@@ -8,6 +8,9 @@ let gatesKey = "orch.gates.v1", sourceStartKey = "orch.env.sourceStart"
 func savedGates(_ value:Any?) -> [Bool] { (value as? [Bool]).flatMap { $0.count == 3 ? $0 : nil } ?? [true,true,true] }
 // 이미 지나간 단계와, 설정을 바꾸지 않은 단계의 승인 대기는 그대로 둡니다.
 func applying(_ gates:[Bool], from old:[Bool], to items:[Feature]) -> [Feature] {
+    items.map { f in var f = f; f.gates = applying(gates,from:old,to:f.gates,step:f.step)
+        for i in (f.groups ?? []).indices { if let own = f.groups![i].state { f.groups![i].state!.gates = applying(gates,from:old,to:own.gates ?? f.gates,step:own.step ?? 0) } }
+        return f }
 }
 // 스토리의 값은 나중에 만드는 태스크가 이어받으므로 지나간 단계가 없습니다.
 func applying(_ gates:[Bool], from old:[Bool], to own:[Bool], step:Int = 0) -> [Bool] {
