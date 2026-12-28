@@ -1,12 +1,27 @@
 import SwiftUI
 
+struct AgentGroup: Equatable, Identifiable { let id:UUID, title:String, project:String, cards:[UUID]; var waits = [UUID]() }
+/// 실행하거나 순서를 기다리는(waiting) 작업을 스토리별로 묶는다. 보고 있는 스토리(story는 보던 스토리 화면, 없으면 viewing 태스크의 스토리)가 먼저이고 나머지는 사이드바의 순서이다. 묶음 안에서는 태스크를 나누는 작업이 먼저이고 나머지는 스토리 화면의 순서이다.
+func agentGroups(_ items:[Feature],_ stories:[Story],busy:Set<UUID>,waiting:[UUID],viewing:Int,story:UUID? = nil) -> [AgentGroup] {
     let lines = storyLines(items,stories)
     func first(_ line:StoryLine) -> Bool { story.map { line.split && line.id == $0 } ?? line.items.contains(viewing) }
     return (lines.filter(first) + lines.filter { !first($0) }).compactMap { line in
+        guard let id = line.id, !all.isEmpty else { return nil }
         let f = line.items.first.map { items[$0] }, own = line.split ? stories[id]?.title : f?.part?.storyTitle
+        return AgentGroup(id:id,title:own ?? f?.title ?? "",project:line.project,cards:all.filter { !waiting.contains($0) },waits:all.filter(waiting.contains))
     }
 }
+/// 분석하거나 순서를 기다리는(waiting) 저장소를 연결한 프로젝트별로 묶는다. 여러 프로젝트에 연결한 저장소는 그 프로젝트의 이름을 함께 적은 묶음 하나에만 넣는다. 분석이 하나씩 끝나도 묶음의 순서가 바뀌지 않도록 저장된 프로젝트의 순서로 놓고, 연결한 프로젝트가 없는 저장소는 맨 뒤에 놓는다.
+func analysisGroups(_ running:[String],waiting:[String],in saved:[(name:String,paths:[String])]) -> [(projects:[String],paths:[String],waits:[String])] {
     func order(_ key:[Int]) -> [Int] { key.isEmpty ? [saved.count] : key }
+    return Dictionary(grouping:running + waiting) { path in saved.indices.filter { saved[$0].paths.contains(path) } }
+        .sorted { order($0.key).lexicographicallyPrecedes(order($1.key)) }
+        .map { key,paths in (projects:key.map { saved[$0].name },paths:paths.filter { running.contains($0) },waits:paths.filter { waiting.contains($0) }) }
+}
+/// 동시에 실행하는 수를 함께 세는 종류마다 실행 중인 작업의 수와 한도. jobs는 작업별 단계이고 순서를 기다리는 작업은 세지 않는다. 이어받은 작업도 세므로 한도를 넘을 수 있다.
+func agentLoads(_ jobs:[UUID:Int],waiting:[UUID]) -> [(name:String,count:Int,limit:Int)] {
+    let running = jobs.filter { !waiting.contains($0.key) }.values
+    return [("분석·설계",running.count { $0 < 3 },agentLimit(0)),("구현·테스트",running.count { $0 >= 3 },agentLimit(3))]
 }
 
 extension Workspace {
@@ -113,6 +128,7 @@ extension Workspace {
             }
             Spacer()
             if queued { badge("순서 대기",purple).fixedSize() } else { elapsedTime(job) }
+            Button("중단",action:stop).buttonStyle(OrchButton(.danger)).keyboardShortcut(".",modifiers:.command).help((job.stopHelp + " ⌘.으로도 중단할 수 있습니다.").trimmingCharacters(in:.whitespaces))
             link().buttonStyle(OrchButton())
         }.padding(.horizontal,26).frame(height:54)
     }
@@ -241,33 +257,86 @@ extension Workspace {
             }
         }.background(Color.white)
     }
+    /// 실행 중인 수와 동시 실행 수, 확인이 필요한 것, 스토리별과 저장소 분석의 프로젝트별 줄 목록
     @ViewBuilder func runningList(_ queue:AnalysisQueue) -> some View {
+        let counts = agentCounts(queue), saved = queue.running.isEmpty && queue.waiting.isEmpty ? [] : savedProjects
+        HStack(spacing:8) {
+            if counts.waiting > 0 { badge("대기 \(counts.waiting)",purple) }
+            if !asking.isEmpty { badge("확인 필요 \(asking.count)",amber) }
+            Spacer(minLength:0)
+                HStack(spacing:7) {
+                    Text(load.name).foregroundStyle(.secondary)
+                    HStack(spacing:3) { ForEach(0..<load.limit,id:\.self) { RoundedRectangle(cornerRadius:2).fill($0 < load.count ? liveBlue : ink.opacity(0.12)).frame(width:12,height:8) } }
+                    Text("\(load.count)/\(load.limit)").bold().monospacedDigit()
+                }.font(.callout).padding(.leading,8).accessibilityElement(children:.ignore).accessibilityLabel("\(load.name) 최대 \(load.limit)개 중 \(load.count)개 실행 중")
+            }
+        }.lineLimit(1).fixedSize(horizontal:false,vertical:true)
+        if !asking.isEmpty { askingList(asking) }
         if counts == (0,0) {
             Label("실행 중인 에이전트가 없습니다.",systemImage:"terminal").frame(maxWidth:.infinity).padding(30).background(mist,in:RoundedRectangle(cornerRadius:12))
+        ForEach(groups) { group in agentGroup(group.id,group.title,project:group.project,cards:group.cards,waits:group.waits) { sessionRow($0) } }
+        ForEach(analysisGroups(queue.running,waiting:queue.waiting,in:saved),id:\.projects) { group in
+            agentGroup(group.projects,group.projects.isEmpty ? "저장소 분석" : group.projects.joined(separator:", "),cards:group.paths,waits:group.waits) { analysisRow(queue,$0,saved) }
         }
     }
-            HStack(alignment:.firstTextBaseline,spacing:8) {
-                Text(project).font(.callout).foregroundStyle(.secondary).lineLimit(1).help(project)
+            Text("확인이 필요한 것").font(.callout.bold()).foregroundStyle(amber)
             }
+        }.padding(14).frame(maxWidth:.infinity,alignment:.leading).background(amber.opacity(0.08),in:RoundedRectangle(cornerRadius:12))
     }
+    /// 묶음의 제목과 줄 목록. 순서를 기다리는 작업은 제목 옆의 버튼을 눌러 펼칠 때만 보여 준다. key는 펼친 상태를 기억하는 값이다.
+    private func agentGroup<ID:Hashable,Row:View>(_ key:AnyHashable,_ title:String,project:String = "",cards:[ID],waits:[ID],@ViewBuilder row:@escaping (ID) -> Row) -> some View {
+        let open = openWaits.contains(key), shown = cards + (open ? waits : [])
+        return VStack(alignment:.leading,spacing:8) {
+            HStack(alignment:.firstTextBaseline,spacing:8) {
+                Text(title).font(.headline).lineLimit(1).help(title).layoutPriority(1)
+                Text(project).font(.callout).foregroundStyle(.secondary).lineLimit(1).help(project)
+                Spacer(minLength:0)
+                if !waits.isEmpty {
+                    Button { if open { openWaits.remove(key) } else { openWaits.insert(key) } } label: {
+                        HStack(spacing:6) { Text("대기 \(waits.count)개"); Image(systemName:open ? "chevron.down" : "chevron.right").font(.system(size:10,weight:.semibold)) }
+                            .font(.callout.bold()).foregroundStyle(purple).padding(.leading,8).padding(.vertical,3).contentShape(Rectangle())
+                    }.buttonStyle(.plain).fixedSize().layoutPriority(2).accessibilityLabel("\(title) 대기 \(waits.count)개").accessibilityValue(open ? "펼침" : "접힘")
+                }
+            }
+            if !shown.isEmpty {
+                VStack(spacing:0) { ForEach(shown,id:\.self) { id in if id != shown.first { Divider() }; row(id) } }.clipShape(RoundedRectangle(cornerRadius:12)).panel()
+            }
+        }.padding(.bottom,4)
+    }
+    /// 줄의 이름. 스토리의 이름은 묶음의 제목에 있으므로 저장소의 이름을 쓰고, 태스크를 나누는 작업처럼 저장소가 없는 작업은 하는 일에서 첫 " · "의 앞(단계)을 쓴다.
+    func cardName(_ id:UUID,_ stage:Int) -> String {
         if stories[id] == nil {
             let item = items[id]
             var name = item.title
+            if !name.isEmpty { return name }
         }
+        return agentInfo(id,stage).title.components(separatedBy:" · ")[0]
     }
+    @ViewBuilder func sessionRow(_ id:UUID) -> some View {
         if let job = jobs[id] {
+            let name = cardName(id,job.stage), asking = !commandRequests(id).isEmpty
+            AgentRow(name:name,help:name,stage:stories[id] == nil ? job.stage : nil,job:job,queued:queued(id),asking:asking,stop:{ tasks[id]?.cancel() },open:{ session = id }) {
+                if asking { Text("명령 실행 승인을 기다리고 있습니다.").foregroundStyle(amber).help("명령 실행 승인을 기다리고 있습니다.") }
+                else { statusLine(id,job,work:agentInfo(id,job.stage).work) }
             }
         }
     }
+    /// 분석하거나 순서를 기다리는 저장소 하나의 줄. 에이전트를 시작하기 전에는 작업이 없어서 열 수 없다.
+    private func analysisRow(_ queue:AnalysisQueue,_ path:String,_ saved:[(name:String,paths:[String])]) -> some View {
+        let job = queue.jobs[path], waits = queue.state(path) == .waiting
+        return AgentRow(name:repositoryInfo(queue,path,in:saved).name,help:path,kind:"저장소 분석",job:job,queued:waits,stop:{ queue.stop(path) },open:job.map { job in { session = job.id } }) {
             if let job { statusLine(job.id,job) }
+            else { let text = waits ? "앞선 분석이 끝나면 시작합니다." : "저장소의 사본을 만들고 있습니다."; Text(text).help(text) }
         }
     }
+    /// 지금 하는 일 한 줄
     private func statusLine(_ id:UUID,_ job:AnalysisJob,work:[(id:String,name:String)] = []) -> some View {
         FeedLoader(job:job,wait:Text("진행 상황을 불러오고 있습니다.")) {
             TimelineView(.periodic(from:.now,by:1)) { _ in
                 let status = agentStatus(id,job,AnalysisJob.now(job.events(),work:work))
                 Text(codeText(status)).help(status)
             }
+        }.id(job.id)
     }
     func recentCard(_ i:Int) -> some View {
         let tokens = item.runTokens ?? last.map { $0.input + $0.output }
@@ -292,6 +361,42 @@ extension Workspace {
             Text(label).font(.caption).foregroundStyle(.secondary)
             Text(value ?? "–").font(.callout).monospacedDigit().foregroundStyle(ink).lineLimit(1)
         }.frame(maxWidth:.infinity,alignment:.leading)
+    }
+}
+
+/// "실행 중" 목록의 줄 하나. stage가 있으면 단계 막대를, 없으면 그 자리에 kind를 보여 준다. 내용이 바뀌어도 높이와 각 칸의 위치는 그대로이다.
+/// 줄에 포커스가 있으면 Return으로 열고 ⌘.으로 중단한다. "중단"은 마우스를 올리거나 포커스가 있을 때만 경과 시간의 자리에 보여 준다.
+private struct AgentRow<Status:View>: View {
+    let name:String, help:String
+    var stage:Int?, kind = ""
+    let job:AnalysisJob?, queued:Bool
+    var asking = false
+    let stop:() -> Void, open:(() -> Void)?
+    @ViewBuilder let status:() -> Status
+    @State private var hover = false
+    @FocusState private var focused:Bool
+    private static var steps:[String] { ["요구사항","API","상세","구현","단위","통합","시스템"] }
+    var body: some View {
+        let color = asking ? amber : queued ? purple : liveBlue
+        HStack(spacing:12) {
+            Circle().fill(color.opacity(queued ? 0.45 : 1)).frame(width:7,height:7)
+            Text(name).font(.system(size:13,weight:.semibold)).truncationMode(.middle).frame(minWidth:110,maxWidth:200,alignment:.leading)
+            Group { if let stage { OrchSteps(names:Self.steps,current:stage,color:color) } else { Text(kind).font(.callout).foregroundStyle(.secondary) } }.frame(width:262,alignment:.leading)
+            status().font(.callout).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.leading)
+            ZStack(alignment:.trailing) {   // 보여 줄 것이 없어도 자리를 차지한다.
+                if hover || focused {
+                    // 포커스를 받으면 줄의 포커스가 사라져 버튼도 없어지므로, 키보드에서는 단축키로만 누른다.
+                    Button("중단",action:stop).buttonStyle(OrchButton(.danger,small:true)).keyboardShortcut(focused ? KeyboardShortcut(".") : nil).focusable(false).help(((job?.stopHelp ?? "") + " Tab으로 줄을 선택하면 ⌘.으로도 중단할 수 있습니다.").trimmingCharacters(in:.whitespaces)).accessibilityHidden(true)
+                } else if queued { pill("순서 대기",purple) }
+            }.minimumScaleFactor(0.8).frame(width:66,alignment:.trailing)
+            Image(systemName:"chevron.right").font(.system(size:10,weight:.semibold)).foregroundStyle(purple).opacity(open == nil ? 0 : 1)
+        }.lineLimit(1).padding(.horizontal,14).frame(height:44).background(hover || focused ? purple.opacity(0.07) : .clear)
+            .overlay { if focused { RoundedRectangle(cornerRadius:9).strokeBorder(purple,lineWidth:1.5).padding(2) } }
+            .contentShape(Rectangle()).onHover { hover = $0 }.onTapGesture { open?() }
+            .focusable().focused($focused).focusEffectDisabled().onKeyPress(.return) { open?(); return open == nil ? .ignored : .handled }
+            .help(([help] + (job.map { [$0.agent.summary] } ?? [])).joined(separator:"\n"))
+            .accessibilityElement(children:.combine).accessibilityAddTraits(open == nil ? [] : .isButton)
+            .accessibilityAction { open?() }.accessibilityAction(named:"중단",stop)
     }
 }
 
@@ -612,18 +717,62 @@ extension Workspace {
         pause(0.5)
         let kept = visible().first, shift = kept.map { $0.y - clip.bounds.minY - place }
         precondition(kept?.n == top.n && abs(shift ?? .infinity) <= 1 && gap() > 100,"펼칠 때 화면이 움직임: \(top.n) → \(String(describing:kept?.n)), \(String(describing:shift)), \(gap())")
+        // 읽지 않은 작업의 줄(0, 1)과 태스크를 나누는 스토리 화면(2)은 메인 스레드에서 기록을 해석하지 않고 안내를 먼저 그린다. 읽은 뒤에는 줄의 높이가 그대로이고 기록의 내용이 나온다.
         var images = [Data]()
         for (n,name) in ["가","나","가"].enumerated() {
+            let fm = FileManager.default, story = Story(project:"P",title:"스토리",spec:"",gates:[],history:[]), job = still(0)
             try! fm.createDirectory(at:job.directory,withIntermediateDirectories:false); defer { try? fm.removeItem(at:job.directory) }
+            let path = "/" + String(repeating:name + " ",count:60)   // 한 줄을 넘는 상태
             try! Data((#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"Read","input":{"file_path":"\#(path)"}}]}}"# + "\n").utf8).write(to:job.file("stdout"))
             let board = Workspace(jobs:[story.id:job],items:[],stories:[story],unread:[],vaultLink:nil,folders:[:])
+            let view = NSHostingView(rootView:(n < 2 ? AnyView(board.sessionRow(story.id)) : AnyView(board.storyDetails(story))).frame(width:724))
             func image() -> Data { let map = view.bitmapImageRepForCachingDisplay(in:view.bounds)!; view.cacheDisplay(in:view.bounds,to:map); return map.tiffRepresentation! }
             window.contentView = view; view.layoutSubtreeIfNeeded()
             precondition(!job.isRead,"메인 스레드에서 기록을 해석함: \(n)")
             let height = view.fittingSize.height; if n < 2 { images.append(image()) }
             precondition(wait { view.layoutSubtreeIfNeeded(); return job.isRead },"기록을 읽지 않음: \(n)")
             pause(0.3)
+            if n < 2 { images.append(image()); precondition(view.fittingSize.height == height,"읽은 뒤 줄의 높이가 바뀜: \(height) → \(view.fittingSize.height)") }
         }
+        precondition(images[0] == images[2] && Set(images).count == 3,"줄에 안내나 기록의 내용이 나오지 않음")
+        checkRows()
+        // Tab으로 줄에 포커스를 옮기면 Return은 그 줄을 열고 ⌘.은 그 줄만 중단한다. 포커스가 없거나 확인 창이 떠서 화면이 비활성화되면 ⌘.은 아무것도 중단하지 않는다.
+        var done = [String]()
+        func row(_ name:String,opens:Bool = true) -> some View { AgentRow(name:name,help:name,stage:3,job:still(3),queued:false,stop:{ done.append(name + " 중단") },open:opens ? { done.append(name + " 열기") } : nil) { Text("상태") } }
+        func screen(locked:Bool) -> some View { VStack(spacing:0) { row("가"); row("나"); row("다",opens:false) }.frame(width:724).disabled(locked) }
+        let rows = NSHostingView(rootView:screen(locked:false))
+        window.contentView = rows; window.makeFirstResponder(rows)
+        func press(_ key:String,_ code:UInt16,_ flags:NSEvent.ModifierFlags = []) {
+            let e = NSEvent.keyEvent(with:.keyDown,location:.zero,modifierFlags:flags,timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:window.windowNumber,context:nil,characters:key,charactersIgnoringModifiers:key,isARepeat:false,keyCode:code)!
+            if flags.isEmpty || !window.performKeyEquivalent(with:e) { window.sendEvent(e) }
+            let end = Date().addingTimeInterval(0.2); repeat { rows.layoutSubtreeIfNeeded(); RunLoop.main.run(until:Date().addingTimeInterval(0.02)) } while Date() < end
+        }
+        press(".",47,.command); let idle = done
+        for _ in 0..<3 { press("\t",48); press("\r",36); press(".",47,.command) }
+        precondition(idle.isEmpty && done == ["가 열기","가 중단","나 열기","나 중단","다 중단"],"키보드로 열거나 중단하지 못함: \(idle) \(done)")
+        // 앞에서 ⌘.이 동작한 "다"에 포커스가 있는 채로 비활성화한다.
+        rows.rootView = screen(locked:true); pause(0.3); press(".",47,.command)
+        precondition(done.count == 5,"비활성화한 화면에서 중단함: \(done)")
+    }
+    /// 경과 시간이 항상 0초인 작업
+    private static func still(_ stage:Int) -> AnalysisJob { AnalysisJob(agent:Analyst(account:UUID(),cli:"Claude Code",model:"m",effort:"High",server:"",api:false),stage:stage,started:.distantFuture) }
+    /// 이름이 길거나 짧아도, 승인이나 순서를 기다려도 줄의 높이가 같다. 묶음에 줄이 12개이면 구분선의 높이만 더해지고, 순서를 기다리는 작업은 펼칠 때만 줄로 나온다.
+    private static func checkRows() {
+        func height(_ view:some View) -> Int { ImageRenderer(content:view.frame(width:724)).cgImage!.height }
+        func board(_ count:Int,_ name:String,asking:Bool = false,waits:Bool = false,open:Bool = false) -> Workspace {
+            let story = Story(project:"P",title:name,spec:"",gates:[],history:[]), record = Command.Record(n:1,id:"t",command:"npm test",reason:nil,cwd:"/")
+            let items = (0..<count).map { _ in var f = Feature.samples[3]; f.project = "P"; f.workID = UUID(); f.title = name; f.part = StoryPart(story:story.id,storyTitle:name,quotes:[]); return f }
+            let ids = items.compactMap(\.workID), jobs = Dictionary(uniqueKeysWithValues:ids.map { ($0,still(3)) }), requests = Dictionary(uniqueKeysWithValues:jobs.values.map { ($0.id,asking ? [record] : []) })
+            return Workspace(jobs:jobs,requests:requests,waiting:waits ? ids : [],openWaits:open ? [story.id] : [],items:items,stories:[story],unread:[],vaultLink:nil,folders:[:])
+        }
+        let long = String(repeating:"아주 긴 이름 ",count:30), boards = [board(1,"가"),board(1,long),board(1,long,asking:true),board(1,long,waits:true)]
+        precondition(Set(rows).count == 1 && rows[0] > 0,"줄의 높이가 다름: \(rows)")
+        let queue = AnalysisQueue { _,_,_ in throw CancellationError() }
+        func list(_ view:Workspace) -> Int { height(VStack(alignment:.leading,spacing:14) { view.runningList(queue) }) }
+        let one = list(board(1,"가")), twelve = list(board(12,"가")), longest = list(board(12,long)), more = 11 * (rows[0] + 1)
+        precondition(twelve - one == more && longest == twelve,"12개의 높이: \(one) \(twelve) \(longest)")
+        let closed = list(board(12,"가",waits:true)), opened = list(board(12,"가",waits:true,open:true))
+        precondition(closed < one && opened - closed > more,"대기 접기: \(closed) \(opened)")
     }
 }
 #endif

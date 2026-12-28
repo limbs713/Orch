@@ -205,6 +205,20 @@ struct StoryDot: View {
         }.frame(width:7,height:7)
     }
 }
+/// 단계의 진행 정도를 보여 주는 막대. 지난 단계는 초록색이고 지금 단계(current)는 color이다.
+struct OrchSteps: View {
+    let names:[String], current:Int, color:Color
+    var body: some View {
+        HStack(spacing:3) {
+            ForEach(names.indices,id:\.self) { i in
+                VStack(spacing:4) {
+                    Capsule().fill(i < current ? green : i == current ? color : ink.opacity(0.12)).frame(height:5)
+                    Text(names[i]).font(.system(size:10,weight:i > current ? .regular : .semibold)).foregroundStyle(i < current ? green : i == current ? color : .secondary).lineLimit(1).fixedSize()
+                }.frame(maxWidth:.infinity)
+            }
+        }.accessibilityElement(children:.ignore).accessibilityLabel(names.indices.contains(current) ? "\(current + 1)/\(names.count)단계 \(names[current])" : "모든 단계 완료")
+    }
+}
 /// 목록의 줄에서 이름을 고치는 입력란. Enter는 저장이고 Esc는 취소(nil)이다.
 struct RenameField: View {
     let hint:String
@@ -315,6 +329,7 @@ struct Workspace: View {
     @State var tasks: [UUID:Task<Void,Never>] = [:]
     @State var outputs: [UUID:String] = [:]
     @State var requests: [UUID:[Command.Record]] = [:]   // 실행 중인 작업의 번호별로 답을 기다리는 명령. checkNotices()가 1초마다 확인한다.
+    @State var openWaits = Set<AnyHashable>()   // Agent 화면에서 대기 중인 작업을 펼친 묶음. 진행 과정을 보고 돌아와도 그대로이다.
     @State var testing: [UUID:Bool] = [:]   // 실행하는 테스트 명령. 값은 시작했는지이고, 자동으로 실행하는 테스트는 자리가 날 때까지 false이다.
     @State var paneError = ""
     @State var settingsProject = ""

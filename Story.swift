@@ -2298,6 +2298,8 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         var plain = Feature.samples[3]; plain.project = "P"; plain.workID = UUID()
         let one = piece(a), two = piece(a), other = piece(b), items = [plain,one,other,two], stories = [empty,b,a]
         let p = plain.workID!, x = one.workID!, y = two.workID!, z = other.workID!, all = [p,x,y,z,a.id,empty.id]
+        func groups(_ busy:[UUID],waiting:[UUID] = [],viewing:Int = 0,story:UUID? = nil) -> [AgentGroup] { agentGroups(items,stories,busy:Set(busy),waiting:waiting,viewing:viewing,story:story) }
+        // 같은 스토리의 태스크는 묶음 하나이고 나누는 작업이 첫 줄이다. 태스크가 없는 스토리를 나누는 작업도 묶음이고, 기존 스토리는 줄이 하나이다.
         let found = groups(all)
         precondition(found == [AgentGroup(id:p,title:plain.title,project:"P",cards:[p]),AgentGroup(id:a.id,title:"A",project:"P",cards:[a.id,x,y]),AgentGroup(id:b.id,title:"B",project:"Q",cards:[z]),AgentGroup(id:empty.id,title:"빈",project:"P",cards:[empty.id])])
         // 실행 중이 아닌 태스크와 스토리는 빠진다. 보고 있는 스토리가 먼저이고 나머지는 사이드바의 순서이다.
@@ -2305,10 +2307,21 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         // 스토리 화면을 보다가 목록을 열었으면 viewing보다 그 스토리가 먼저이다. 태스크가 없는 스토리를 나누는 묶음도 맨 앞으로 온다.
         precondition(groups(all,story:empty.id).map(\.id) == [empty.id,p,a.id,b.id] && groups(all,viewing:2,story:a.id).map(\.id) == [a.id,p,b.id,empty.id])
         for n in 0..<20 { precondition(groups(Array(all[(n % all.count)...] + all[..<(n % all.count)])) == found) }
+        // 순서를 기다리는 작업은 묶음 안에서 따로 나눈다. 기다린 순서와 관계없이 스토리 화면의 순서이고, 대기만 있는 스토리도 묶음과 그 순서가 그대로이다.
+        let split = groups(all,waiting:[z,y,a.id])
+        precondition(split.map(\.id) == found.map(\.id) && split.map(\.cards) == [[p],[x],[],[empty.id]] && split.map(\.waits) == [[],[a.id,y],[z],[]],"\(split)")
+        precondition(groups([x],waiting:[x,y]).map(\.waits) == [[x]])
+        // 동시 실행 수는 종류별로 따로 센다. 나누는 작업(0단계)은 분석·설계이고, 대기는 빠지고, 이어받은 작업 때문에 한도를 넘으면 그대로 보여 준다.
+        func loads(_ stages:[Int],waiting:Int = 0) -> [String] { let jobs = Dictionary(uniqueKeysWithValues:stages.map { (UUID(),$0) }), kept = jobs.filter { $0.value == 6 }.keys.prefix(waiting); return agentLoads(jobs,waiting:Array(kept)).map { "\($0.name) \($0.count)/\($0.limit)" } }
+        precondition(loads([]) == ["분석·설계 0/5","구현·테스트 0/3"] && loads([0,2,3,6,6],waiting:1) == ["분석·설계 2/5","구현·테스트 2/3"] && loads([0,0,1,1,2,2,3,4,5,6]) == ["분석·설계 6/5","구현·테스트 4/3"])
+        let agent = Analyst(account:UUID(),cli:"Claude Code",model:"m",effort:"High",server:"",api:false), jobs = Dictionary(uniqueKeysWithValues:all.map { ($0,AnalysisJob(agent:agent,stage:3)) }), record = Command.Record(n:1,id:"t",command:"npm test",reason:nil,cwd:"/")
         // 저장소 분석은 저장된 프로젝트의 순서로 묶는다. 두 프로젝트에 연결한 저장소는 한 번만 나오고, 연결한 프로젝트가 없으면 맨 뒤이다.
         let saved = [(name:"P",paths:["/a","/shared"]),(name:"Q",paths:["/shared","/b"]),(name:"R",paths:["/c"])]
+        func repositories(_ paths:[String]) -> [[[String]]] { analysisGroups(paths,waiting:[],in:saved).map { [$0.projects,$0.paths] } }
         let rest = [[["P","Q"],["/shared"]],[["Q"],["/b"]],[["R"],["/c"]],[[],["/x"]]]
         precondition(repositories(["/x","/c","/b","/shared","/a"]) == [[["P"],["/a"]]] + rest && repositories(["/x","/c","/b","/shared"]) == rest && repositories([]).isEmpty)
+        // 순서를 기다리는 저장소도 같은 묶음 안에서 나누고, 대기만 있는 묶음도 나온다.
+        precondition(analysisGroups(["/a"],waiting:["/x","/shared","/b"],in:[(name:"P",paths:["/a","/b"])]).map { [$0.projects,$0.paths,$0.waits] } == [[["P"],["/a"],["/b"]],[[],[],["/x","/shared"]]])
     }
     static func checkCards() {
         let id = UUID()
@@ -2724,8 +2737,13 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         // 나눈 이유가 없으면 어떻게 만든 태스크인지 알린다.
         var part = ui; part.part?.reason = "이유"; precondition(part.partReason == "이유"); part.part?.reason = nil; precondition(part.partReason == "직접 추가한 태스크입니다."); part.part?.origin = s; precondition(part.partReason == "다른 태스크에서 분리한 태스크입니다.")
 
+        // "실행 중" 목록에 있는 줄의 이름. 스토리의 이름은 묶음의 제목에 있으므로 태스크는 저장소의 이름을 쓴다.
+        let card = board.cardName(u,1), splitting = board.cardName(own.id,0)
+        precondition(card == "frontend" && splitting == "태스크 나누기")
         var unlinked = plain; unlinked.project = UUID().uuidString
+        precondition(screen([unlinked]).cardName(unlinked.workID!,0) == "요구사항")
         ProjectConfig(path:back).save(unlinked.project); defer { ProjectConfig.remove(unlinked.project) }
+        precondition(screen([unlinked]).cardName(unlinked.workID!,0) == (back as NSString).lastPathComponent)
 
         // 태스크 화면의 제목 아래에는 안내만 나온다. 안내가 없으면 빈 간격도 없다(10 + 16 + 10).
         func height(_ items:[Feature]) -> Int {

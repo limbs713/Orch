@@ -136,6 +136,7 @@ struct AnalysisJob: Codable, Identifiable {
         if !work.isEmpty, let id = ids.last { return "‘\(work.first { $0.id == id }?.name ?? id)’ 작성 중 · \(Set(ids).count)/\(work.count)" }
         return values("name",partial).last.map { "‘\($0)’ 작성 중" } ?? "결과를 작성하고 있습니다."
     }
+    /// Agent 화면의 줄에 보여 줄 지금 하는 일.
     static func now(_ events:[Event],work:[(id:String,name:String)]) -> String? {
         guard let last = events.last else { return nil }
         if last.kind == "응답" { return last.live ? writing(last.text,work:work) : "작성한 결과를 확인하고 있습니다." }
