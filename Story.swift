@@ -15,6 +15,7 @@ struct Story: Codable, Identifiable {
     var pendingJob: UUID?         // 나누는 중인 작업
     var usage: [AgentUsage]?
     var assigning: Bool?          // 마지막으로 시작한 작업이 전체를 나누지 않고 빠진 내용만 배정하는 작업인지. 실패하면 남아서 안내의 문구를 정한다.
+    var waits: [String:Date]?     // 할 일(Notice.id)마다 기다리기 시작한 시각
 }
 struct StorySplit: Codable, Equatable {
     struct Skipped: Codable, Equatable { var folder, reason: String }
@@ -2435,7 +2436,14 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         // 동시 실행 수는 종류별로 따로 센다. 나누는 작업(0단계)은 분석·설계이고, 대기는 빠지고, 이어받은 작업 때문에 한도를 넘으면 그대로 보여 준다.
         func loads(_ stages:[Int],waiting:Int = 0) -> [String] { let jobs = Dictionary(uniqueKeysWithValues:stages.map { (UUID(),$0) }), kept = jobs.filter { $0.value == 6 }.keys.prefix(waiting); return agentLoads(jobs,waiting:Array(kept)).map { "\($0.name) \($0.count)/\($0.limit)" } }
         precondition(loads([]) == ["분석·설계 0/5","구현·테스트 0/3"] && loads([0,2,3,6,6],waiting:1) == ["분석·설계 2/5","구현·테스트 2/3"] && loads([0,0,1,1,2,2,3,4,5,6]) == ["분석·설계 6/5","구현·테스트 4/3"])
+        // 확인이 필요한 것은 작업마다 한 줄이다. 답을 기다리는 명령은 작업이 실행 중이어도 나오고, 사용자의 승인을 기다리는 태스크와 나누지 못한 스토리도 나온다.
         let agent = Analyst(account:UUID(),cli:"Claude Code",model:"m",effort:"High",server:"",api:false), jobs = Dictionary(uniqueKeysWithValues:all.map { ($0,AnalysisJob(agent:agent,stage:3)) }), record = Command.Record(n:1,id:"t",command:"npm test",reason:nil,cwd:"/")
+        let board = Workspace(jobs:jobs,requests:[jobs[z]!.id:[record],jobs[y]!.id:[record,record],jobs[x]!.id:[]],items:items,stories:stories,unread:[],vaultLink:nil,folders:[:]), asking = board.askingRows
+        precondition(asking.map(\.notice.story) == [z,y] && asking.map(\.more) == [0,1] && asking.map { board.askingTitle($0.notice.story) } == ["B","A"] && asking.allSatisfy { $0.notice.kind == .command && $0.since == record.asked },"\(asking)")
+        precondition(Workspace(jobs:jobs,items:items,stories:stories,unread:[],vaultLink:nil,folders:[:]).askingRows.isEmpty)
+        var failed = empty, approval = Feature(project:"P",title:"backend",spec:"원문",endpoint:"",expected:"",gates:[true,true,true]); failed.splitError = "실패"; approval.workID = UUID(); approval.analysisSummary = "요약"
+        approval.drafted = [Requirement("요구","내용",Scenario("a","b","c"))]; let w = approval.workID!, since = Date(timeIntervalSince1970:1_000); approval.waits = ["\(w).approval.0":since]
+        let mixed = Workspace(jobs:jobs,requests:[jobs[y]!.id:[record]],items:items + [approval],stories:[failed,b,a],unread:[],vaultLink:nil,folders:[:]), rows = mixed.askingRows
         // 저장소 분석은 저장된 프로젝트의 순서로 묶는다. 두 프로젝트에 연결한 저장소는 한 번만 나오고, 연결한 프로젝트가 없으면 맨 뒤이다.
         let saved = [(name:"P",paths:["/a","/shared"]),(name:"Q",paths:["/shared","/b"]),(name:"R",paths:["/c"])]
         func repositories(_ paths:[String]) -> [[[String]]] { analysisGroups(paths,waiting:[],in:saved).map { [$0.projects,$0.paths] } }
@@ -3022,6 +3030,26 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         let side = try ask(1,"t3","npm test"); precondition(w.answer(.always,to:side) && allowed(renamed) == [["mvn late"],["npm test"]] && allowed(elsewhere) == [nil],"\(allowed(renamed))")
         // 작업이 끝나 jobs에서 빠지면 요청도 사라진다.
         _ = try ask(1,"t2","mvn d"); w.readRequests(); precondition(w.requests.count == 1); w.jobs = [:]; w.readRequests(); precondition(w.requests.isEmpty)
+
+        // 할 일이 생긴 시각을 저장하고 다시 확인해도 바꾸지 않는다. 앱을 실행한 직후의 첫 확인에서 이미 있던 할 일과 잠긴 화면에는 남기지 않는다.
+        var ready = piece(a.id,"approval"), failed = story(); ready.step = 0; ready.gates = [true,true,true]; failed.splitError = "실패"; let task = ready.workID!, approval = "\(task).approval.0", problem = "\(failed.id).problem.0"
+        for (seen,locked) in [(false,false),(true,true),(true,false)] {
+            let before = Date(), list = live([items[0],ready],[failed],agents:true,locked:locked); notifier.stories = seen ? [] : nil; list.checkNotices()
+            guard seen && !locked else { precondition(list.items[1].waits == nil && list.stories[0].waits == nil && list.askingRows.map(\.notice.id) == [approval,problem] && list.askingRows.allSatisfy { $0.since == nil },"\(seen) \(locked) \(list.askingRows)"); continue }
+            let waits = list.items[1].waits, date = waits?[approval]; precondition(waits?.count == 1 && date! >= before && date! <= Date() && list.stories[0].waits == [problem:date!] && list.items[0].waits == nil,"\(waits ?? [:])")
+            func saved<T:Decodable>(_ type:T.Type,_ key:String) throws -> T { try JSONDecoder().decode(type,from:ProjectConfig.defaults.data(forKey:key)!) }
+            var stored = try (saved([Feature].self,key)[1].waits,saved([Story].self,storiesKey)[0].waits); precondition(stored == (waits,list.stories[0].waits))
+            list.checkNotices(); precondition(list.items[1].waits == waits && list.stories[0].waits == [problem:date!] && list.askingRows.map(\.since) == [date,date])
+            // 목록에서 누르면 그 태스크의 해당 단계나 나누지 못한 스토리가 열리고, 명령은 진행 과정이 열린다.
+            let rows = list.askingRows; list.openAsking(rows[0].notice); precondition(!list.showAgents && list.index == 1 && list.selected == 0 && list.openStory == nil)
+            list.showAgents = true; list.openAsking(rows[1].notice); precondition(!list.showAgents && list.openStory == failed.id)
+            list.showAgents = true; list.openAsking(Notice(kind:.decision,story:task,stage:2,title:"",place:"",body:"")); precondition(!list.showAgents && list.index == 1 && list.selected == 2 && list.tab == 6)
+            list.showAgents = true; list.openAsking(Notice(kind:.command,story:task,stage:3,title:"",place:"",body:"")); precondition(list.showAgents && list.session == task)
+            // 처리하면 지우고 저장한다.
+            list.items[1].gates = [false,true,true]; list.stories[0].splitError = nil; list.checkNotices(); precondition(list.items[1].waits == nil && list.stories[0].waits == nil && list.askingRows.isEmpty)
+            stored = try (saved([Feature].self,key)[1].waits,saved([Story].self,storiesKey)[0].waits); precondition(stored == (nil,nil))
+        }
+        notifier.stories = []
 
         // 저장소 분석만 실행 중이어도 App Nap을 막는다. 검사 프로그램에는 에이전트 설정이 없어서 실제 분석은 시작하지 않고 끝난다.
         let idle = live(items), queue = AnalysisQueue.shared; idle.checkNotices(); precondition(notifier.activity == nil)

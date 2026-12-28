@@ -287,6 +287,7 @@ extension Workspace {
     /// 실행 중인 수와 동시 실행 수, 확인이 필요한 것, 스토리별과 저장소 분석의 프로젝트별 줄 목록
     @ViewBuilder func runningList(_ queue:AnalysisQueue) -> some View {
         let counts = agentCounts(queue), saved = queue.running.isEmpty && queue.waiting.isEmpty ? [] : savedProjects
+        let all = works, groups = agentGroups(items,stories,busy:Set(all.stages.keys),waiting:all.waiting,viewing:index,story:viewedStory), asking = askingRows
         HStack(spacing:8) {
             Text("실행 중 \(counts.running)").font(.title3.bold()).monospacedDigit().help("저장소 분석과 테스트를 포함한 수입니다. 저장소 분석은 오른쪽의 동시 실행 수에 들어가지 않습니다.")
             if counts.waiting > 0 { badge("대기 \(counts.waiting)",purple) }
@@ -318,9 +319,49 @@ extension Workspace {
             }
         }
     }
+    /// 사용자의 답이나 승인, 버튼을 기다리는 것. 알림을 끈 종류도 넣는다.
+    var askingRows: [(notice:Notice,since:Date?,more:Int)] {
+        let list = noticeStories, saved = items.compactMap(\.waits) + stories.compactMap(\.waits)
+        return noticeRows(list,since:(saved + asked).reduce(into:[:]) { $0.merge($1) { first,_ in first } })
+    }
+    /// 할 일이 있는 스토리의 이름
+    func askingTitle(_ id:UUID) -> String { stories[id]?.title ?? items[id].part?.storyTitle ?? items[id].title }
+    /// 명령은 답하는 카드가 있는 진행 과정을, 나머지는 할 일이 있는 단계를 연다.
+    func openAsking(_ notice:Notice) { if notice.kind == .command { session = notice.story } else { openTodo(notice.story,stage:notice.stage,kind:notice.kind) } }
+    private func askingList(_ asking:[(notice:Notice,since:Date?,more:Int)]) -> some View {
+        let key = AnyHashable("확인이 필요한 것"), open = openWaits.contains(key), limit = 5
+        return VStack(alignment:.leading,spacing:12) {
             Text("확인이 필요한 것").font(.callout.bold()).foregroundStyle(amber)
+            ForEach(open ? asking : Array(asking.prefix(limit)),id:\.notice.id) { askingRow($0.notice,since:$0.since,more:$0.more) }
+            if asking.count > limit {
+                Button(open ? "접기" : "\(asking.count - limit)개 더 보기") { if open { openWaits.remove(key) } else { openWaits.insert(key) } }.buttonStyle(OrchButton(small:true)).accessibilityLabel(open ? "확인이 필요한 것 접기" : "확인이 필요한 것 \(asking.count - limit)개 더 보기")
             }
         }.padding(14).frame(maxWidth:.infinity,alignment:.leading).background(amber.opacity(0.08),in:RoundedRectangle(cornerRadius:12))
+    }
+    private func askingRow(_ notice:Notice,since:Date?,more:Int) -> some View {
+        let id = notice.story, name = cardName(id,notice.stage), command = notice.kind == .command, action = command ? "명령 보기" : "확인하기"
+        return HStack(spacing:12) {
+            Image(systemName:"exclamationmark.circle.fill").foregroundStyle(amber)
+            VStack(alignment:.leading,spacing:3) {
+                HStack(spacing:8) {
+                    Text(name).font(.headline).truncationMode(.middle).help(name).layoutPriority(1)
+                    Text("\(askingTitle(id)) · \(stages[notice.stage])").font(.callout).foregroundStyle(.secondary).truncationMode(.middle)
+                }
+                HStack(spacing:8) {
+                    if command {
+                        // 여러 줄인 명령도 한 줄로 이어서 보여 준다. 전체는 "명령 보기"에서 확인하고 답한다.
+                        Text(verbatim:"명령을 실행해도 되는지 답해 주세요: " + Command.visible(commandRequests(id).first { $0.id == notice.request }?.record.command ?? "").split(whereSeparator:\.isNewline).map { $0.trimmingCharacters(in:.whitespaces) }.joined(separator:" "))
+                        if more > 0 { Text("외 \(more)개").foregroundStyle(.secondary).fixedSize() }
+                    } else {
+                        Text(verbatim:notice.title).layoutPriority(1)
+                        Text(verbatim:notice.body).foregroundStyle(.secondary).help(notice.body)
+                    }
+                }
+            }.lineLimit(1)
+            Spacer(minLength:0)
+            if let since { TimelineView(.periodic(from:.now,by:1)) { Text(waitText(since:since,now:$0.date)).monospacedDigit() }.font(.callout).foregroundStyle(.secondary).fixedSize() }
+            Button(action) { openAsking(notice) }.buttonStyle(OrchButton(.primary,small:true)).fixedSize().help(command ? "실행하려는 명령을 확인하고 답합니다." : "할 일이 있는 화면을 엽니다.").accessibilityLabel("\(name) \(action)")
+        }.contentShape(Rectangle()).onTapGesture { openAsking(notice) }
     }
     /// 묶음의 제목과 줄 목록. 순서를 기다리는 작업은 제목 옆의 버튼을 눌러 펼칠 때만 보여 준다. key는 펼친 상태를 기억하는 값이다.
     private func agentGroup<ID:Hashable,Row:View>(_ key:AnyHashable,_ title:String,project:String = "",cards:[ID],waits:[ID],@ViewBuilder row:@escaping (ID) -> Row) -> some View {

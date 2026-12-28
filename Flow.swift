@@ -118,6 +118,7 @@ struct Feature: Codable {
     var qualityConfirmed: Bool?
     var groups: [WorkGroup]?  // 함께 진행하는 요구사항의 모음(화면의 "기능"). 없으면 모든 요구사항을 함께 진행한다.
     var taskID: UUID?         // 잘라 낸 기능에만 있는, 태스크의 workID. 잘라 낸 기능의 workID는 기능의 id이다. 저장하지 않는다.
+    var waits: [String:Date]? // 할 일(Notice.id)마다 기다리기 시작한 시각. 시각을 모르는 할 일은 없다.
     var merged: Bool?         // 기능마다 따로 있던 값을 태스크로 합쳤는지. 합친 뒤에는 groups를 진행에 쓰지 않는다.
     var waiting: Bool { step < 3 && (gates[step] || unansweredCount > 0 || activeRequirements.isEmpty || unreviewed) }
     var running: Bool { step < 3 && !waiting && !failed }

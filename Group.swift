@@ -241,6 +241,7 @@ enum GroupCheck {
     /// 모든 기능이 함께 쓰는 값. Feature에 값을 추가하면 여기나 groupLinks 가운데 한 곳에 넣어야 한다.
     static let shared: Set<String> = ["project","title","spec","endpoint","expected","source","history","isModification","deferred","answers","questionHelp","spunOff","amendments","proposal","amendmentError","adding","addedIDs","unusedLines","edits","drafted","analysisSummary",
         "workID","workPath","baselineCoverage","agentUsage","docsError","writtenDocs","completedAt","baseCommit","sourceBranch","sourceFolder","mergeCheck","mergedTip","vaultSavedAt","vaultError","vaultTitle","part",
+        "nonfunctional","technical","outOfScope","decisions","results","observations","retries","groups","merged","taskID","waits"]
     static func design(_ ids:[String],_ field:String) -> String {
         let rows = ids.map { #"{"fr":"\#($0)","endpoint":"GET /\#($0)","input":"{}","auth":"사용자","model":"제약","responses":[{"status":200,"condition":"성공","body":"{}","object":"Item"},{"status":400,"condition":"오류","body":"{}"}]}"# }
         return #"{"architecture":{"components":[{"name":"화면","role":"요청"},{"name":"서비스","role":"처리"}],"links":[{"from":"화면","to":"서비스","action":"요청"}]},"contracts":["# + rows.joined(separator:",") + #"],"objects":[{"name":"Item","fields":[{"name":"\#(field)"}]}],"unverified":["확인 \#(field)"]}"#

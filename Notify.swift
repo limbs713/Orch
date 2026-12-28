@@ -147,6 +147,25 @@ func noticeChanges(from old:[NoticeStory]?,to new:[NoticeStory],viewing:UUID?,on
 /// 켜진 종류의 할 일. Dock 개수와 실행 직후의 정리에 쓴다.
 func openNotices(_ stories:[NoticeStory],on:Set<NoticeKind>) -> [Notice] { stories.flatMap(\.todo).filter { on.contains($0.kind) } }
 func enabledNotices(_ saved:[String:Bool]) -> Set<NoticeKind> { Set(NoticeKind.allCases.filter { saved[$0.rawValue] ?? $0.todo }) }
+/// 할 일마다 기다리기 시작한 시각. 명령은 요청에 시각이 있으므로 저장하지 않는다.
+/// known은 직전 확인의 할 일이고, 앱을 실행한 직후에는 nil이다. 전부터 있던 할 일은 언제 생겼는지 모르므로 시각을 넣지 않는다.
+func noticeWaits(_ saved:[String:Date]?,_ todo:[Notice],known:Set<String>?,now:Date) -> [String:Date]? {
+    var waits = [String:Date]()
+    for notice in todo where notice.kind != .command { waits[notice.id] = saved?[notice.id] ?? (known?.contains(notice.id) == false ? now : nil) }
+    return waits.isEmpty ? nil : waits
+}
+func noticeRows(_ stories:[NoticeStory],since:[String:Date]) -> [(notice:Notice,since:Date?,more:Int)] {
+    let rows = stories.flatMap { story in
+        let commands = story.todo.filter { $0.kind == .command }, first = commands.min { date($0) < date($1) }
+        return (first.map { [($0,commands.count - 1)] } ?? []) + story.todo.filter { $0.kind != .command }.map { ($0,0) }
+    }
+    return rows.enumerated().sorted { (date($0.element.0),$0.offset) < (date($1.element.0),$1.offset) }.map { ($0.element.0,since[$0.element.0.id],$0.element.1) }
+}
+/// "20초째 기다림", "3분째 기다림", "1시간 40분째 기다림". 1분이 넘으면 초는 버린다.
+func waitText(since:Date,now:Date) -> String {
+    let seconds = Int(now.timeIntervalSince(since))
+    return AnalysisJob.elapsed(seconds < 60 ? seconds : seconds / 60 * 60) + "째 기다림"
+}
 
 /// 그 태스크를 보고 있을 때나 앱이 꺼진 동안 생겨 배너가 가지 않은 명령 승인 요청을 고른다.
 struct MissedNotices {
@@ -306,9 +325,23 @@ extension Workspace {
         notifier.apply(change)
         notifier.apply((notifier.missed.due(open,sending:change.post,active:NSApplication.shared.isActive,now:.now),[]))
         if notifier.stories == nil { notifier.prune(keeping:Set(open.map(\.id))) }
+        recordWaits(stories,known:notifier.stories.map { Set($0.flatMap(\.todo).map(\.id)) })
         notifier.stories = stories
         notifier.badge(open.count); notifier.keepAwake(watching || AnalysisQueue.shared.busy)   // 태스크를 나누는 작업, 질문 설명, 저장소 분석도 포함한다.
         openNotice()
+    }
+    /// 할 일이 새로 생긴 시각을 태스크와 스토리에 저장한다. 1초마다 불리므로 달라졌을 때만 바꾼다.
+    private func recordWaits(_ list:[NoticeStory],known:Set<String>?) {
+        guard !locked else { return }
+        let todo = Dictionary(list.map { ($0.id,$0.todo) },uniquingKeysWith:{ first,_ in first }), now = Date(); var changed = false
+        for i in items.indices {
+            if waits != items[i].waits { items[i].waits = waits; changed = true }
+        }
+        for i in stories.indices {
+            let waits = noticeWaits(stories[i].waits,todo[stories[i].id] ?? [],known:known,now:now)
+            if waits != stories[i].waits { stories[i].waits = waits; changed = true }
+        }
+        if changed { save() }
     }
     func openNotice() {
         let notifier = Notifier.shared
@@ -325,6 +358,10 @@ extension Workspace {
         notifier.opened = nil; modal = ""
         // 이미 답했거나 끝난 요청이면 아래에서 그 스토리의 화면을 연다.
         if target.kind == .command, commandRequests(target.story).contains(where:{ $0.id == target.request }) { showAgents = true; session = target.story; notifier.selectedRequest = target.request; return }
+        openTodo(target.story,stage:target.stage,kind:target.kind)
+    }
+    func openTodo(_ story:UUID,stage:Int,kind:NoticeKind) {
+        if kind == .decision { tab = 6 }
     }
 }
 
@@ -673,6 +710,33 @@ func noticeCheck() throws {
     assert(!openNotices([NoticeStory(ready,busy:false)!],on:base).isEmpty && due(0,[NoticeStory(ready,busy:false)!]) == [] && due(5_000,[NoticeStory(ready,busy:false)!]) == [])
     let muted = base.subtracting([.command])
     assert(due(6_000,on:muted) == [] && due(20_000,on:muted) == [])
+
+    // 기다리기 시작한 시각. 앱을 실행한 직후에 이미 있던 할 일은 시각을 모르고, 그 뒤에 생긴 할 일만 시각이 있다.
+    do {
+        let t0 = Date(timeIntervalSince1970:1_000.25), t1 = t0.addingTimeInterval(60), t2 = t0.addingTimeInterval(120), open = NoticeStory(ready,busy:false)!.todo
+        assert(noticeWaits(nil,open,known:nil,now:t0) == nil && noticeWaits(nil,open,known:[approval],now:t0) == nil)
+        let waits = noticeWaits(nil,open,known:[],now:t0)
+        assert(waits == [approval:t0] && noticeWaits(waits,open,known:[approval],now:t1) == waits && noticeWaits(waits,open,known:nil,now:t1) == waits && noticeWaits(waits,open,known:[],now:t1) == waits)
+        // 사라지면 지우고, 다시 생기면 새 시각이다. 다른 할 일의 시각은 그대로이다.
+        assert(noticeWaits(waits,[],known:[approval],now:t1) == nil && noticeWaits(nil,open,known:[],now:t2) == [approval:t2])
+        let failure = NoticeStory(failed,busy:false)!.todo; assert(noticeWaits(waits,open + failure,known:[approval],now:t1) == [approval:t0,problem:t1] && noticeWaits(waits,failure,known:[approval],now:t1) == [problem:t1])
+        assert(both.todo.count == 2 && noticeWaits(nil,both.todo,known:[],now:t0) == nil)   // 명령은 요청에 시각이 있다.
+        // 저장했다가 읽어도 같고, 시각이 없는 예전 데이터도 읽는다.
+        let kept = edited(ready) { $0.waits = waits }, whole = Story(project:"P",title:"A",spec:"",gates:[],history:[],waits:waits)
+        func old<T:Codable>(_ value:T) throws -> T {
+            var object = try JSONSerialization.jsonObject(with:JSONEncoder().encode(value)) as! [String:Any]; assert(object.removeValue(forKey:"waits") != nil)
+            return try JSONDecoder().decode(T.self,from:JSONSerialization.data(withJSONObject:object))
+        }
+        let again = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(kept)), story = try JSONDecoder().decode(Story.self,from:JSONEncoder().encode(whole)), before = try (old(kept),old(whole))
+        assert(again.waits == waits && noticeWaits(again.waits,open,known:nil,now:t2) == waits && story.waits == waits && before.0.waits == nil && before.0.workID == id && before.1.waits == nil && before.1.id == whole.id)
+
+        func other(_ f:Feature) -> NoticeStory { NoticeStory(edited(f) { $0.workID = UUID() },busy:false)! }
+        let unknown = [other(ready),other(failed),other(ready)], recent = other(asked), same = [other(ready),other(ready)], tools = both.todo.map(\.id)
+        let times = [tools[0]:t1,tools[1]:t0,recent.todo[0].id:t2,same[0].todo[0].id:t1,same[1].todo[0].id:t1], rows = noticeRows([unknown[0],recent,unknown[1],same[0],both,same[1],unknown[2]],since:times)
+        assert(noticeRows([],since:times).isEmpty && noticeRows([both],since:[:]).map(\.notice.id) == [tools[0]] && noticeRows([left],since:times).map(\.more) == [0])
+        // 명령과 함께 있는 다른 할 일은 따로 나온다.
+        assert([-5,0,20,59,60,119,180,3_599,3_600,6_059].map { waitText(since:t0,now:t0.addingTimeInterval($0)) } == ["0초","0초","20초","59초","1분","1분","3분","59분","1시간","1시간 40분"].map { $0 + "째 기다림" })
+    }
 }
 private extension Feature {
     func analyzed(_ json:String) throws -> Feature { var f = self; try f.acceptAnalysis(json); return f }
