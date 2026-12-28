@@ -36,6 +36,8 @@ extension StorySplit {
     mutating func withdraw(_ lines:[String],from task:UUID) {
         let rest = (requests ?? []).map { $0.task == task ? Request(task:task,lines:$0.lines.filter { !lines.contains($0) }) : $0 }.filter { !$0.lines.isEmpty }; requests = rest.isEmpty ? nil : rest
     }
+    /// 사용자가 추가하지 않기로 한 원문의 이유. 다시 나눠도 이 이유의 원문은 이어받는다.
+    static let declined = "사용자가 추가하지 않기로 했습니다."
     /// 이유가 같은 제외한 원문을 처음 나온 순서대로 묶은 것. 빠진 줄을 배정하면 줄마다 항목이 생겨서 같은 이유가 되풀이된다.
     var excludedGroups: [(reason:String,text:String)] {
         let groups = Dictionary(grouping:excluded,by:\.reason); return excluded.map(\.reason).unique.map { ($0,groups[$0]!.map(\.quote).joined(separator:"\n")) }
@@ -448,6 +450,14 @@ extension Story {
         }
         var made = result.split; splitError = nil
         if !waiting.isEmpty { made.requests = waiting; for request in result.split.requests ?? [] { made.request(request.lines,to:request.task) } }
+        made.missing = own.filter { f in open(f,running) && !result.pieces.contains { $0.folder == f.sourceFolder } }.compactMap(\.workID)
+        // 사용자가 추가하지 않기로 한 줄은 새 결과의 태스크가 맡지 않았으면 이어받는다.
+        let declined = (split?.excluded ?? []).filter { $0.reason == StorySplit.declined }
+        if !declined.isEmpty {
+            let free = Set(uncovered(by:own.flatMap(\.cited) + (made.requests ?? []).flatMap(\.lines),asked:own.flatMap { $0.amendments ?? [] })), kept = declined.filter { free.contains($0.quote) }
+            made.excluded = made.excluded.filter { row in !kept.contains { $0.quote == row.quote } } + kept
+        }
+        split = made
         history.append("태스크 나누기 · 새 태스크 \(added)개" + (changed > 0 ? ", 맡은 내용이 달라진 태스크 \(changed)개" : ""))
         // 버린 구절의 줄을 다른 구절이나 보완으로 모두 채웠으면 알릴 것이 없다.
         if result.droppedQuotes > 0 && !gaps(in:items).lost.isEmpty { history.append("태스크 나누기 · 원문과 일치하지 않는 구절 \(result.droppedQuotes)개를 제외했습니다.") }
@@ -550,6 +560,17 @@ extension Story {
             let lines = unhandled(request.lines,by:f,in:items); return lines.isEmpty ? nil : .init(task:request.task,lines:lines)
         }
     }
+    /// 줄을 태스크에 추가하지 않기로 한다. 다른 태스크가 맡지 않은 줄은 다시 알리지 않도록 이유와 함께 제외한다.
+    mutating func decline(_ lines:[String],by task:UUID,in items:[Feature]) {
+        split?.withdraw(lines,from:task)
+        let held = Set((requests(in:items) + requests(in:items,approved:false)).flatMap(\.lines)), free = Set(unassigned(in:items)).subtracting(held)
+        split?.excluded += lines.unique.filter(free.contains).map { .init(quote:$0,reason:StorySplit.declined) }
+    }
+    /// 빠진 내용을 배정하면 이미 만든 설계를 지우게 되는 태스크의 안내. 설계까지 했다가 요구사항 단계로 돌아온 태스크에 새 요구사항을 더하면 다시 설계해야 한다.
+    func redesignNotice(in items:[Feature]) -> String? {
+        let own = items.filter { f in whole(f) && f.step == 0 && ((f.designLevel ?? 0) > 0 || f.edits?.isEmpty == false || f.architectureData != nil) }
+        return own.isEmpty ? nil : "\(own.names) 태스크에 새 요구사항이 더해지면 이미 만든 설계를 지우고 다시 설계합니다."
+    }
     /// 승인한 뒤에 받은 변경을 검토하지 않고 요구사항 단계로 돌아와서, 맡기로 한 줄을 더하지 못하는 태스크인지. 더할 줄이 남아 있을 때만 true이다.
     func stuck(_ f:Feature,in items:[Feature]) -> Bool { f.step == 0 && f.adding == nil && f.proposal != nil && requests(in:items,approved:false).contains { $0.task == f.workID } }
     /// 스토리 화면에서 알릴 원문. lost는 맡은 태스크가 없는 줄과 요구사항을 승인하지 않은 태스크에 더하지 못한 줄이고, requests는 요구사항을 승인한 태스크에 추가할 줄이다.
@@ -576,6 +597,7 @@ extension Story {
         // 맡은 내용이 그대로인 태스크는 merge가 다시 분석하지 않고 구절도 바꾸지 않으므로, 결과의 구절 대신 지금 맡은 구절과 분석의 근거를 센다.
         let same = assigning ? [] : Set(own.filter { f in open(f,running) && pieces.contains { $0.folder == f.sourceFolder && letters.same($0.quotes,f.part?.quotes ?? []) } }.map(\.sourceFolder))
         func stays(_ f:Feature) -> Bool { assigning || !open(f,running) || same.contains(f.sourceFolder) }
+        let requests = (draft.split.requests ?? []) + requests(in:items) + (assigning ? self.requests(in:items,approved:false) : []), excluded = draft.split.excluded + (split?.excluded ?? []).filter { assigning || $0.reason == StorySplit.declined }
         let quotes = own.filter(stays).flatMap(\.cited) + pieces.filter { !same.contains($0.folder) }.flatMap(\.quotes) + requests.flatMap(\.lines)
         // 다시 분석할 태스크에서는 더하는 중인 줄의 요청을 merge가 지운다.
         return uncovered(by:quotes,excluded:excluded.map(\.quote),asked:own.flatMap { f in (f.amendments ?? []).dropLast(f.adding == nil || stays(f) ? 0 : 1) }).unique
@@ -812,11 +834,23 @@ extension Feature {
         let source = spec.precomposedStringWithCanonicalMapping, base = part.quotes.isEmpty ? cited.filter { source.range(of:$0.precomposedStringWithCanonicalMapping,options:.literal) != nil } : part.quotes
         self.part?.quotes = (base + lines).unique
     }
+    /// 마지막 추가 요청에 적힌 원문의 줄
+    var askedLines: [String] {
+        let asked = Set((amendments?.last.map { Passages($0).texts } ?? []).map(Folded.unmarked)), source = Passages(spec)
+        return source.texts.indices.filter { source.counts[$0] && asked.contains(Folded.unmarked(source.texts[$0])) }.map { source.texts[$0] }.unique
+    }
+    /// 더한 줄 가운데 used의 근거에 없는 줄을 남긴다. 앞에서 남긴 줄도 이번에 근거가 되었으면 지운다. 기존 스토리에는 남기지 않는다.
+    mutating func noteUnused(_ lines:[String],used:[Requirement]) {
+        guard part != nil else { return }
+        let source = Passages(spec), covered = Set(source.covered(by:used.flatMap(\.references).flatMap { Passages($0).texts }).map { Folded.unmarked(source.texts[$0]) })
+        let left = ((unusedLines ?? []) + lines).unique.filter { !covered.contains(Folded.unmarked($0)) }; unusedLines = left.isEmpty ? nil : left
+    }
     /// 마지막 추가 요청을 취소한다.
     mutating func dropRequest() { _ = amendments?.popLast(); adding = nil }
     /// 전체를 다시 분석하기 전에, 더하던 줄을 맡은 원문으로 옮기고 요청과 제안을 지운다.
     mutating func absorbRequest() { guard let adding else { return }; keep(adding); dropRequest(); proposal = nil }
     /// 기존 요구사항에서 변경할 내용이 없는 요청을 지운다. 요청에 적은 원문의 줄은 이미 구현한 내용이므로 맡은 원문에 더한다. 그러지 않으면 맡은 태스크가 없는 줄로 계속 나온다.
+    mutating func closeRequest() { let lines = askedLines; keep(lines); noteUnused(lines,used:[]); dropRequest() }
     /// 추가한 요청의 분석을 받아들인다. 빠져 있던 원문에서 새 요구사항만 나왔으면 사용자가 정한 내용이 바뀌지 않으므로 바로 더하고, 아니면 제안으로 남긴다.
     mutating func acceptRequest(_ answer:String) throws {
         try acceptAmendment(answer)
@@ -828,6 +862,8 @@ extension Feature {
         let first = rows.count, held = Set(pendingHolds.map(\.question)), resolved = (proposal.resolved ?? []).filter { held.contains($0.question) }
         let changed = rows.indices.filter { proposal.modified[requirementID(at:$0)] != nil && spunOff?.contains(requirementID(at:$0)) != true }
         if !changed.isEmpty { snapshot("요구사항 변경 전") }
+        // 아래의 cited는 근거를 찾지 못하면 모든 줄을 넣으므로, 에이전트가 적은 근거로 판단한다.
+        noteUnused(lines,used:proposal.added + changed.map { proposal.modified[requirementID(at:$0)]! })
         keep(lines); dropRequest(); let source = fullSpec
         // 요청에는 떨어져 있던 줄을 이어 적으므로, 여러 줄에 걸친 근거는 요청을 지운 뒤에 원문에서 찾을 수 있게 줄로 나눈다.
         func cited(_ r:Requirement) -> Requirement {
@@ -1446,6 +1482,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
     /// 빠져 있던 원문을 더해도 바뀌면 안 되는 값. 기존 요구사항과 질문은 값 전체를 비교한다.
     static func kept(_ f:Feature,_ rows:Int = 2,_ questions:Int = 2) throws -> [String] {
         let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys; func text<T:Encodable>(_ value:T) throws -> String { String(decoding:try encoder.encode(value),as:UTF8.self) }
+        var rest = f; rest.drafted = nil; rest.decisions = nil; rest.answers = nil; rest.deferred = nil; rest.amendments = nil; rest.adding = nil; rest.addedIDs = nil; rest.unusedLines = nil; rest.proposal = nil; rest.history = []; rest.testFiles = nil; rest.part?.quotes = []; rest.part?.provides = nil; rest.part?.needs = nil
         return try [text(rest),text(Array((f.drafted ?? []).prefix(rows))),text(Array((f.decisions ?? []).prefix(questions)))] + (f.answers ?? [:]).sorted { $0.key < $1.key }.map { $0.key + $0.value } + (f.deferred ?? []).sorted()
     }
     static func added(_ rows:[(String,String,[(String,[String])])],modified:String = "",resolved:String = "") -> String {
@@ -1591,12 +1628,15 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         precondition(w.index == 0 && w.selected == 0 && w.modal == "요구사항 추가" && w.note == text && w.showsWork && w.items[0].amendments == nil)
         var sent = approved; sent[id].amendments = [text]; precondition(s.gaps(in:sent).requests.isEmpty && s.gaps(in:sent).lost == [confirm]); sent[id].dropRequest(); precondition(s.gaps(in:sent).requests == [request])
         for jobs in [[id],[]] { let w = live(jobs.isEmpty ? items : approved,[s],open:s.id,jobs:jobs,locked:false); w.requestLines(request); precondition(w.modal.isEmpty && w.openStory == s.id) }
+        // 추가하지 않기로 하면 요청을 지운다. 다른 태스크도 맡지 않은 줄은 이유와 함께 제외해서 다시 알리지 않는다.
         for (locked,left) in [(true,1),(false,0)] {
+            let w = live(approved,[s],open:s.id,locked:locked); w.declineLines(request,of:s.id); let gaps = w.stories[0].gaps(in:approved); precondition(gaps.requests.count == left && gaps.lost == [confirm] && w.stories[0].split?.excluded.filter { $0.reason == StorySplit.declined }.map(\.quote) == (locked ? [] : [nightly,owner]) && (w.stories[0].split?.requests == nil) != locked)
             if !locked { precondition(w.stories[0].history.last == "빠진 내용 배정 · ‘backend’ 태스크에 원문 2줄을 추가하지 않기로 했습니다.") }
         }
         // 승인하기 전의 변경 검토를 취소하면 그 태스크에 더하지 않기로 한 것이므로, 다른 태스크가 맡은 줄은 다시 알리지 않는다.
         made = assign(items,draft([(back,[nightly,owner]),(front,[nightly])]),s); made.items[id].proposal = Amendment(added:[],decisions:[],modified:[:])
         let review = live(made.items,[made.story],open:s.id,locked:false); review.reviewAddition(0); precondition(review.modal == "요구사항 변경 검토" && review.index == 0 && review.selected == 0 && review.f.unreviewed && !review.canAdvance(0)); review.cancelAmendment()
+        precondition(review.modal.isEmpty && review.items[0].proposal == nil && review.items[0].adding == nil && review.stories[0].gaps(in:review.items).lost == [confirm] && review.stories[0].split?.excluded.last == .init(quote:owner,reason:StorySplit.declined) && review.stories[0].split?.excluded.contains { $0.quote == nightly } == false)
         // 에이전트가 없으면 더하지 못한 이유를 남기고 줄을 다시 알린다. 분석을 시작하기 전에 앱이 종료되었으면 다시 실행할 때 시작한다.
         made = assign(items,draft([(back,[nightly])]),{ var t = s; t.split?.requests = nil; return t }()); let resumed = live(made.items,[made.story],locked:false); resumed.resumeAgent(0)
         precondition(resumed.items[0].adding == nil && resumed.items[0].amendmentError == "빠진 내용을 더하지 못했습니다. 단계별 설정에서 요구사항 담당 에이전트를 선택해 주세요." && resumed.stories[0].gaps(in:resumed.items).lost.contains(nightly)); let restored = try kept(resumed.items[0]), original = try kept(items[0]); precondition(Array(restored.dropFirst()) == Array(original.dropFirst()))
@@ -1666,6 +1706,44 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
             var t = s, list = [Feature](); _ = t.merge(draft([(back,long)]),into:&list,running:[]); list[0].lastStage = 0; let result = draft([(back,quotes)]); var start = [UUID]()
         }
         print("원문 \(s.spec.count)자와 구절 2,600개의 비교: 묶음 \(times[0]), 문장부호 \(times[1]), 일부 \(times[2])")
+    }
+
+    @MainActor static func checkUnused() throws {
+        // 근거가 되지 않은 줄을 남긴다. 근거를 찾지 못해 모든 줄을 넣은 항목은 반영한 것으로 세지 않는다. 승인을 막지 않는다.
+        var s = story(), items = [Feature](); s.spec = spec + "\n[추가] 메모"; let id = try decided(&s,&items); var base = items[id]; base.amendments = ["로그를 남깁니다."]; base.take([nightly,owner])
+        for (rows,left) in [([("집계",nightly,[])],[owner]),([("집계",nightly + "\n" + owner,[])],nil),([],[nightly,owner]),([("로그","로그를 남깁니다.",[])],[nightly,owner]),([("머리","[추가 요구사항]",[])],[nightly,owner])] as [([(String,String,[(String,[String])])],[String]?)] {
+            var f = base; try f.acceptRequest(added(rows)); precondition(f.unusedLines == left && f.part?.quotes == [api,nightly,owner] && f.blocker == nil && !f.amends,"\(rows) \(f.unusedLines ?? [])")
+            let saved = try JSONDecoder().decode(Feature.self,from:JSONEncoder().encode(f)); precondition(saved.unusedLines == left)
+        }
+        let change = #"{"fr":"FR-01-01","name":"바꾼 접수","detail":"내용","references":["\#(owner)"],"cases":[{"setup":"a","action":"b","check":"c"}]}"#
+        var f = base; try f.acceptRequest(added([],modified:change)); precondition(f.unusedLines == nil); _ = f.applyAmendment(number:9); precondition(f.unusedLines == [nightly])
+        // 나중에 근거가 되면 지우고, 전체를 다시 분석해도 지운다.
+        var later = f; later.take([confirm]); try later.acceptRequest(added([("집계",nightly,[])])); precondition(later.unusedLines == [confirm])
+        try f.acceptAnalysis(#"{"summary":"요약","requirements":[{"name":"분석","detail":"내용","references":["\#(api)"],"cases":[{"setup":"a","action":"b","check":"c"}]}],"nonfunctional":[],"decisions":[]}"#); precondition(f.unusedLines == nil)
+        // 승인한 뒤의 요구사항 추가도 적용할 때와 닫을 때 모두 같다. 원문에 없는 글은 세지 않고, 기존 스토리에는 남기지 않는다.
+        for (text,left) in [(added([("집계",nightly,[])]),[owner]),(added([]),[nightly,owner]),(added([],modified:change),[nightly])] {
+            for plain in [false,true] {
+                var f = items[id]; f.step = 1; f.amendments = ["추가합니다.\n\(nightly)\n\(owner)"]; if plain { f.part = nil }
+                try f.acceptRequest(text); precondition(f.unusedLines == nil && f.proposal != nil); _ = f.applyAmendment(number:9); precondition(f.unusedLines == (plain ? nil : left),"\(f.unusedLines ?? [])")
+            }
+        }
+
+        // 추가하지 않기로 한 줄은 다시 나누거나 배정해도 다시 묻지 않는다. 새 결과의 태스크가 맡으면 이어받지 않는다.
+        s = story(); items = []; _ = s.merge(try s.readSplit(answer([row(back,[api]),row(front,[confirm])]),folders:folders,items:[]),into:&items,running:[]); items[0].step = 1; let own = items[0].workID!, other = items[1].workID!
+        s.split?.request([confirm,nightly,owner],to:own); s.split?.request([owner],to:other); s.decline([confirm,nightly,owner],by:own,in:items); let kept = StorySplit.Excluded(quote:nightly,reason:StorySplit.declined)
+        precondition(s.split?.excluded == [kept] && s.split?.requests == [.init(task:other,lines:[owner])] && s.gaps(in:items).lost == [owner])   // confirm은 다른 태스크가 맡았고 owner는 다른 태스크가 맡기로 했다.
+        for (quotes,excluded,expected) in [([confirm],[],[kept]),([confirm],[nightly],[kept]),([confirm,nightly],[],[])] as [([String],[String],[StorySplit.Excluded])] {
+            var t = s, list = items; t.split?.excluded.append(.init(quote:api,reason:"예전 이유")); let result = try t.readSplit(answer([row(front,quotes)],excluded:excluded.map { ["quote":$0,"reason":"일정"] }),folders:folders,items:list)
+            precondition(t.missing(result,in:list,running:[]) == [owner]); _ = t.merge(result,into:&list,running:[]); precondition(t.split?.excluded == expected && !t.gaps(in:list).lost.contains(nightly))
+        }
+        var assigning = s; assigning.assigning = true; precondition(!assigning.missing(draft([]),in:items,running:[]).contains(nightly))
+
+        // 배정하면 설계를 지우는 태스크만 미리 알린다.
+        precondition(s.redesignNotice(in:items) == nil); items[1].designLevel = 1; precondition(s.redesignNotice(in:items) == "‘frontend’ 태스크에 새 요구사항이 더해지면 이미 만든 설계를 지우고 다시 설계합니다."); items[1].step = 1; precondition(s.redesignNotice(in:items) == nil)
+        // 승인하면 더하지 못한 이유를 지우고, 승인한 뒤에 생긴 오류는 남긴다.
+        f = base; f.dropRequest(); f.amendmentError = "빠진 내용을 더하지 못했습니다. 오류"; f.advance(); precondition(f.step == 1 && f.amendmentError == nil); f.designLevel = 1; f.amendmentError = "요구사항 추가를 취소했습니다. 오류"; f.edits = [:]; f.step = 2; precondition(f.amendmentError != nil)
+        // 저장이 잠겨 있으면 이유를 알린다.
+        for locked in [true,false] { let w = live(items,[s],locked:locked); precondition(w.assignBlock(s) == (locked ? "저장되지 않는 상태여서 빠진 내용을 배정할 수 없습니다." : nil) && w.requestBlock(items[0]) == (locked ? "저장되지 않는 상태여서 요구사항을 추가하거나 추가하지 않기로 정할 수 없습니다." : w.amendBlock(items[0]))) }
     }
 
     @MainActor static func checkEditor() throws {

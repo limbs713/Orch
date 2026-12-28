@@ -44,6 +44,8 @@ struct Feature: Codable {
     var adding: [String]?
     /// 요구사항을 승인하기 전에, 빠져 있던 원문에서 더한 요구사항의 번호. 승인하면 지운다.
     var addedIDs: Set<String>?
+    /// 맡은 원문에 더했지만 새 요구사항이나 고친 요구사항의 근거가 되지 않은 줄. 전체를 다시 분석하면 지운다.
+    var unusedLines: [String]?
     var edits: [Int:Plan]?
     var drafted: [Requirement]?
     var analysisSummary: String?
@@ -155,6 +157,7 @@ struct Feature: Codable {
         guard current == step else { return }
         history.append("\(roles[step]) · \(stages[step]) \(step >= 3 ? "완료" : waiting || manual ? "직접 승인" : "자동 승인")")
         if nextStep > step + 1 { history.append("\(stages[5]) · 모든 요구사항에 API가 없어 건너뛰었습니다.") }
+        if step == 0 { amendmentError = nil }   // 승인하기 전에 더하지 못한 이유는 승인한 뒤에 필요 없다.
         if step == 3 { revisions[3] = nil }   // 반영한 수정 요청을 다음에 구현할 때 다시 전달하지 않는다.
         step = nextStep
     }
@@ -366,6 +369,7 @@ extension Feature {
         technical = cited(result.technicalConstraints); outOfScope = cited(result.outOfScope)
         let prompts = Set(result.decisions.map(\.question))
         answers = answers?.filter { prompts.contains($0.key) }
+        edits = nil; proposal = nil; addedIDs = nil; unusedLines = nil; amendmentError = nil   // 전체를 다시 분석했으면 앞의 요청을 더하지 못했다는 안내는 필요 없다.
         history.append("Analyst · 기능 요구사항 \(result.requirements.count)건과 사용자 시나리오 \(scenarioCount)건 분석 완료")
     }
     var shortTitle: String { title }
@@ -532,6 +536,7 @@ extension Feature {
         let skipped = rows.indices.filter { proposal.modified[requirementID(at:$0)] != nil && spunOff?.contains(requirementID(at:$0)) == true }
         let changed = rows.indices.filter { proposal.modified[requirementID(at:$0)] != nil && spunOff?.contains(requirementID(at:$0)) != true }
         for i in skipped { history.append("\(requirementID(at:i))는 별도 \(unit)로 분리되어 수정을 반영하지 않았습니다.") }
+        noteUnused(askedLines,used:proposal.added + changed.map { proposal.modified[requirementID(at:$0)]! })
         drafted = rows
         let ids = changed.map { requirementID(at:$0) }.joined(separator:", ")
         let reopened = step >= 1 && changed.contains(where:active.contains)

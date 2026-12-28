@@ -73,6 +73,7 @@ extension Workspace {
     /// 태스크를 다시 나눌 수 없는 이유. nil이면 startSplit으로 시작할 수 있다.
     func resplitBlock(_ story:Story) -> String? { story.resplitBlock(in:items,running:runningIDs,analyzing:analyzing(story.project)) }
     /// 빠진 내용을 배정할 수 없는 이유
+    func assignBlock(_ story:Story) -> String? { locked ? "저장되지 않는 상태여서 빠진 내용을 배정할 수 없습니다." : story.resplitBlock(in:items,running:runningIDs,analyzing:analyzing(story.project),then:"빠진 내용을 배정할") }
     /// 맡은 태스크가 없는 줄만 배정한다. 잃는 것이 없으므로 확인하지 않고 바로 시작한다. 시작할 수 없으면 false를 돌려준다.
     @discardableResult func assign(_ id:UUID) -> Bool {
         guard !locked, let story = stories[id], assignBlock(story) == nil else { return false }
@@ -253,12 +254,17 @@ extension Workspace {
         guard amendBlock(peer) == nil, let i = items.firstIndex(where:{ $0.workID == peer.workID }) else { return }
         focus(i); selected = 0; show("요구사항 추가"); note = text
     }
+    /// 승인한 태스크에 추가할 줄의 버튼을 막은 이유. 잠겨 있으면 추가하지 않기로 정할 수도 없다.
+    func requestBlock(_ f:Feature) -> String? { locked ? "저장되지 않는 상태여서 요구사항을 추가하거나 추가하지 않기로 정할 수 없습니다." : amendBlock(f) }
+    /// 승인한 태스크에 추가하지 않기로 한다. 다른 태스크도 맡지 않은 줄은 이유와 함께 제외한다.
     func declineLines(_ request:StorySplit.Request,of id:UUID) {
         guard !locked, stories[id] != nil else { return }
+        stories[id]?.decline(request.lines,by:request.task,in:items)
         stories[id]?.history.append("빠진 내용 배정 · ‘\(items.first { $0.workID == request.task }?.title ?? "삭제된 태스크")’ 태스크에 원문 \(request.lines.count)줄을 추가하지 않기로 했습니다."); save()
     }
     /// "요구사항 변경 검토"를 취소한다. 빠져 있던 원문을 더하던 중이었으면 그 태스크에 더하지 않기로 한 것이므로 다시 더하지 않게 한다.
     func cancelAmendment() {
+        let adding = f.adding; items[index].proposal = nil; items[index].dropRequest()
     }
     /// 빠져 있던 원문을 더하려면 기존 요구사항을 바꿔야 하는 태스크의 검토 창을 연다.
     func reviewAddition(_ i:Int) { focus(i); selected = 0; show("요구사항 변경 검토") }
@@ -444,6 +450,7 @@ extension Workspace {
                             let block = assignBlock(story)
                             HStack(spacing:12) {
                                 Button("빠진 내용 배정") { assign(story.id) }.buttonStyle(OrchButton(.primary,small:true)).disabled(locked || block != nil).fixedSize()
+                                Text(block ?? ["전체를 다시 나누지 않고 이 내용만 맡을 태스크를 정합니다.",story.redesignNotice(in:items)].compactMap { $0 }.joined(separator:"\n")).foregroundStyle(.secondary).lineSpacing(3).fixedSize(horizontal:false,vertical:true)
                             }
                         }
                     }
@@ -451,6 +458,7 @@ extension Workspace {
             }
             ForEach(gaps.requests,id:\.task) { request in
                 if let peer = items.first(where:{ $0.workID == request.task }) {
+                    let block = requestBlock(peer)
                     gapNotice("‘\(peer.title)’ 태스크에 추가할 원문 \(request.lines.count)줄이 있습니다.",request.lines) {
                         Text(block ?? "요구사항을 이미 승인한 태스크여서 저절로 바꾸지 않았습니다. 내용을 확인하고 추가해 주세요.").foregroundStyle(.secondary).lineSpacing(3).fixedSize(horizontal:false,vertical:true)
                         HStack(spacing:8) {
@@ -628,6 +636,10 @@ extension Workspace {
                 }.padding(12).background(mist,in:RoundedRectangle(cornerRadius:9))
             }
             if let lines = part?.quotes, !lines.isEmpty { DisclosureGroup("맡은 원문 \(lines.count)곳") { quotes(lines,purple) }.disclosureGroupStyle(OrchDisclosure()) }
+            if let lines = f.unusedLines {
+                DisclosureGroup { quotes([lines.joined(separator:"\n")],purple) } label: { Text(verbatim:"요구사항을 새로 만들지 않은 원문 \(lines.count)줄: \(lines[0])").lineLimit(2).multilineTextAlignment(.leading) }
+                    .disclosureGroupStyle(OrchDisclosure()).help("맡은 원문에는 더했지만 새 요구사항이나 고친 요구사항의 근거에 없는 줄입니다. 필요한 내용이 빠지지 않았는지 확인해 주세요.")
+            }
             if !made.isEmpty { apis("만드는 API",made) }
             if !used.isEmpty { apis("사용하는 API",used) }
             if f.held && !working {

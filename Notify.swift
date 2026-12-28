@@ -122,6 +122,7 @@ struct NoticeStory: Equatable {
         if done && !old.done { add(.done,step,"\(unit)를 완료했습니다","모든 단계를 마치고 완료로 옮겼습니다.") }
         else if next == .run && old.next != .run && step == old.step { add(.progress,step,"\(stages[step]) 파일을 만들었습니다","테스트를 실행할 수 있습니다.") }
         // 다시 요청하기 전까지 값이 남아 있으므로 할 일로 세지 않는다.
+        if let amendment, old.amendment == nil { add(.problem,0,amendment.hasPrefix("빠진 내용을") ? "빠진 내용을 더하지 못했습니다" : "추가한 요구사항을 분석하지 못했습니다","\(stages[0]) · " + brief(amendment),request:"amendment") }
         return list
     }
 }
@@ -545,6 +546,8 @@ func noticeCheck() throws {
     assert(change([built],[edited(built) { $0.amendmentError = "요구사항 추가를 취소했습니다. 작업을 중단했습니다." }]).post.isEmpty)
 
     // 순서가 바뀌거나 같은 식별자가 두 번 있어도 결과가 같다. 스토리를 보면 소식을, 삭제하면 할 일까지 지운다.
+    // 승인하기 전에 빠진 내용을 더하던 작업이면 제목이 다르다.
+    assert(change([built],[edited(built) { $0.amendmentError = "빠진 내용을 더하지 못했습니다. 시간 초과" }]).post.map(\.title) == ["빠진 내용을 더하지 못했습니다"] && made.post[0].title == "추가한 요구사항을 분석하지 못했습니다")
     let other = edited(failed) { $0.workID = UUID() }, second = other.workID!, news = ["\(id).done","\(id).problem.amendment","\(id).progress"]
     assert(change([ready,other],[other,ready]) == ([],[]) && change([ready,ready],[ready,ready]) == ([],[]) && change([ready,testing],[ready,testing],on:all) == ([],[]))
     assert(change([ready,other],[other]) == ([],(news + [approval]).sorted()) && change([ready,other],[ready,other],viewing:id) == ([],news))
