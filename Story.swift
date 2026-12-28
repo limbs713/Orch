@@ -426,7 +426,10 @@ extension Story {
                     items[i].snapshot("\(stages[0]) 수정 전")   // 새 분석을 받을 때 쓰는 이름과 같아서 같은 내용이 두 번 남지 않는다.
                     items[i].history.append("태스크 다시 나누기 · 맡은 내용이 달라져서 다시 분석합니다.")
                     if items[i].adding != nil { items[i].dropRequest(); items[i].proposal = nil }   // 전체를 다시 분석하므로 더한 줄만 분석한 제안은 쓰지 않는다.
+                    items[i].part?.quotes = piece.quotes; start.append(own); changed += 1
                 } else if items[i].lastStage == nil && items[i].requirements.isEmpty { start.append(own) }   // 태스크를 만든 뒤 분석을 시작하지 못했다.
+                // 내용이 같으면 분석에 쓴 구절을 남긴다. 제목의 글자만 더한 짧은 구절로 바꾸면 그 글자가 든 다른 줄까지, 분석하지 않았는데도 맡은 것이 된다.
+                items[i].part?.reason = piece.reason; items[i].part?.provides = piece.provides
                 targets.append((own,piece.uses))
             } else if let item = task(piece.folder,piece.title,number:items.count+1,reason:piece.reason,quotes:piece.quotes,provides:piece.provides), let own = item.workID {
                 items.append(item); start.append(own); added += 1; targets.append((own,piece.uses))
@@ -565,6 +568,10 @@ extension Story {
         let own = items.filter { $0.part?.story == id }, assigning = assigning == true
         let closed = assigning ? [] : Set(own.filter { whole($0) && !open($0,running) }.map(\.sourceFolder)), pieces = draft.pieces.filter { !closed.contains($0.folder) }
         lazy var letters = Letters(spec)
+        // 맡은 내용이 그대로인 태스크는 merge가 다시 분석하지 않고 구절도 바꾸지 않으므로, 결과의 구절 대신 지금 맡은 구절과 분석의 근거를 센다.
+        let same = assigning ? [] : Set(own.filter { f in open(f,running) && pieces.contains { $0.folder == f.sourceFolder && letters.same($0.quotes,f.part?.quotes ?? []) } }.map(\.sourceFolder))
+        func stays(_ f:Feature) -> Bool { assigning || !open(f,running) || same.contains(f.sourceFolder) }
+        let quotes = own.filter(stays).flatMap(\.cited) + pieces.filter { !same.contains($0.folder) }.flatMap(\.quotes) + requests.flatMap(\.lines)
         // 다시 분석할 태스크에서는 더하는 중인 줄의 요청을 merge가 지운다.
         return uncovered(by:quotes,excluded:excluded.map(\.quote),asked:own.flatMap { f in (f.amendments ?? []).dropLast(f.adding == nil || stays(f) ? 0 : 1) }).unique
     }
@@ -1597,6 +1604,17 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
             let found = try same(s,old,new); precondition(found == result,"\(old) \(new)")
         }
 
+        // 내용이 같으면 분석에 쓴 구절을 남긴다. 제목이나 번호를 뺀 짧은 구절로 바뀌어도 그 글자가 든 다른 줄은 분석하지 않았으므로 다시 묻고 화면에서 알린다.
+        s = story(); s.spec = "기록합니다.\n## 알림\n알림을 보냅니다.\n1. 배경\n- 배경 색을 바꿀 수 있어야 합니다."
+        for (old,new,lost) in [(["기록합니다.","1. 배경"],["기록합니다.","1. 배경","알림"],["알림을 보냅니다.","- 배경 색을 바꿀 수 있어야 합니다."]),(["기록합니다.","1. 배경","알림을 보냅니다."],["기록합니다.","배경","알림을 보냅니다."],["- 배경 색을 바꿀 수 있어야 합니다."])] {
+            var t = s, list = [Feature](); _ = t.merge(try split(old,t),into:&list,running:[]); list[0].lastStage = 0; list[0].drafted = [Requirement("기록","기록",references:["기록합니다."],Scenario("a","b","c"))]
+            list[0].decisions = [AnalysisDecision(question:"어디에?",choices:["가","나"],requirementIDs:["FR-01-01"])]; list[0].answers = ["어디에?":"가"]; let before = list[0], result = try split(new,t,list); precondition(t.missing(result,in:list,running:[]) == lost,"\(t.missing(result,in:list,running:[]))")
+            var kept = list, u = t; precondition(u.merge(result,into:&kept,running:[]).isEmpty && u.gaps(in:kept).lost == lost && kept[0].part == before.part && kept[0].drafted == before.drafted && kept[0].answers == before.answers && kept[0].versions == nil && kept[0].history == before.history)
+            // 보완에서 그 줄을 맡기면 내용이 달라졌으므로 구절을 바꾸고 다시 분석한다.
+            let more = try t.supplemented(result,with:#"{"tasks":[{"folder":"\#(back)","lines":[1]}]}"#,lines:lost,folders:folders,items:list); precondition(t.missing(more,in:list,running:[]) == Array(lost.dropFirst()))
+            precondition(t.merge(more,into:&list,running:[]) == [list[0].workID!] && list[0].part?.quotes == new + [lost[0]])
+        }
+
         // 요구사항으로 추가할 때 글머리 기호를 빼도 같은 줄이고, 줄의 일부만 적었으면 아니다. 변경할 내용이 없으면 원문의 줄을 맡는다.
         s = story(); s.spec = "- 조회합니다.\n- 저장합니다.\n* 삭제합니다."; var items = [Feature](); _ = s.merge(try split(["조회합니다."],s),into:&items,running:[]); items[0].step = 1; items[0].drafted = [Requirement("조회","조회",references:["조회합니다."],Scenario("a","b","c"))]
         let own = items[0].workID!, lines = ["- 저장합니다.","* 삭제합니다."]; s.split?.request(lines,to:own)
@@ -1638,6 +1656,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
     @MainActor static func checkEditor() throws {
         // 편집 창을 연 동안 요구사항이 바뀌면 저장하지 않는다. 빠져 있던 원문을 더했을 때, 전체를 다시 분석했을 때, 다른 곳에서 고쳤을 때 모두 같다.
         var s = story(), items = [Feature](); let id = try decided(&s,&items), opened = items[id].drafted, edited = [opened![1]]; items[id].take([nightly])
+        let analysis = #"{"summary":"요약","requirements":[{"name":"새 분석","detail":"내용","references":["\#(api)"],"cases":[{"setup":"a","action":"b","check":"c"}]}],"nonfunctional":[],"decisions":[]}"#, notice = "창을 연 동안 요구사항이 바뀌어 지금 고친 내용은 저장할 수 없습니다. 창을 닫았다가 다시 열어 주세요."
         var plain = Feature.samples[2]; plain.workID = UUID(); let last = Requirement(opened![1].name,opened![1].detail,references:opened![1].references,Scenario("a","b","다른 확인"))
         for change in [{ try $0.acceptRequest(added([("집계",nightly,[])])) },{ $0.dropRequest(); try $0.acceptAnalysis(analysis) },{ $0.saveDraft([opened![0]]) },{ $0.saveDraft([opened![0],last]) }] as [(inout Feature) throws -> Void] {
             let w = live(items,[s]); w.show("요구사항 작성"); precondition(w.f.draftBlock(since:opened) == nil); try change(&w.items[0]); let now = w.items[0].drafted, history = w.items[0].history

@@ -685,6 +685,7 @@ struct Workspace: View {
         guard runningBlock == nil, f.draftBlock(since:opened) == nil else { return }
         save(); syncDocuments(index); tab = 1; modal = ""
     }
+    /// 창을 연 동안 작업이 시작되어 고친 내용을 적용할 수 없는 이유. 적용해도 작업의 결과가 덮어쓰거나 요청이 전달되지 않는다.
     var runningBlock: String? {
         tasks[f.workID] != nil || jobs[f.workID] != nil ? "이 \(f.unit)의 작업이 실행 중입니다. 작업이 끝난 뒤에 적용할 수 있습니다." : nil
     }
