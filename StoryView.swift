@@ -81,17 +81,41 @@ extension Workspace {
     /// 함께 지울 항목의 위치. 실행 중인 것이 있어 지울 수 없으면 nil이다. 버튼을 막을 때도 쓴다.
     func removable(_ rows:Set<Int> = [],story:UUID? = nil) -> Set<Int>? { items.removal(rows,story:story,running:runningIDs) }
     /// 태스크나 기존 스토리를 지운다. story를 넘기면 그 스토리와 태스크를 모두 지운다. 확인 창을 연 뒤에 시작한 작업이 있을 수 있으므로 여기에서 다시 확인하고, 지울 수 없으면 아무것도 바꾸지 않는다.
+    /// Git 작업 폴더와 브랜치도 함께 지운다. 확인 창에서 알렸으므로 커밋하지 않은 변경이 있어도 지운다.
     @discardableResult func remove(_ rows:Set<Int> = [],story:UUID? = nil) -> Bool {
         guard let rows = removable(rows,story:story) else { return false }
         let closed = story != nil && openStory == story, gone = closed || rows.contains(index), board = showAgents
         // 보고 있던 태스크를 지우면 그 스토리의 화면을 열고, 열려 있던 스토리를 지우면 그 스토리의 자리에서 가장 가까운 항목을 연다.
         let next = nearest(closed ? rows.min() ?? index : index,removing:rows,of:items.count), parent = showsWork ? f.part?.story : openStory
         if let id = session, id == story || rows.contains(where:{ items[$0].workID == id }) { session = nil }
+        let unsplit = stories.filter { $0.unsplit(in:items) }.map(\.id), removed = rows.sorted().map { items[$0] }
         items = items.indices.filter { !rows.contains($0) }.map { items[$0] }; stories.removeAll { $0.id == story }
         // 나눈 결과가 저장되지 않은 스토리도 태스크를 모두 지웠을 때 저절로 다시 나누지 않게 한다.
         for i in stories.indices where stories[i].unsplit(in:items) && !unsplit.contains(stories[i].id) { stories[i].split = StorySplit(summary:"",skipped:[],excluded:[]) }
         hovered = nil; renaming = nil
         if gone { focus(next,story:parent.flatMap { stories[$0]?.id }); showAgents = board } else { index = next }
+        discard(removed,saved:saved); return true
+    }
+    /// 지운 항목의 Git 작업 폴더와 브랜치를 메인 스레드 밖에서 하나씩 지운다. 지운 결과를 저장하지 못했으면 다시 실행했을 때 항목이 돌아오므로 남긴다. 남긴 것이 있으면 이유와 위치를 알린다.
+    private func discard(_ gone:[Feature],saved:Bool) {
+        // 기다리는 동안 프로젝트의 설정이 바뀔 수 있으므로 저장소는 먼저 구한다.
+        let gone = gone.compactMap { f in f.workID.flatMap { id in f.workPath.map { (id:id,path:$0,title:f.title,source:f.sourceFolder ?? f.config.path) } } }
+        guard !gone.isEmpty else { return }
+        cleaning = Task { @MainActor [before = cleaning] in
+            await before?.value   // 같은 저장소에서 Git을 동시에 실행하면 잠금 때문에 실패할 수 있다.
+            for f in gone {
+                // 지우기 전에 시작한 확인이 이 폴더를 읽고 있을 수 있다. 지운 항목은 새로 확인하지 않는다.
+                while saved && (mergeRun.active || reviews.runs[f.id] != nil) { try? await Task.sleep(for:.milliseconds(200)) }
+                let place = "\n작업 폴더: \(f.path)\n브랜치: orch/\(f.id)", notice:String?
+                if !saved { notice = "삭제한 결과를 저장하지 못해서 작업 폴더와 브랜치를 지우지 않았습니다." + place }
+                else if let other = items.first(where:{ $0.workID == f.id || $0.workPath == f.path }) { notice = "‘\(other.title)’ \(other.unit)에서 사용하고 있어서 작업 폴더와 브랜치를 지우지 않았습니다." + place }
+                else {
+                    let sources = ProjectConfig.names.flatMap { ProjectConfig.load($0).folders.map(\.path) }
+                    notice = await Task.detached(priority:.utility) { Worktree.discard(f.id,saved:f.path,source:f.source,sources:sources) }.value
+                }
+                if let notice { leftovers.append("‘\(f.title)’: " + notice) }
+            }
+        }
     }
     /// 저장소의 태스크를 직접 추가하고 요구사항 분석을 시작한다. 화면은 옮기지 않는다. 추가할 수 없으면 false를 돌려준다.
     @discardableResult func addTask(_ folder:String,to id:UUID,note:String,needs:[UUID]) -> Bool {
@@ -178,6 +202,7 @@ extension Workspace {
 /// 확인 창에서 묻는 것. 기존 스토리와 태스크는 위치이고 나눈 스토리는 id이다.
 extension Workspace {
     /// 열려 있는 창이 없어서 화면의 내용이 저절로 바뀌어도 되는지. 자동 승인은 이때만 한다.
+    var undisturbed: Bool { modal.isEmpty && asking == nil && leftovers.isEmpty }
     func busyNotice(_ unit:String) -> String { "이 \(unit)의 작업이 실행 중이어서 삭제할 수 없습니다." }
     /// 확인 창의 내용. 창을 연 뒤에 작업이 시작되어 할 수 없게 되면 그 이유를 보여 준다. 기존 스토리의 문구는 바꾸지 않는다.
     var question: (title:String,message:String,confirm:String,role:OrchButton.Kind)? {

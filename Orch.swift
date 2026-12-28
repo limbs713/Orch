@@ -328,6 +328,8 @@ struct Workspace: View {
     @State var pair = 0
     @State var hovered: AnyHashable?   // 사이드바의 줄. 태스크와 기존 스토리는 위치, 나눈 스토리는 id이다.
     @State var asking: Asking?   // 확인 창에서 묻고 있는 것
+    @State var cleaning: Task<Void,Never>?   // 삭제한 항목의 작업 폴더와 브랜치를 지우는 작업. 여러 번 삭제하면 차례로 이어진다.
+    @State var leftovers = [String]()   // 삭제한 항목의 작업 폴더나 브랜치 가운데 지우지 못한 것의 안내
     @State var renaming: AnyHashable?
     @State var mergeRun = MergeRun()
     @State var reviews = ReviewStore()
@@ -411,6 +413,9 @@ struct Workspace: View {
         }
         .orchConfirm(question?.title ?? "",isPresented:Binding(get:{ asking != nil },set:{ if !$0 { asking = nil } }),
             message:question?.message ?? "",confirm:question?.confirm ?? "확인",role:question?.role ?? .primary) { confirmed() }
+        // 안내가 길면 버튼이 창 밖으로 나가므로 한 번에 2개까지만 보여 주고, 확인하면 보여 준 것만 지워서 나머지를 이어서 보여 준다.
+        .orchConfirm("지우지 못한 작업 폴더나 브랜치가 있습니다",isPresented:Binding(get:{ asking == nil && !leftovers.isEmpty },set:{ [shown = min(leftovers.count,2)] in if !$0 { leftovers.removeFirst(min(shown,leftovers.count)) } }),
+            message:leftovers.prefix(2).joined(separator:"\n\n"),cancel:nil,keys:false)
         .modifier(VaultFolderWatch())
         .sheet(isPresented:Binding(get:{ !modal.isEmpty && modal != "프로젝트 설정" },set:{ if !$0 && modal != "프로젝트 설정" { modal = "" } })) {
             Group {

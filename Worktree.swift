@@ -556,6 +556,44 @@ enum Worktree {
               try git(root,["rev-parse","--show-prefix"]) == "\n",
               try git(root,["branch","--show-current"]) == "orch/\(id)\n" else { throw Problem("Orch에서 만든 작업 폴더와 브랜치를 확인해 주세요.") }
     }
+    /// 삭제한 태스크나 스토리의 작업 폴더와 브랜치를 지운다. 커밋하지 않은 변경과 커밋도 함께 사라진다. 모두 지웠으면 nil이고, 남긴 것이 있으면 이유와 위치이다.
+    /// 지우는 위치는 항상 home 아래의 <id>이고 저장된 경로(saved)는 비교에만 쓴다. sources는 모든 프로젝트에 연결된 소스 폴더이다. 사용자의 폴더나 브랜치일 수 있으면 지우지 않는다.
+    static func discard(_ id:UUID,saved:String,source:String,sources:[String] = []) -> String? {
+        let root = home.appendingPathComponent(id.uuidString), path = root.path, branch = "orch/\(id)", repo = URL(fileURLWithPath:source), origin = source.isEmpty ? "" : "\n저장소: " + source
+        var notes = [String](), broken = false
+        func type(_ path:String) -> FileAttributeType? { (try? fm.attributesOfItem(atPath:path))?[.type] as? FileAttributeType }   // 심볼릭 링크를 따라가지 않는다.
+        func kept(_ reason:String) -> String { reason + " 작업 폴더와 브랜치를 지우지 않았습니다.\n작업 폴더: \(saved)\n브랜치: \(branch)" + origin }
+        func detach() { if repository(source) != nil { _ = try? git(repo,["worktree","remove","--force",path]) } }
+        guard saved == path else { return kept("저장된 작업 폴더의 위치가 Orch에서 만든 위치와 달라서") }
+        if let kind = type(path) {
+            guard kind == .typeDirectory, let place = real(path), let base = real(home.path), place == base + "/" + id.uuidString else { return kept("작업 폴더의 실제 위치가 Orch에서 만든 위치와 달라서") }
+            guard !(sources + [source]).compactMap(real).contains(where:{ $0 == place || $0.hasPrefix(place + "/") }) else { return kept("작업 폴더를 프로젝트의 소스 폴더로 사용하고 있어서") }
+            try? reconnect(path,to:source)
+            guard !unplugged(path) else { return kept("작업 폴더의 저장소가 있는 디스크가 연결되어 있지 않아서") }
+            // 저장소를 지웠거나 새 위치를 몰라서 연결이 끊어졌으면 Git으로 지울 수 없으므로 폴더만 지운다. 권한 때문에 읽지 못하는 저장소는 없는 것으로 보지 않는다.
+            let file = path + "/.git"
+            if repository(path) == nil, let link = line(file), link.hasPrefix("gitdir: "), link.contains("/worktrees/") { broken = access(join(place,String(link.dropFirst(8))),F_OK) != 0 && [ENOENT,ENOTDIR].contains(errno) }
+            guard type(file) == .typeRegular, broken || repository(path) == repository(source) && owns(source,path) else { return kept("소스 저장소에 연결된 작업 폴더인지 확인하지 못해서") }
+            if !broken {
+                do { try validate(root) } catch { return kept("작업 폴더에서 다른 브랜치나 커밋을 사용하고 있어서") }
+                detach()
+                // 지우지 못한 파일이 있으면 Git은 연결을 지운 뒤에 실패하고, 잠긴 작업 폴더이면 아무것도 바꾸지 않는다.
+                guard !owns(source,path) else { return kept("작업 폴더가 잠겨 있거나 Git이 연결을 지우지 못해서") }
+            }
+            try? fm.removeItem(at:root)
+        }
+        // 폴더가 없어도 저장소에 연결이 남아 있으면 브랜치를 지울 수 없다.
+        if type(path) == nil { detach() } else { notes.append("작업 폴더의 일부 파일을 지우지 못했습니다.\n작업 폴더: " + path) }
+        // 소스 폴더에 .git이 없으면 Git은 상위 폴더의 다른 저장소를 찾는다.
+        guard repository(source) != nil else { return (notes + ["소스 저장소를 찾을 수 없어서 브랜치를 지우지 못했습니다.\n브랜치: " + branch + origin]).joined(separator:"\n") }
+        do {
+            // 브랜치가 없으면 비어 있고, 사용하는 폴더가 없으면 줄바꿈만 있다.
+            let used = try git(repo,["for-each-ref","--format=%(worktreepath)","refs/heads/" + branch])
+            else if used.isEmpty { if broken { notes.append("작업 폴더를 만든 저장소를 찾을 수 없어서 브랜치를 지우지 못했습니다. 예전 저장소에 남아 있을 수 있습니다.\n브랜치: " + branch) } }
+            else { notes.append("다른 폴더에서 사용하고 있어서 브랜치를 지우지 않았습니다.\n브랜치: \(branch)\n사용하는 폴더: " + used.trimmingCharacters(in:.newlines)) }
+        } catch { notes.append("브랜치를 지우지 못했습니다.\n브랜치: " + branch + origin) }
+        return notes.isEmpty ? nil : notes.joined(separator:"\n")
+    }
     private static func reflog(_ root:URL,_ ref:String) -> [(commit:String,action:String)] {
         ((try? git(root,["log","-g","--no-show-signature","--format=%H%x00%gs",ref,"--"],limit:20_000_000)) ?? "").split(separator:"\n").compactMap { line in
             let parts = line.split(separator:"\u{0}",maxSplits:1,omittingEmptySubsequences:false).map(String.init)
@@ -1654,6 +1692,116 @@ enum Worktree {
         do { _ = try Worktree.prepare(path:web.path,id:id); fatalError("다른 저장소의 worktree를 받았습니다") } catch {}
         do { _ = try Worktree.prepare(path:gone.path,id:id); fatalError("없는 폴더를 받았습니다") } catch { precondition(error.localizedDescription == "소스 폴더 ‘없음’을 찾을 수 없습니다. 프로젝트 설정에서 확인해 주세요.",error.localizedDescription) }
         print("Repository identity and folder changes passed")
+    }
+    /// 삭제한 태스크의 작업 폴더와 브랜치만 지우고, 사용자의 폴더나 브랜치일 수 있으면 파일과 커밋을 모두 남기는지 실제 Git으로 확인한다.
+    static func discarded() throws {
+        let fm = FileManager.default, place = Worktree.home.appendingPathComponent("discarded"), app = place.appendingPathComponent("app"), web = place.appendingPathComponent("web"), mine = place.appendingPathComponent("mine")
+        typealias Work = (id:UUID,root:URL,tip:String)
+        for root in [app,web] { try repository(root) }; try git(app,"worktree","add","-q","-b","mine",mine.path)
+        func home(_ id:UUID) -> URL { Worktree.home.appendingPathComponent(id.uuidString) }
+        func exists(_ url:URL) -> Bool { (try? fm.attributesOfItem(atPath:url.path)) != nil }
+        func text(_ url:URL,_ path:String) -> String? { try? String(contentsOf:url.appendingPathComponent(path),encoding:.utf8) }
+        func tip(_ id:UUID,_ source:URL) throws -> String { try git(source,"for-each-ref","--format=%(objectname)","refs/heads/orch/\(id)") }
+        func linked(_ url:URL,_ source:URL) throws -> Bool { try git(source,"worktree","list","--porcelain").split(separator:"\n").contains { $0.hasPrefix("worktree ") && $0.hasSuffix("/" + url.lastPathComponent) } }
+        /// 커밋과 커밋하지 않은 변경이 모두 있는 작업 폴더
+        func made(_ source:URL = app) throws -> Work {
+            let id = UUID(), root = try Worktree.prepare(path:source.path,id:id); try write(root,["a.txt":"커밋\n"]); try git(root,"commit","-qam","story"); try write(root,["a.txt":"고침\n","sub/new.txt":"새 파일\n"])
+            return (id,root,try tip(id,source))
+        }
+        /// 모두 지웠는지
+        func gone(_ w:Work,_ source:URL,_ name:String) throws { let left = try tip(w.id,source), entry = try linked(w.root,source); precondition(!exists(w.root) && left.isEmpty && !entry,"\(name): 작업 폴더나 브랜치가 남아 있습니다") }
+        /// 파일, 브랜치의 커밋, 저장소와의 연결이 그대로이고 이유와 위치를 알리는지
+        func kept(_ w:Work,_ reason:String,from repo:URL = app,source:String? = nil,saved:String? = nil,sources:[String] = [],_ name:String) throws {
+            let link = text(w.root,".git"), notice = Worktree.discard(w.id,saved:saved ?? w.root.path,source:source ?? repo.path,sources:sources), now = try tip(w.id,repo), entry = try linked(w.root,repo)
+            precondition(text(w.root,"a.txt") == "고침\n" && text(w.root,"sub/new.txt") == "새 파일\n" && link != nil && text(w.root,".git") == link,"\(name): 작업 폴더를 지웠습니다")
+            precondition(!w.tip.isEmpty && now == w.tip && entry,"\(name): 브랜치나 연결을 지웠습니다")
+            precondition(notice?.hasPrefix(reason + " 작업 폴더와 브랜치를 지우지 않았습니다.\n작업 폴더: \(saved ?? w.root.path)\n브랜치: orch/\(w.id)") == true,"\(name): \(notice ?? "안내 없음")")
+        }
+        func user() throws -> [String] { try [app,mine].flatMap { [try git($0,"status","--porcelain","--branch"),try git($0,"rev-parse","HEAD"),text($0,"a.txt") ?? ""] } }
+        let before = try user()
+
+        // 커밋하지 않은 변경과 커밋이 있어도 지운다. 다른 태스크의 작업 폴더, 사용자의 소스 폴더와 브랜치는 그대로이다.
+        let first = try made(), other = try made(); precondition(Worktree.discard(first.id,saved:first.root.path,source:app.path,sources:[app.path,web.path]) == nil); try gone(first,app,"변경과 커밋")
+        // 둘 다 이미 없으면 알릴 것이 없다. 폴더만 없으면 남은 연결과 브랜치를 지운다.
+        for id in [first.id,UUID()] { precondition(Worktree.discard(id,saved:home(id).path,source:app.path) == nil) }
+        let missing = try made(); try fm.removeItem(at:missing.root); let stale = try linked(missing.root,app); precondition(stale && Worktree.discard(missing.id,saved:missing.root.path,source:app.path) == nil); try gone(missing,app,"폴더가 이미 없음")
+
+        // 저장된 경로가 사용자의 소스 폴더나 다른 태스크의 폴더이면 어느 쪽도 지우지 않는다.
+        let w = try made(), place1 = "저장된 작업 폴더의 위치가 Orch에서 만든 위치와 달라서"
+        for path in [app.path,mine.path,other.root.path,""] { try kept(w,place1,saved:path,"저장된 경로 \(path)") }
+        // 이 위치가 사용자의 폴더를 가리키는 심볼릭 링크이면 링크도 폴더도 그대로 둔다. 연결이 끊어진 사용자의 worktree도 마찬가지이다.
+        let broken = place.appendingPathComponent("broken"); try write(broken,[".git":"gitdir: /없음/.git/worktrees/broken\n","a.txt":"내 파일\n"])
+        for (target,file) in [(mine,"a\n"),(web,"a\n"),(broken,"내 파일\n")] {
+            let id = UUID(); try fm.createSymbolicLink(at:home(id),withDestinationURL:target); let notice = Worktree.discard(id,saved:home(id).path,source:app.path)
+            precondition(text(target,"a.txt") == file && exists(home(id)) && notice?.hasPrefix("작업 폴더의 실제 위치가 Orch에서 만든 위치와 달라서") == true,"심볼릭 링크 \(target.lastPathComponent): \(notice ?? "안내 없음")"); try fm.removeItem(at:home(id))
+        }
+        // 프로젝트의 소스 폴더로 연결한 작업 폴더와, 그 아래에 있는 소스 폴더
+        let alias = place.appendingPathComponent("alias"); try fm.createSymbolicLink(at:alias,withDestinationURL:w.root)
+        for path in [w.root.path,w.root.path + "/sub",alias.path] { try kept(w,"작업 폴더를 프로젝트의 소스 폴더로 사용하고 있어서",sources:[web.path,path],"소스 폴더 \(path)") }
+        try kept(w,"작업 폴더를 프로젝트의 소스 폴더로 사용하고 있어서",source:w.root.path,"자신이 소스 폴더")
+
+        // 다른 저장소에 연결된 폴더, 저장소를 모르는 폴더, 분리한 디스크의 저장소에 연결된 폴더
+        let far = try made(web), unknown = "소스 저장소에 연결된 작업 폴더인지 확인하지 못해서"; try kept(far,unknown,from:web,source:app.path,"다른 저장소"); for path in ["",place.appendingPathComponent("없음").path] { try kept(far,unknown,from:web,source:path,"없는 저장소") }
+        let disk = try made(), link = text(disk.root,".git")!, volume = "/Volumes/orch-\(UUID())/app"; try write(disk.root,[".git":"gitdir: \(volume)/.git/worktrees/\(disk.id)\n"]); try kept(disk,"작업 폴더의 저장소가 있는 디스크가 연결되어 있지 않아서",source:volume,"분리한 디스크"); try write(disk.root,[".git":link])
+        // 이 위치에 독립된 저장소가 있으면 주 작업 폴더이므로 지우지 않는다. 소스 폴더가 그 저장소의 worktree여도 같다.
+        let own = UUID(), main = home(own), side = place.appendingPathComponent("side"); try repository(main); try git(main,"checkout","-qb","orch/\(own)"); try git(main,"worktree","add","-q","-b","side",side.path)
+        for source in [app,side] {
+            let notice = Worktree.discard(own,saved:main.path,source:source.path), left = try tip(own,main); precondition(text(main,"a.txt") == "a\n" && !left.isEmpty && text(side,"a.txt") == "a\n","주 작업 폴더를 지웠습니다")
+            precondition(notice?.hasPrefix(unknown) == true,"주 작업 폴더: \(notice ?? "안내 없음")")
+        }
+
+        // 사용자가 작업 폴더에서 다른 브랜치나 커밋으로 바꿨으면 그 폴더와 두 브랜치를 모두 남긴다.
+        let moved = "작업 폴더에서 다른 브랜치나 커밋을 사용하고 있어서"
+        for (name,args) in [("다른 브랜치",["checkout","-q","-b","mine-2"]),("detached HEAD",["checkout","-q","--detach"])] {
+            let w = try made(); try Worktree.git(w.root,args); try kept(w,moved,name)
+            if name == "다른 브랜치" { let head = try git(app,"rev-parse","refs/heads/mine-2"); precondition(head == w.tip) }
+        }
+        // 브랜치를 다른 폴더에서도 사용하면 브랜치와 그 폴더는 남긴다. 작업 폴더가 있을 때와 이미 없을 때
+        for absent in [false,true] {
+            let w = try made(), copy = place.appendingPathComponent("checkout-\(absent)"); if absent { try fm.removeItem(at:w.root) }; try git(app,"worktree","add","-q","-f",copy.path,"orch/\(w.id)")
+            let notice = Worktree.discard(w.id,saved:w.root.path,source:app.path), left = try tip(w.id,app), used = try git(copy,"branch","--show-current"), entry = try linked(w.root,app)
+            precondition(!exists(w.root) && !entry && left == w.tip && used == "orch/\(w.id)\n" && text(copy,"a.txt") == "커밋\n","다른 폴더에서 사용하는 브랜치를 지웠습니다")
+            precondition(notice == "다른 폴더에서 사용하고 있어서 브랜치를 지우지 않았습니다.\n브랜치: orch/\(w.id)\n사용하는 폴더: \(realpath(copy.path,nil).map { value in defer { free(value) }; return String(cString:value) }!)",notice ?? "안내 없음")
+        }
+        // 잠긴 작업 폴더는 남기고, 잠금을 풀면 지운다.
+        try git(app,"worktree","lock",w.root.path); try kept(w,"작업 폴더가 잠겨 있거나 Git이 연결을 지우지 못해서","잠긴 작업 폴더"); try git(app,"worktree","unlock",w.root.path)
+        precondition(Worktree.discard(w.id,saved:w.root.path,source:app.path,sources:[app.path]) == nil); try gone(w,app,"잠금을 푼 작업 폴더")
+
+        // 권한이 없어서 일부 파일이 남으면 위치를 알리고 브랜치는 지운다.
+        let shut = try made(), folder = shut.root.appendingPathComponent("shut"); try write(folder,["keep.txt":"남음\n"]); try fm.setAttributes([.posixPermissions:0o500],ofItemAtPath:folder.path); defer { try? fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:folder.path) }
+        let partial = Worktree.discard(shut.id,saved:shut.root.path,source:app.path), rest = try tip(shut.id,app); precondition(partial == "작업 폴더의 일부 파일을 지우지 못했습니다.\n작업 폴더: \(shut.root.path)" && text(folder,"keep.txt") == "남음\n" && rest.isEmpty,partial ?? "안내 없음")
+
+        // 저장소를 옮겼고 새 위치를 알면 모두 지운다. 새 위치를 모르거나 저장소를 지웠으면 폴더만 지우고 브랜치를 지우지 못했다고 알린다.
+        for (name,known) in [("moved",true),("lost",false),("deleted",false)] {
+            let old = place.appendingPathComponent(name), new = place.appendingPathComponent(name + "-new"); try repository(old); let w = try made(old); if name == "deleted" { try fm.removeItem(at:old) } else { try fm.moveItem(at:old,to:new) }
+            let notice = Worktree.discard(w.id,saved:w.root.path,source:(known ? new : old).path); precondition(!exists(w.root),"\(name): 작업 폴더가 남아 있습니다")
+            precondition(notice == (known ? nil : "소스 저장소를 찾을 수 없어서 브랜치를 지우지 못했습니다.\n브랜치: orch/\(w.id)\n저장소: \(old.path)"),"\(name): \(notice ?? "안내 없음")")
+            if known { try gone(w,new,name) } else if name == "lost" { let left = try tip(w.id,new); precondition(left == w.tip) }
+        }
+        // 저장소를 옮기고 같은 자리에 새 저장소를 만들었으면 폴더만 지우고, 예전 저장소에 브랜치가 남아 있을 수 있다고 알린다.
+        do {
+            let old = place.appendingPathComponent("replaced"), new = place.appendingPathComponent("replaced-old"); try repository(old); let w = try made(old); try fm.moveItem(at:old,to:new); try repository(old)
+            let notice = Worktree.discard(w.id,saved:w.root.path,source:old.path), left = try tip(w.id,new); precondition(!exists(w.root) && left == w.tip,"새 저장소: 작업 폴더가 남았거나 옮긴 저장소의 브랜치를 지웠습니다")
+            precondition(notice == "작업 폴더를 만든 저장소를 찾을 수 없어서 브랜치를 지우지 못했습니다. 예전 저장소에 남아 있을 수 있습니다.\n브랜치: orch/\(w.id)","새 저장소: \(notice ?? "안내 없음")")
+        }
+        // 권한이 없어서 저장소를 읽지 못하면 없는 저장소로 보지 않고 모두 남긴다. gitdir가 상대 경로여도 같다.
+        for relative in [false,true] {
+            let folder = place.appendingPathComponent("closed-\(relative)"), repo = folder.appendingPathComponent("app"); try repository(repo); let w = try made(repo)
+            if relative { try write(w.root,[".git":"gitdir: ../discarded/closed-true/app/.git/worktrees/\(w.id)\n"]) }
+            try fm.setAttributes([.posixPermissions:0],ofItemAtPath:folder.path); defer { try? fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:folder.path) }
+            let notice = Worktree.discard(w.id,saved:w.root.path,source:repo.path); precondition(text(w.root,"a.txt") == "고침\n" && text(w.root,"sub/new.txt") == "새 파일\n","읽을 수 없는 저장소: 작업 폴더를 지웠습니다")
+            precondition(notice?.hasPrefix(unknown) == true,"읽을 수 없는 저장소: \(notice ?? "안내 없음")"); try fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:folder.path)
+            let left = try tip(w.id,repo), entry = try linked(w.root,repo); precondition(left == w.tip && entry,"읽을 수 없는 저장소: 브랜치나 연결을 지웠습니다")
+        }
+        // 옮긴 저장소에서도 사용자가 다른 브랜치로 바꾼 작업 폴더인지 확인한다.
+        let old = place.appendingPathComponent("switched"), new = place.appendingPathComponent("switched-new"); try repository(old); let switched = try made(old); try git(switched.root,"checkout","-q","-b","mine-3"); try fm.moveItem(at:old,to:new)
+        let refused = Worktree.discard(switched.id,saved:switched.root.path,source:new.path), stay = try tip(switched.id,new); precondition(refused?.hasPrefix(moved) == true && text(switched.root,"a.txt") == "고침\n" && stay == switched.tip,"옮긴 저장소의 다른 브랜치: \(refused ?? "안내 없음")")
+        // 소스 폴더에 .git이 없으면 상위 폴더에 있는 다른 저장소의 브랜치를 지우지 않는다.
+        let inner = app.appendingPathComponent("inner"), id = UUID(); try fm.createDirectory(at:inner,withIntermediateDirectories:true); try git(app,"branch","orch/\(id)")
+        for source in [inner.path,""] { let notice = Worktree.discard(id,saved:home(id).path,source:source), left = try tip(id,app); precondition(!left.isEmpty && notice == "소스 저장소를 찾을 수 없어서 브랜치를 지우지 못했습니다.\n브랜치: orch/\(id)" + (source.isEmpty ? "" : "\n저장소: " + source),notice ?? "안내 없음") }
+
+        let after = try user(), others = try tip(other.id,app); precondition(after == before && text(other.root,"a.txt") == "고침\n" && others == other.tip,"사용자의 폴더나 다른 태스크의 작업 폴더가 바뀌었습니다")
+        print("Discarded work folders and branches, user folders and branches kept")
     }
     static func repository(_ root:URL) throws { try write(root,["a.txt":"a\n"]); try git(root,"init","-q"); try git(root,"add","-A"); try git(root,"commit","-qm","initial") }
     /// 상위 폴더 하나로 저장소를 모두 연결하고, 나중에 바뀐 저장소를 반영하는지 확인한다.

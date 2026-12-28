@@ -62,7 +62,12 @@ func unreadNotices(from defaults:UserDefaults = .standard) -> [String] {
     (restore([Feature].self,from:defaults,key:key).failed ? ["저장 복원 실패"] : []) + (restore([Story].self,from:defaults,key:storiesKey).failed ? ["스토리 복원 실패"] : [])
 }
 let documentLimit = 4000   // 프롬프트에 넣는 분석 문서 하나의 글자 수
+/// 태스크(items)를 먼저 저장한다. 두 저장 사이에 앱이 종료되어도 스토리에 pendingJob이 남아 있어 나눈 결과를 다시 받을 수 있다. 하나라도 저장하지 못하면 false이다.
+@discardableResult func store(_ items:[Feature],_ stories:[Story],to defaults:UserDefaults = ProjectConfig.defaults) -> Bool {
+    guard let data = try? JSONEncoder().encode(items) else { return false }
     defaults.set(data,forKey:key)
+    guard let data = try? JSONEncoder().encode(stories) else { return false }
+    defaults.set(data,forKey:storiesKey); return true
 }
 extension [Story] {
     /// 나누는 동안 스토리가 추가되거나 지워질 수 있으므로 id로 찾는다. 없으면 nil이고, 없는 스토리에 쓴 값은 버린다.
@@ -926,6 +931,12 @@ extension [Feature] {
     func removal(_ rows:Set<Int>,story:UUID?,running:Set<UUID>) -> Set<Int>? {
         let all = indices.filter { rows.contains($0) || story != nil && self[$0].part?.story == story }
     }
+    /// 함께 지울 Git 작업 폴더와 브랜치의 안내. 구현을 시작했는지는 저장된 값으로만 확인한다. Git이나 디스크를 읽으면 확인 창이 늦게 뜬다.
+    private var folderNotice: String? {
+        let own = filter { $0.workPath != nil }; guard !own.isEmpty else { return nil }
+        // baselineCoverage는 구현을 시작할 때 채우고, 설계로 되돌려도 남는다.
+        return "Git 작업 폴더와 브랜치도 함께 삭제합니다." + (own.contains { $0.step >= 3 || $0.baselineCoverage != nil } ? " 작성한 코드도 사라지며, 이미 서버에 올리거나 merge한 코드는 남습니다." : "")
+    }
     /// 태스크나 기존 스토리를 지우기 전의 확인 문구
     func removalNotice(_ i:Int) -> String {
         let f = self[i], split = f.part.map { $0.origin != nil } ?? (f.history.first?.contains("에서 분리 · ") == true), soon = Set(released.map { self[$0].workID })
@@ -935,12 +946,14 @@ extension [Feature] {
         return [f.part == nil ? nil : "\(stages[f.step]) 단계까지 진행한 기록이 사라집니다.",
                 split ? "원래 \(f.unit)에서 분리된 요구사항은 삭제해도 원래 \(f.unit)로 돌아가지 않습니다." : lost ? "맡은 원문 가운데 다른 태스크가 맡지 않은 내용은 배정되지 않은 내용으로 표시됩니다." : nil,
                 freed.isEmpty ? nil : "이 태스크를 기다리던 태스크(\(freed.names))는 바로 설계를 시작합니다.",
+                [f].folderNotice].compactMap { $0 }.joined(separator:"\n")
     }
     /// 스토리를 태스크와 함께 지우기 전의 확인 문구
     func removalNotice(story:UUID) -> String {
         let own = filter { $0.part?.story == story }, built = own.count { $0.step >= 3 }
         return [own.isEmpty ? "원문과 진행 기록을 삭제합니다." : "태스크 \(own.count)개와 진행 기록을 함께 삭제합니다.",
                 built == 0 ? nil : "그중 \(built)개는 구현을 시작했습니다.",
+                own.folderNotice].compactMap { $0 }.joined(separator:"\n")
     }
     /// 스토리 화면에 놓을 태스크의 순서. API를 만드는 태스크가 먼저이고, 사용하는 태스크는 그 API를 만드는 태스크 뒤에 온다. 서로 사용하면 원래 순서를 따른다.
     func cards(_ story:UUID) -> [Int] {
@@ -1148,6 +1161,8 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         try checkEditing(); print("확인 창과 자동 승인, 다시 나누기와 태스크 추가의 조건, 질문 목록, 상대 태스크에 요청하는 API 확인 완료")
         checkRemoval(); print("삭제할 수 있는 조건과 삭제한 뒤의 화면, 확인 문구 확인 완료")
         try checkAdded(); try checkResplit(); print("태스크 추가와 다시 나누기 확인 완료")
+        try await checkFolders(); print("저장하지 못했을 때 남는 Git 작업 폴더, 저장소의 경로 변경과 연결 해제 확인 완료")
+        try await checkDiscard(); print("삭제한 항목의 Git 작업 폴더와 브랜치 삭제 확인 완료")
         try await checkVaultRecord(); print("태스크를 나눌 때 참조한 관련 문서의 이력 확인 완료")
         try checkUnits(); print("태스크를 부르는 말과 승인 단계 설정 확인 완료")
         try await checkRework(); print("리뷰 의견 반영과 수정 요청 창의 확인 조건과 적용, 예전 추가 지시 확인 완료")
@@ -2528,6 +2543,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
     }
 
     @MainActor private static var renderers = [ImageRenderer<Host>]()   // 없어지면 연결한 상태도 사라진다.
+    /// 상태를 바꿀 수 있는 Workspace. 잠겨 있으면 저장하지 않는다. locked가 false이면 저장하지만, 검사 빌드의 ProjectConfig.defaults는 메모리에만 있어서 실제 UserDefaults는 바뀌지 않는다.
     @MainActor static func live(_ items:[Feature],_ stories:[Story] = [],index:Int = 0,open:UUID? = nil,agents:Bool = false,session:UUID? = nil,jobs:[UUID] = [],tasks:[UUID] = [],folders:[String] = [],locked:Bool = true) -> Workspace {
         var screen: Workspace?
         renderers.append(ImageRenderer(content:Host(screen:Workspace(showAgents:agents,openStory:open,storyFolders:folders,session:session,jobs:Dictionary(uniqueKeysWithValues:jobs.map { ($0,AnalysisJob(agent:agent)) }),tasks:Dictionary(uniqueKeysWithValues:tasks.map { ($0,Task {}) }),
@@ -2862,6 +2878,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
 
         // 태스크를 지우면 그 태스크만 기다리던 태스크가 바로 시작한다. 확인 문구에는 그런 태스크만 적는다.
         var waits = items, batch = piece(a.id,"batch",uses:[one,other]); batch.part?.held = true; waits[3].part?.held = true; waits.append(batch); waits[1].workPath = "/worktree"
+        precondition(waits.released.isEmpty && waits.removalNotice(1) == "API·아키텍처 단계까지 진행한 기록이 사라집니다.\n맡은 원문 가운데 다른 태스크가 맡지 않은 내용은 배정되지 않은 내용으로 표시됩니다.\n이 태스크를 기다리던 태스크(‘frontend’)는 바로 설계를 시작합니다.\nGit 작업 폴더와 브랜치도 함께 삭제합니다.",waits.removalNotice(1))
         let freed = live(waits,stories); precondition(freed.remove([1]) && freed.items.released.map { freed.items[$0].workID } == [second])
         waits[3].part?.held = nil; waits[1].workPath = nil; waits[1].part?.quotes = []; waits[1].step = 0; precondition(waits.removalNotice(1) == "요구사항 단계까지 진행한 기록이 사라집니다.")
         // 스토리의 마지막 태스크이면 원문의 안내가 없다. 다른 스토리의 태스크와 기존 스토리는 남는 태스크로 보지 않는다.
@@ -2869,9 +2886,16 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         // 이미 시작할 태스크는 이 태스크를 지워서 시작하는 것이 아니다.
         var ready = waits; ready[3].part?.held = true; ready[3].part?.needs = []; precondition(ready.released == [3] && !ready.removalNotice(1).contains("바로 설계를"))
         waits[4].step = 7; precondition(waits.removalNotice(4) == "리뷰 단계까지 진행한 기록이 사라집니다.\n원래 태스크에서 분리된 요구사항은 삭제해도 원래 태스크로 돌아가지 않습니다.")
+        // 기존 스토리에는 단계를 적지 않는다.
+        let both = "Git 작업 폴더와 브랜치도 함께 삭제합니다.", code = both + " 작성한 코드도 사라지며, 이미 서버에 올리거나 merge한 코드는 남습니다."
+        var usual = plain; precondition([usual].removalNotice(0).isEmpty); usual.workPath = "/worktree"; precondition([usual].removalNotice(0) == both)
+        // 구현을 시작했으면 코드도 사라진다고 알린다. 설계로 되돌려도 작업 폴더의 코드는 남아 있다. 작업 폴더가 없으면 알리지 않는다.
+        for (step,coverage,text) in [(0,nil,both),(2,nil,both),(2,"기준선 없음",code),(3,nil,code),(7,"TOTAL 85%",code)] as [(Int,String?,String)] { var f = usual; f.step = step; f.baselineCoverage = coverage; precondition([f].removalNotice(0) == text,"\(step) \(coverage ?? "없음")"); f.workPath = nil; precondition([f].removalNotice(0).isEmpty) }
+        usual.history = ["검색에서 분리 · 요구사항 추가"]; precondition([usual].removalNotice(0) == "원래 스토리에서 분리된 요구사항은 삭제해도 원래 스토리로 돌아가지 않습니다.\n" + both); usual.workPath = nil; precondition([usual].removalNotice(0) == "원래 스토리에서 분리된 요구사항은 삭제해도 원래 스토리로 돌아가지 않습니다.")
         // 스토리의 문구
         waits = items; precondition(waits.removalNotice(story:empty.id) == "원문과 진행 기록을 삭제합니다." && waits.removalNotice(story:a.id) == "태스크 3개와 진행 기록을 함께 삭제합니다.")
         waits[1].step = 3; waits[2].step = 3; waits[3].step = 2; precondition(waits.removalNotice(story:a.id) == "태스크 3개와 진행 기록을 함께 삭제합니다.\n그중 1개는 구현을 시작했습니다."); waits[2].workPath = "/worktree"; precondition(!waits.removalNotice(story:a.id).contains("Git"))
+        waits[4].workPath = "/worktree"; precondition(waits.removalNotice(story:a.id).hasSuffix("시작했습니다.\n" + both)); waits[4].step = 3; precondition(waits.removalNotice(story:a.id).hasSuffix("그중 2개는 구현을 시작했습니다.\n" + code)); waits[4].step = 2; waits[4].baselineCoverage = "기준선 없음"; precondition(waits.removalNotice(story:a.id).hasSuffix("그중 1개는 구현을 시작했습니다.\n" + code))
     }
 
     static func checkAdded() throws {
@@ -2934,6 +2958,7 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
         }
         func made(_ story:UUID,_ root:URL,_ title:String = "app") -> Feature { var f = piece(story,title); f.sourceFolder = root.path; return f }
 
+        // 삭제한 결과를 저장하지 못하면 다시 실행했을 때 항목이 돌아오므로 작업 폴더, 브랜치, 변경한 파일이 그대로 남고, 남은 위치를 알린다.
         let a = story(), whole = made(a.id,app); var part = made(a.id,app,"app · 정렬"); part.part?.origin = whole.workID; var items = [whole,made(a.id,web,"web"),part,Feature.samples[0]]
         for i in 0..<3 {
             let root = try Worktree.prepare(path:items[i].sourceFolder!,id:items[i].workID!); items[i].workPath = root.path
@@ -2946,6 +2971,9 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
             }
         }
         let before = try state(); precondition(before[0] == "## orch/\(items[0].workID!.uuidString)\nM  a.txt\n?? new.txt\n" && before[3] == "고친 내용 0\n",before[0])
+        func unsaved(_ f:Feature) -> String { "‘\(f.title)’: 삭제한 결과를 저장하지 못해서 작업 폴더와 브랜치를 지우지 않았습니다.\n작업 폴더: \(f.workPath!)\n브랜치: orch/\(f.workID!)" }
+        let w = live(items,[a]); precondition(w.remove([0]) && w.items.count == 3); await w.cleaning?.value; let task = try state(); precondition(task == before && w.leftovers == [unsaved(items[0])] && !w.undisturbed,"태스크를 지우면서 작업 폴더가 바뀌었습니다")
+        precondition(w.remove(story:a.id) && w.items.count == 1 && w.stories.isEmpty); await w.cleaning?.value; let after = try state(); precondition(after == before && w.leftovers == [0,1,2].map { unsaved(items[$0]) },"스토리를 지우면서 작업 폴더가 바뀌었습니다")
 
         // worktree가 없는 태스크도 같은 저장소의 다른 폴더로 바꾸면 따라가고, 다른 저장소로 바꾸면 연결 해제로 남는다.
         try Worktree.git(app,["worktree","add","-q",copy.path])
@@ -2973,6 +3001,61 @@ private struct Host: View { let screen:Workspace, connect:(Workspace) -> Void; v
             precondition(check?.state == .empty && check?.summary == text && (check?.note == nil) == !task,check?.summary ?? "")
             do { _ = try Worktree.prepare(path:renamed.path,id:f.workID!,unit:f.unit); fatalError("다른 저장소의 worktree를 받았습니다") } catch { precondition(error.localizedDescription == "이 \(task ? "태스크" : "스토리")에서 사용하던 Git 저장소와 현재 소스 폴더가 다릅니다.",error.localizedDescription) }
         }
+    }
+    /// 삭제한 결과를 저장한 뒤에 그 항목의 작업 폴더와 브랜치만 지우는지 확인한다. 어떤 폴더를 지울 수 있는지는 WORKTREE_CHECK에서 확인한다.
+    @MainActor static func checkDiscard() async throws {
+        let fm = FileManager.default, place = Worktree.home.appendingPathComponent("discard"), app = place.appendingPathComponent("app"), web = place.appendingPathComponent("web"), project = UUID().uuidString, linked = UUID().uuidString
+        defer { try? fm.removeItem(at:Worktree.home); for name in [project,linked] { ProjectConfig.remove(name) }; for key in [key,storiesKey] { ProjectConfig.defaults.removeObject(forKey:key) } }
+        func git(_ root:URL,_ args:[String]) throws -> String { try Worktree.git(root,args,config:["user.name=Test","user.email=test@example.com"]) }
+        for root in [app,web] { try fm.createDirectory(at:root,withIntermediateDirectories:true); try Data("a\n".utf8).write(to:root.appendingPathComponent("a.txt")); for args in [["init","-q"],["add","-A"],["commit","-qm","initial"],["branch","mine"]] { _ = try git(root,args) } }
+        ProjectConfig(path:app.path).save(project)
+        /// 커밋과 커밋하지 않은 변경이 있는 작업 폴더가 있는 태스크
+        func made(_ story:UUID,_ root:URL,_ title:String = "app") throws -> Feature {
+            var f = piece(story,title); f.project = project; f.sourceFolder = root.path; let work = try Worktree.prepare(path:root.path,id:f.workID!); f.workPath = work.path
+            try Data("커밋\n".utf8).write(to:work.appendingPathComponent("a.txt")); _ = try git(work,["commit","-qam","story"]); try Data("고침\n".utf8).write(to:work.appendingPathComponent("a.txt")); return f
+        }
+        /// 작업 폴더와 브랜치. 둘 다 있으면 true, 둘 다 없으면 false, 하나만 있으면 nil이다.
+        func left(_ f:Feature) throws -> Bool? {
+            let id = f.workID!.uuidString, file = try? String(contentsOf:Worktree.home.appendingPathComponent(id + "/a.txt"),encoding:.utf8), tips = try [app,web].map { try git($0,["for-each-ref","refs/heads/orch/" + id]) }.joined()
+            return file == "고침\n" && !tips.isEmpty ? true : file == nil && tips.isEmpty && !fm.fileExists(atPath:f.workPath!) ? false : nil
+        }
+        func user() throws -> [String] { try [app,web].flatMap { [try git($0,["status","--porcelain","--branch"]),try git($0,["for-each-ref","refs/heads/mine","refs/heads/main","refs/heads/master"]),try String(contentsOf:$0.appendingPathComponent("a.txt"),encoding:.utf8)] } }
+        func saved() -> [UUID?] { (restore([Feature].self,from:ProjectConfig.defaults,key:key).value ?? []).map(\.workID) }
+        let a = story(), before = try user(), rest = try made(UUID(),app,"남는 태스크")
+
+        // 저장할 수 없는 값이 있어 삭제한 결과를 저장하지 못하면 지우지 않는다.
+        let whole = try made(a.id,app); var bad = rest; bad.runSeconds = .infinity
+        let failed = live([whole,bad],[a],locked:false); precondition(failed.remove([0]) && failed.items.count == 1); await failed.cleaning?.value; var now = try left(whole)
+        precondition(now == true && failed.leftovers.count == 1 && failed.leftovers[0].hasPrefix("‘app’: 삭제한 결과를 저장하지 못해서"),"저장하지 못했는데 작업 폴더를 지웠습니다: \(failed.leftovers)")
+
+        // merge를 확인하는 동안에는 지우지 않고, 끝나면 지운다. 원래 태스크를 지워도 분리된 태스크의 폴더는 남고, 반대도 같다.
+        var part = try made(a.id,app,"app · 정렬"); part.part?.origin = whole.workID
+        let w = live([whole,rest,part],[a],locked:false); w.mergeRun.active = true; precondition(w.remove([0]) && saved() == [rest.workID,part.workID]); try await Task.sleep(for:.milliseconds(500)); now = try left(whole); precondition(now == true,"merge를 확인하는 동안 작업 폴더를 지웠습니다")
+        w.mergeRun.active = false; await w.cleaning?.value; now = try left(whole); var other = try left(part); precondition(now == false && other == true && w.leftovers.isEmpty && w.undisturbed,"원래 태스크: \(w.leftovers)")
+        let again = try made(a.id,app), split = live([again,part,rest],[a],locked:false); precondition(split.remove([1])); await split.cleaning?.value; now = try left(part); other = try left(again); precondition(now == false && other == true && split.leftovers.isEmpty,"분리된 태스크: \(split.leftovers)")
+
+        // 리뷰를 확인하는 동안에도 기다린다.
+        let item = Integration(), (gate,open) = AsyncStream<Void>.makeStream(), viewed = try made(a.id,app), r = live([viewed,rest],[a],locked:false); r.reviews = ReviewStore(secret:{ _ in for await _ in gate {}; return nil })
+        let check = Task { await r.reviews.check(viewed,config:ProjectConfig(path:app.path,repository:RepositoryLink(integration:item.id)),integrations:[item]) }; while r.reviews.runs[viewed.workID!] == nil { await Task.yield() }
+        precondition(r.remove([0])); try await Task.sleep(for:.milliseconds(500)); now = try left(viewed); precondition(now == true,"리뷰를 확인하는 동안 작업 폴더를 지웠습니다")
+        open.finish(); await check.value; await r.cleaning?.value; now = try left(viewed); precondition(now == false && r.leftovers.isEmpty,"리뷰 확인 뒤: \(r.leftovers)")
+
+        // 남은 항목이 같은 작업 폴더나 같은 workID를 쓰면 지우지 않는다.
+        for same in [true,false] {
+            var peer = piece(a.id,"함께 쓰는 태스크"); if same { peer.workPath = again.workPath } else { peer.workID = again.workID }
+            let w = live([again,peer],[a],locked:false); precondition(w.remove([0])); await w.cleaning?.value; now = try left(again)
+            precondition(now == true && w.leftovers == ["‘app’: ‘함께 쓰는 태스크’ 태스크에서 사용하고 있어서 작업 폴더와 브랜치를 지우지 않았습니다.\n작업 폴더: \(again.workPath!)\n브랜치: orch/\(again.workID!)"],"\(w.leftovers)")
+        }
+        // 다른 프로젝트의 소스 폴더로 연결한 작업 폴더이면 지우지 않는다. 삭제한 항목은 돌아오지 않는다.
+        ProjectConfig(path:again.workPath!).save(linked); let used = live([again,rest],[a],locked:false); precondition(used.remove([0])); await used.cleaning?.value; now = try left(again)
+        precondition(now == true && used.items.map(\.workID) == [rest.workID] && used.leftovers.count == 1 && used.leftovers[0].contains("프로젝트의 소스 폴더로 사용하고 있어서"),"\(used.leftovers)"); ProjectConfig.remove(linked)
+
+        // 스토리를 지우면 저장소가 달라도 태스크의 작업 폴더를 모두 지운다. 이어서 지운 기존 스토리는 폴더를 정하지 않았으므로 프로젝트의 첫 폴더를 저장소로 쓴다.
+        let second = try made(a.id,web,"web"); var third = try made(a.id,app,"app · 정렬"), plain = try made(UUID(),app,"기존 스토리"); third.part?.origin = again.workID; plain.part = nil; plain.sourceFolder = nil
+        let all = live([again,plain,second,rest,third],[a],locked:false); precondition(all.remove(story:a.id) && all.items.map(\.workID) == [plain.workID,rest.workID] && all.remove([0]) && saved() == [rest.workID]); await all.cleaning?.value
+        for f in [again,second,third,plain] { now = try left(f); precondition(now == false && all.leftovers.isEmpty,"\(f.title): \(all.leftovers)") }
+        // 남은 태스크, 사용자의 파일과 브랜치는 그대로이다.
+        now = try left(rest); let after = try user(); precondition(now == true && after == before,"사용자의 저장소가 바뀌었습니다: \(after)")
     }
 
     static func checkUnits() throws {
