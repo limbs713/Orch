@@ -211,6 +211,7 @@ extension Workspace {
     /// 확인 창의 내용. 창을 연 뒤에 작업이 시작되어 할 수 없게 되면 그 이유를 보여 준다. 기존 스토리의 문구는 바꾸지 않는다.
     var question: (title:String,message:String,confirm:String,role:OrchButton.Kind)? {
         switch asking {
+        case .detach(let id)?: items.place(id).flatMap { i in items[i].groups?.first { $0.id == id } }.map { ("‘\($0.name)’ 기능을 별도 태스크로 떼어 낼까요?","새 태스크와 브랜치에서 결정할 사항에 답한 뒤 진행합니다. 다시 합칠 수는 없습니다. " + (Feature.mergeStep > 3 ? "남은 기능이 모두 단위 테스트를 통과했으면 바로 합쳐서 통합 테스트로 넘어갑니다." : "남은 기능의 설계가 모두 끝났으면 바로 구현을 시작합니다."),"떼어 내기",.primary) }
         case .remove(let i)?: items.indices.contains(i) ? ("‘\(items[i].title)’ \(items[i].unit)를 삭제할까요?",items[i].part != nil && removable([i]) == nil ? busyNotice(items[i].unit) : items.removalNotice(i),"삭제",.danger) : nil
         case .removeStory(let id)?: stories[id].map { ("‘\($0.title)’ 스토리를 삭제할까요?",removable(story:id) == nil ? busyNotice("스토리") : items.removalNotice(story:id),"삭제",.danger) }
         case .resplit(let id)?: stories[id].map { ("‘\($0.title)’ 스토리의 태스크를 다시 나눌까요?",resplitBlock($0) ?? $0.resplitNotice(in:items) ?? "","다시 나누기",.primary) }
@@ -308,10 +309,13 @@ extension Workspace {
     }
     /// 기능별로 진행하는 태스크의 상태. 사용자가 할 일이 있는 기능이 먼저이다. 결정을 기다리는 기능도 할 일로 본다.
     func groupState(_ i:Int) -> StoryState {
+        let own = (items[i].groups ?? []).map { g in items[i].slice(g.id).map { groupStatus(i,$0).state } ?? .waiting }
         return tasks[items[i].workID] != nil ? .working : Story.order.first(where:own.contains) ?? .waiting
     }
     /// 사이드바의 도움말과 스토리 화면의 카드에 쓰는 자세한 상태. state는 workState의 값이다.
     func workStatus(_ i:Int,_ state:StoryState) -> String {
+        // 기능마다 구현하는 동안 태스크에는 테스트 파일이 없어서 태스크의 status는 맞지 않는다.
+        if [.asking,.working].contains(state) || items[i].grouped && items[i].step > 2 { return queued(items[i].workID) ? "순서 대기" : state.rawValue }
         return state == .attention && items[i].state(busy:false) != .attention ? items.changedAPIs(for:items[i]).isEmpty ? "API 확인" : "API 변경" : items[i].status
     }
 

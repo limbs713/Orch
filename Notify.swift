@@ -61,21 +61,26 @@ private func brief(_ text:String) -> String {
 /// 스토리 하나의 상태 가운데 알림에 필요한 것. items의 위치가 아니라 workID로 가리킨다.
 struct NoticeStory: Equatable {
     enum Next: String { case generate, run, record, redesign, move }   // 테스트 단계에서 사용자가 눌러야 하는 버튼. record는 직접 확인한 결과의 기록, redesign은 상대 API가 정해진 뒤의 재설계
+    let id: UUID, place: String, unit: String, step: Int, nextStep: Int, next: Next?, done: Bool, busy: Bool, amendment: String?, group: Bool   // group은 태스크에서 잘라 낸 기능인지
     let todo: [Notice]
     /// 저장소별 태스크로 나누는 스토리. 태스크의 상태는 태스크마다 알리므로 나누지 못한 것만 알린다.
     init(_ story:Story,busy:Bool) {
+        id = story.id; place = "\(story.project) · \(story.title)"; unit = "스토리"; step = 0; nextStep = 0; next = nil; done = false; self.busy = busy; amendment = nil; group = false
         // 사용자가 직접 중단한 것은 알리지 않는다. failSplit에서 저장하는 문구와 같아야 한다.
         let error = busy || story.splitError == "나누기를 중단했습니다." ? nil : story.splitError
         todo = error.map { [Notice(kind:.problem,story:story.id,stage:0,title:story.assigning == true ? "빠진 내용을 배정하지 못했습니다" : "태스크를 나누지 못했습니다",place:"\(story.project) · \(story.title)",body:brief($0))] } ?? []
     }
+    /// waiting은 다른 기능의 구현이 끝나기를 기다려서 지금은 버튼을 누를 수 없는지이다.
     /// changed는 이 태스크를 설계한 뒤에 API가 바뀐 상대 태스크이고, missing은 이 태스크가 기다리지만 만드는 태스크가 없는 API이다.
         guard let id = f.workID else { return nil }
         // 요구사항 추가 분석은 현재 단계를 바꾸지 않으므로 실행 중으로 보지 않는다. 기준은 resumeAgent와 같다.
         let working = busy && !(f.pendingJob != nil && f.lastStage == 0 && f.step > 0)
         let place = "\(f.project) · \(f.documentTitle)", state = f.state(busy:working)
+        self.id = id; self.place = place; self.busy = busy; unit = f.unit; step = f.step; nextStep = f.nextStep; done = f.completedAt != nil; group = f.taskID != nil
         // 화면의 버튼(testControls)과 같은 순서로 정한다. 만들거나 실행하다가 중단해도 예전 파일과 결과는 남아 있으므로, 확인이 필요한 상태에서는 비워 둔다.
         // 디스크의 파일은 보지 않는다. 작업 폴더에서 git stash나 git rebase를 하는 동안 파일이 잠시 없어지면 생성하라고 잘못 알리고, 파일이 돌아오면 같은 일을 다시 알리게 된다.
         // ponytail: 등록한 파일을 완전히 지우면 화면의 버튼은 "테스트 생성"인데 알림은 실행이나 이동을 안내할 수 있다. 문제가 되면 일정 시간 넘게 없을 때만 바꾼다.
+        next = state != .waiting || !(4...6).contains(f.step) || f.passedUnit || waiting ? nil : f.step == 5 && !f.awaitedAPIs.isEmpty ? .redesign : f.testFiles?[f.step]?.isEmpty != false && !(f.step == 6 && f.headless) ? .generate : f.blocker == nil ? .move : f.awaitingRecord ? .record : .run
         // 다시 요청할 때까지 값이 남아 있으므로, 다른 작업이 끝날 때마다 다시 알리지 않도록 실행 중인지는 따지지 않는다.
         // 요구사항 추가는 태스크의 일이므로 잘라 낸 기능에서는 다시 알리지 않는다.
         amendment = f.taskID != nil ? nil : f.amendmentError.flatMap { $0.hasSuffix("작업을 중단했습니다.") ? nil : $0 }
@@ -90,6 +95,7 @@ struct NoticeStory: Equatable {
         }
         if !working && f.grouped && f.step > 0 {
             let open = (f.groups ?? []).filter { $0.state == nil }.flatMap(f.openQuestions).unique
+            if !open.isEmpty { add(.decision,0,"결정할 사항 \(open.count)건에 답해 주세요","답할 때까지 \(Feature.mergeStep > 3 ? "통합 테스트를" : "구현을") 시작하지 않습니다. " + brief(open[0]) + (open.count > 1 ? " 외 \(open.count-1)건" : "")) }
         }
         if !working && f.completedAt == nil && !(f.grouped && f.step > 0) {   // 요구사항을 승인한 뒤에는 기능마다 알린다.
             if !changed.isEmpty { add(.problem,1,"사용하는 API가 바뀌었습니다",changed.names + "의 API가 바뀌었습니다. 설계를 유지할지 다시 설계할지 정해 주세요.",request:"api") }
@@ -115,6 +121,7 @@ struct NoticeStory: Equatable {
                 case .run: ("\(name)를 실행해 주세요","테스트 파일이 준비되어 있습니다. 실행 설정을 확인하고 ‘테스트 실행’을 눌러 주세요.")
                 case .record: ("\(name) 결과를 기록해 주세요","배치와 내부 처리는 자동으로 실행하지 않습니다. 직접 실행한 뒤 ‘검증 항목’에서 결과를 기록해 주세요.")
                 case .redesign: ("상대 API가 정해진 뒤 설계를 다시 해 주세요","기다리는 API · " + brief(f.awaitedAPIs.map { "\($0.id) \($0.api)" }.joined(separator:", ")))
+                case .move: (group ? "\(name) 결과를 확인해 주세요" : "\(stages[f.nextStep]) 단계로 이동해 주세요","\(name)를 통과했습니다. " + (f.unitHold.map { $0 + " " } ?? "") + "‘\(f.moveTitle)’을 누르면 이어집니다.")
                 }
                 add(.next,f.step,title,body,request:"\(f.step).\(next.rawValue)")
             }
@@ -127,8 +134,10 @@ struct NoticeStory: Equatable {
             list.append(Notice(kind:kind,story:id,stage:stage,request:request,title:title,place:place,body:body))
         }
         if done && !old.done { add(.done,step,"\(unit)를 완료했습니다","모든 단계를 마치고 완료로 옮겼습니다.") }
+        else if next == .move && old.next != .move { add(.progress,step,"\(stages[step])를 통과했습니다",group ? "결과를 확인하면 다음 기능으로 이어집니다." : "\(stages[nextStep]) 단계로 이동할 수 있습니다.") }
         else if next == .run && old.next != .run && step == old.step { add(.progress,step,"\(stages[step]) 파일을 만들었습니다","테스트를 실행할 수 있습니다.") }
         else if step > old.step && (old.step < 4 || old.step == 4 && old.next != .move) {   // 단위 테스트를 자동으로 통과하면 .move를 거치지 않는다.
+            if group && step > 4 { add(.progress,4,"\(stages[4])를 통과했습니다","모든 기능이 통과하면 통합 테스트를 함께 진행합니다."); return list }
             add(.progress,step-1,"\(stages[step-1]) 단계가 끝났습니다","다음은 \(stages[step]) 단계입니다.") }
         // 다시 요청하기 전까지 값이 남아 있으므로 할 일로 세지 않는다.
         if let amendment, old.amendment == nil { add(.problem,0,amendment.hasPrefix("빠진 내용을") ? "빠진 내용을 더하지 못했습니다" : "추가한 요구사항을 분석하지 못했습니다","\(stages[0]) · " + brief(amendment),request:"amendment") }

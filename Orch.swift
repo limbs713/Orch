@@ -342,6 +342,7 @@ struct Workspace: View {
     @State var settingsProject = ""
     @State var editIndex = 0
     @State var cause = 0
+    @State var returning: Set<UUID>?   // 실패 원인을 분류하면서 직접 고른 기능. 고르기 전에는 nil이다.
     @State var items = restore([Feature].self,key:key).value ?? []
     @State var stories = restore([Story].self,key:storiesKey).value ?? []
     @State var unread = unreadNotices()
@@ -391,6 +392,8 @@ struct Workspace: View {
     /// 기능별로 진행하는 태스크이면 고른 기능을 유지하고, 다른 태스크를 열면 첫 기능을 고른다.
     func focus(_ i:Int,story:UUID? = nil,group next:UUID? = nil) {
         if items.indices.contains(i) { group = next ?? (i == index && group.flatMap { items[i].slice($0) } != nil ? group : (items[i].groups ?? []).first { items[i].slice($0.id) != nil }?.id) }
+        showAgents = false; openStory = story ?? (items.isEmpty ? stories.last?.id : nil); index = i; let shown = items.indices.contains(i) ? group.flatMap { items[i].slice($0) } ?? items[i] : nil; selected = shown.map { $0.passedUnit ? 4 : $0.step } ?? 0; tab = 0 }
+    func show(_ name:String,page:String = "") { note = ""; testNote = ""; reworkError = ""; returning = nil; self.page = page; modal = name }
     var body: some View {
         HStack(spacing:0) {
             sidebar.frame(width:224).background(mist)
@@ -549,6 +552,7 @@ struct Workspace: View {
     func badge(_ str:String,_ color:Color) -> some View { pill(str,color) }
     /// 태스크나 기존 스토리 화면의 제목과 상태
     @ViewBuilder var taskTitle: some View {
+        Text(f.title).font(.system(size:25,weight:.bold)).lineLimit(2).textSelection(.enabled).help(f.title); badge(tasks[f.workID] == nil ? f.passedUnit ? "단위 테스트 통과" : f.status : queued(f.workID) ? "순서 대기" : "실행 중", f.failed ? .red : f.completedAt != nil || f.passedUnit ? green : f.waiting ? amber : purple)
         if f.step < 7, let check = f.mergeCheck, check.state == .merged { badge(check.summary,green).help(check.checkedAt) }
     }
     var sidebar: some View {
@@ -641,6 +645,9 @@ struct Workspace: View {
     }
     var footer: some View {
         HStack {
+            if f.passedUnit {
+                Label("단위 테스트를 통과했습니다. 모든 기능이 통과하면 통합 테스트를 함께 진행합니다.",systemImage:"checkmark.circle").foregroundStyle(green); Spacer()
+            } else if selected != f.step {
                 Text("현재 단계 · \(f.stageTitle)"); if commandRequests(f.workID).isEmpty { Spacer() } else { askingNotice }
                 if selected == 0 && f.amendable {
                     if let error = f.amendmentError { Text(error).foregroundStyle(.red).lineLimit(2).help(error) }
@@ -650,6 +657,8 @@ struct Workspace: View {
                 Button("현재 단계로 돌아가기") { focus(index) }
             } else if f.grouped && f.step > 0 {
                 Text("결정할 사항에 답하면 설계를 시작합니다.").foregroundStyle(amber); Spacer(); Button("결정하기") { showDecisions(index) }
+            } else if jobs[f.workID] == nil && f.analysisError == nil && !f.failed, let wait = activeGroup.flatMap({ buildWait(index,$0) }) {
+                backButton.fixedSize(); Text(wait).lineLimit(2).help(wait); Spacer()
             } else if f.managed && (4...6).contains(f.step) && jobs[f.workID] == nil {
                 testControls
             } else if f.held && jobs[f.workID] == nil && f.analysisError == nil {
@@ -755,11 +764,20 @@ struct Workspace: View {
     var invalid: Bool {
         let fields = ["수정 요청","실패 원인","요구사항 추가"].contains(modal) ? [note] : modal == "리뷰 의견 반영" ? [note + testNote] : []
         return fields.contains { $0.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty } || (modal == "요구사항 추가" && (locked || Analyst.current(0) == nil || tasks[f.workID] != nil || jobs[f.workID] != nil))
+            || (modal == "리뷰 의견 반영" && reworkBlock != nil) || (modal == "수정 요청" && runningBlock != nil) || (modal == "실패 원인" && !returnable.isEmpty && returnIDs.isEmpty)
     }
     func apply() {
         guard !invalid else { return }
         switch modal {
         case "실패 원인":
+            let target = retryTarget, reason = ["구현 결함","테스트 결함","설계 결함"][cause], ids = returnIDs
+            if !ids.isEmpty, items[index].returnGroups(ids,to:target,cause:reason,note:note) {
+                focus(index,group:ids[0])
+                if target == 3 { startBuild(index) } else { for id in ids { startAnalysis(index,group:id) } }
+                break
+            }
+            if !ids.isEmpty { items[index].history.append("기능을 나누어 돌려보내지 못해 모든 기능이 함께 돌아갑니다.") }
+            change { $0.classify(target,cause:reason,note:note) }; focus(index)
             if target < 4 { startAnalysis(index) }
         case "수정 요청": change { $0.revise(note) }; tab = 0
             startAnalysis(index)

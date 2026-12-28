@@ -22,6 +22,7 @@ extension Workspace {
             if selected <= 2 {
                 design(selected,tab)
             } else if selected == 3 { implementation }
+            else { checkList(selected,editable:selected == f.step && !f.passedUnit && selected == 6,failedOnly:tab == 1) }
         }
     }
     /// 보고 있는 단계에서 실행하지 못한 명령과, 명령으로 바뀐 기존 파일
@@ -134,6 +135,7 @@ extension Workspace {
                         if let observation = f.observations?[check.id] { row("실제 결과",observation) }
                         if editable && !f.failed && check.manual {
                             ResultEntry { passed,text in
+                                change { $0.record(check.id,passed:passed,note:text) }; save()
                             }
                         }
                     }.padding(12).background(mist,in:RoundedRectangle(cornerRadius:8))
@@ -151,6 +153,7 @@ extension Workspace {
         return badge(value,value == "실패" ? .red : value == "통과" ? green : .gray)
     }
     @ViewBuilder var testControls: some View {
+        let block = activeGroup.flatMap { buildBlock(index,$0) }
         if tasks[f.workID] != nil {
             ProgressView().progressViewStyle(OrchSpinner())
             Text(outputs[f.workID] ?? "테스트 실행 중").lineLimit(1)
@@ -167,19 +170,25 @@ extension Workspace {
         } else if f.testRoot == nil {
             let review = f.reviewNote(f.step) != nil
             let message = f.analysisError ?? f.testError ?? (f.failed ? f.blocker : nil) ?? (review ? "담당 에이전트가 요청한 내용에 맞춰 기존 테스트를 고칩니다." : "담당 에이전트가 테스트 파일을 작성합니다.")
+            failureText(block ?? message)
             Spacer()
             if f.failed { Button("원인 분류") { cause = f.failedOnlyByRecord ? 0 : 1; show("실패 원인") }.buttonStyle(OrchButton()) }
             if Analyst.current(f.step) == nil { Button("에이전트 설정") { show("설정") }.buttonStyle(OrchButton()) }
+            Button(review ? "테스트 수정" : "테스트 생성") { startAnalysis(index) }.buttonStyle(OrchButton(.primary)).disabled(Analyst.current(f.step) == nil || block != nil)
         } else {
             let passed = f.blocker == nil && f.testError == nil
             let config = f.config, command = f.step == 4 ? config.unit : f.step == 5 ? config.integration : config.system, notice = f.detachedNotice ?? (config.needsConfirmation(command) ? config.confirmationNotice : nil)
             let needsSetup = notice != nil || (f.step == 4 ? config.unit.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty : RequirementDraft.ticketURL(config.baseURL) == nil)
+            let message = (passed ? nil : block) ?? notice ?? (needsSetup ? (f.step == 4 ? "실행 설정에서 단위 테스트 명령을 입력해 주세요." : "실행 설정에서 테스트 서버 주소를 입력해 주세요.") : f.testError ?? (f.failed ? f.blocker : nil) ?? (passed ? "모든 항목을 통과했습니다." + (f.unitHold.map { " " + $0 } ?? "") : f.awaitingRecord ? "직접 확인할 항목 \(f.checks(6).filter { $0.manual && f.result($0.id) != "통과" }.count)개의 결과를 기록해 주세요." : "프로젝트에 설정한 명령으로 실행합니다."))
             Text(message).lineLimit(2).help(message)
             Spacer()
             if f.failed { Button("원인 분류") { cause = f.failedOnlyByRecord ? 0 : 1; show("실패 원인") }.buttonStyle(OrchButton()) }
             Button("실행 설정") { settingsProject = f.project; show("프로젝트 설정") }.buttonStyle(OrchButton())
             if passed {
+                Button("테스트 재실행") { runTests(index) }.buttonStyle(OrchButton()).disabled(needsSetup || block != nil).help(block ?? "")
+                Button("\(f.moveTitle) →") { advance(index) }.buttonStyle(OrchButton(.primary))
             } else {
+                Button("테스트 실행") { runTests(index) }.buttonStyle(OrchButton(.primary)).disabled(needsSetup || block != nil)
             }
         }
     }
@@ -232,10 +241,25 @@ extension Workspace {
                 if (f.retries?[test.id] ?? 0) >= 3 { Text("같은 항목이 세 번 이상 실패했습니다. 담당자와 원인을 검토한 뒤 조치 내용을 남겨 주세요.").foregroundStyle(amber) }
             }
             OrchSegment(selection:$cause,options:[(0,"구현 결함"),(1,"테스트 결함"),(2,"설계 결함")]).accessibilityLabel("원인")
+            if !returnable.isEmpty {
+                Text("돌려보낼 기능").font(.headline)
+                ForEach(returnable) { group in
+                    Toggle(group.name,isOn:Binding(get:{ returnIDs.contains(group.id) },set:{ on in returning = on ? Set(returnIDs).union([group.id]) : Set(returnIDs).subtracting([group.id]) })).toggleStyle(OrchToggle())
+                }
+                if returnIDs.isEmpty { Text("돌려보낼 기능을 하나 이상 선택해 주세요.").foregroundStyle(amber) }
+            }
+            Text((returnable.isEmpty ? "" : "선택한 기능만 ") + "\(stages[retryTarget]) 단계로 돌아갑니다. 이후 단계의 기존 결과는 이력에 남습니다.").fixedSize(horizontal:false,vertical:true)
             OrchInput(hint:"원인과 조치 내용을 입력하세요.",text:$note,axis:.vertical,lineLimit:2...5)
         }
     }
     var retryTarget:Int { cause == 0 ? 3 : cause == 1 ? f.step : 6-f.step }
+    /// 실패 원인을 분류할 때 고를 수 있는 기능. 합친 태스크를 설계나 구현으로 돌려보낼 때만 있다. 테스트와 요구사항은 기능으로 나누지 않는다.
+    var returnable:[WorkGroup] {
+        guard Feature.mergeStep >= 5, items.indices.contains(index), items[index].splittable, (1...3).contains(retryTarget), let groups = items[index].groups, groups.count > 1 else { return [] }
+        return groups
+    }
+    /// 돌려보내려고 고른 기능. 직접 고르기 전에는 실패한 테스트로 찾은 기능이다.
+    var returnIDs:[UUID] { let all = returnable; guard !all.isEmpty else { return [] }; let picked = returning ?? Set(items[index].failedGroups(f.step)); return all.map(\.id).filter(picked.contains) }
 }
 
 private struct ResultEntry: View {
